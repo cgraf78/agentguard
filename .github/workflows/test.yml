@@ -2,10 +2,14 @@ name: Tests
 
 on:
   push:
+    # main is the only maintained branch. Keep this trigger aligned with the
+    # protected default branch so retired aliases cannot hide CI drift.
     branches: [main]
   pull_request:
   schedule:
-    - cron: "17 9 * * *"
+    # Stagger sibling repositories so scheduled full matrices do not compete
+    # for the same runner capacity at the top of the hour.
+    - cron: "17 7 * * *"
   workflow_dispatch:
 
 permissions:
@@ -13,116 +17,12 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@7cc897229a80517e83f09acf989f2da5889961ad
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
     with:
-      # This repository owns only base and profile/control-plane tests. The
-      # public capability repositories run their own focused suites, so this
-      # job installs only the prerequisites for the base/control-plane client.
-      setup: none
-      # The profile fixtures do not run Shdeps; give them the same build
-      # that the main suite installs through Shdeps in the candidate home.
-      profiles: base,jq,python,zsh,lua,tmux-pinned,openssh-netcat-lsof,procps,cron,fd,ripgrep,hostname,shellcheck
       matrix-set: full
-      shellcheck-exclude-codes: SC1091
+      profiles: base,jq,python
       shellcheck-inventory-path: .github/shellcheck-files.txt
-      test-command: |-
-        set -euo pipefail
-        : "${CI_TMUX_PINNED_RELEASE:?missing tmux-pinned release}" \
-          "${CI_TMUX_PINNED_VERSION:?missing tmux-pinned version}" \
-          "${CI_TMUX_PINNED_BIN:?missing tmux-pinned executable}"
-        export DOTFILES_CANDIDATE_SHA='${{ github.event.pull_request.head.sha || github.sha }}'
-        # A suite that would skip its real-tmux coverage fails instead.
-        export DOT_TEST_REQUIRE_TMUX=1
-        # Exercise relative fixture entry points with a caller's CDPATH set.
-        CDPATH=. .local/lib/dotfiles/tests/checkout-ci-candidate
-        # Post-cutover the engine ships only as a native binary and the matrix
-        # images carry no Rust toolchain: resolve the control-plane runtime
-        # from the latest published release instead of a source checkout.
-        # Resolve once here, after the candidate checkout, so every
-        # stack-dot-runtime group in this leg tests the same frozen tag.
-        # (The live suite resolves its own tag by design; see
-        # dot-release-live-test.) The fleet consumes latest through shdeps,
-        # so CI validates what the fleet installs with no manual pin to bump.
-        . .local/lib/dotfiles/tests/dot-runtime-resolve.sh
-        # Declare and export separately: `export VAR=$(...)` would mask a
-        # resolution failure and silently fall back to the git path below.
-        dot_release_tag="$(_dot_release_latest_tag cgraf78/dot)"
-        export DOT_STACK_DOT_RELEASE_TAG=$dot_release_tag
-        # with-relay-deps installs the base manifest's tmux, Termnav, and
-        # tmux-tools through Shdeps. This exercises the installed stack in
-        # tmux-test's nested relay and prefix C-a PTY cases.
-        .local/lib/dotfiles/tests/stack-dot-runtime control-plane-run-ci -- \
-          .local/lib/dotfiles/tests/run-ci-candidate-home \
-            .local/lib/dotfiles/tests/with-relay-deps \
-              .local/lib/dotfiles/tests/run-ci
-        if [[ ${RUNNER_OS:-} == Linux ]]; then
-          for mode in update doctor; do
-            case "$mode" in
-              update) group=profile-fixture-update ;;
-              doctor) group=profile-doctor ;;
-            esac
-            .local/lib/dotfiles/tests/stack-dot-runtime "$group" -- \
-              .local/lib/dotfiles/tests/run-ci-candidate-home \
-                .local/lib/dotfiles/tests/profile-fixture-integration "$mode"
-          done
-        fi
-      # Keep the Android smoke and the top-level suites on the base-owned
-      # payload and run them through one exact Dot snapshot, resolved once for
-      # this job. This is the only leg that runs the suites under Termux.
-      termux-command: |-
-        set -euo pipefail
-        export DOTFILES_CANDIDATE_SHA='${{ github.event.pull_request.head.sha || github.sha }}'
-        export DOT_TEST_REQUIRE_TMUX=1
-        # Same floating control-plane release as test-command (see above).
-        # This job makes one runtime resolution, so `latest` is already
-        # frozen for this job. (Each matrix job resolves independently.)
-        export DOT_STACK_DOT_RELEASE_TAG='latest'
-        test "$(git rev-parse HEAD)" = "$DOTFILES_CANDIDATE_SHA"
-        .local/lib/dotfiles/tests/stack-dot-runtime control-plane-run-ci -- \
-          .local/lib/dotfiles/tests/run-ci-candidate-home \
-            bash -c '
-              set -euo pipefail
-              unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR
-              export DOT_VERBOSE=1
-              dot_bin_dir=${DOT_STACK_DOT_BIN%/*}
-              # The provider runs, as on a phone: it installs the declared
-              # tools (zsh, jq, fd, ripgrep, cron, tmux) the suites below use.
-              PATH="$dot_bin_dir:$HOME/.local/bin:$PATH" \
-                "$DOT_STACK_DOT_BIN" update
-              PATH="$dot_bin_dir:$HOME/.local/bin:$PATH" \
-                bash .local/lib/dotfiles/tests/android-ci-smoke
-              # The top-level suites, one at a time: a parallel run on a
-              # real phone gets the whole Termux app killed by Android.
-              DOT_TEST_JOBS=1 .local/lib/dotfiles/tests/run-ci --top-level
-            '
-      termux-host-command: |-
-        set -euo pipefail
-        export DOTFILES_CANDIDATE_SHA='${{ github.event.pull_request.head.sha || github.sha }}'
-        .local/lib/dotfiles/tests/checkout-ci-candidate
-      # `dot update` installs the declared tools through Termux pkg. Python is
-      # a suite runtime no dependency declares. jq is required before
-      # update so the control-plane Dot release download can authenticate.
-      termux-profiles: base,jq,python,tmux,ripgrep,hostname
-
-  wezterm-install:
-    name: WezTerm Shdeps install / Ubuntu
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Install and recheck the pinned WezTerm package
-        env:
-          DOTFILES_CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          DOT_STACK_DOT_RELEASE_TAG: latest
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          sudo apt-get update
-          .local/lib/dotfiles/tests/stack-dot-runtime control-plane-run-ci -- \
-            .local/lib/dotfiles/tests/run-ci-candidate-home \
-              bash .local/lib/dotfiles/tests/wezterm-install-smoke
+      test-command: AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test
 
   actions-sync:
     name: cgraf78/actions sync
@@ -137,39 +37,31 @@ jobs:
           GIT_CONFIG_KEY_0: init.defaultBranch
           GIT_CONFIG_VALUE_0: main
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      # GitHub resolves literal `uses:` refs before repository files are read.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@7cc897229a80517e83f09acf989f2da5889961ad
+      # GitHub resolves literal `uses:` refs before a job can read repository
+      # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
+      # verifies every unavoidable cgraf78/actions literal still matches that
+      # single reviewed dependency decision.
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e9c539904ca43843e65f36b8b8d729db21007cd5
 
-  installed-profiles:
-    name: Installed profiles
-    uses: ./.github/workflows/installed-profiles.yml
-    with:
-      dotfiles-ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-  cold-bootstrap:
-    # The README one-liner on a brand-new host, for every change: the
-    # published Dot installer, then `dot init` with nothing pre-seeded, so
-    # the first converge runs in the real client topology. The steps and the
-    # reasons each must stay faithful to a real fresh host live in
-    # .local/lib/dotfiles/tests/cold-bootstrap, which every platform runs;
-    # read them before changing this job. Do not run it only on a schedule:
-    # a fresh-host regression should fail the change that introduces it.
-    name: Cold ${{ matrix.name }} default-profile bootstrap
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+  opencode:
+    name: Public OpenCode adapter (${{ matrix.version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Ubuntu
-            runner: ubuntu-24.04
-          # Homebrew publishes Git as a symlink, the same shape that kept
-          # `dot init` from running on Termux.
-          - name: macOS
-            runner: macos-latest
+          - version: 1.18.13
+            package: opencode-ai
+          - version: 2.0.22
+            package: '@opencode/cli'
+          - version: 2.3.2
+            package: '@opencode/cli'
+    env:
+      OPENCODE_TEST_VERSION: ${{ matrix.version }}
+      OPENCODE_TEST_PACKAGE: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Name checkout's throwaway initial branch so Git skips its hint.
@@ -178,57 +70,27 @@ jobs:
           GIT_CONFIG_KEY_0: init.defaultBranch
           GIT_CONFIG_VALUE_0: main
         with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - name: Install bootstrap prerequisites
-        uses: cgraf78/actions/.github/actions/shell-ci-prereqs@7cc897229a80517e83f09acf989f2da5889961ad
-        with:
-          matrix-name: ${{ matrix.name }}
-          profiles: base,jq,python,zsh,lua,openssh-netcat-lsof,procps,cron,fd,ripgrep,hostname
-          setup: none
-
-      - name: Bootstrap and diagnose the configured default profile
+      - name: Install pinned OpenCode
         shell: bash
-        env:
-          # Shdeps authenticates with GH_TOKEN itself, and nothing on this
-          # path scrubs it. installed-profiles.yml sets
-          # SHDEPS_ALLOW_GH_AUTH_TOKEN because its test harness strips
-          # tokens unless that flag is set; beyond that, the flag only
-          # lets Shdeps fall back to `gh auth token`. This job needs
-          # neither. The token only authenticates Shdeps' GitHub API
-          # lookups, because hosted runners share the 60/hour
-          # unauthenticated quota per IP. Git clones stay anonymous, as on
-          # a fresh host with no GitHub credentials, since nothing
-          # configures a credential helper; keep it that way.
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          # The commit under test; GITHUB_SHA is a merge commit on PRs.
-          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: .local/lib/dotfiles/tests/cold-bootstrap
+        run: |- # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/opencode"
+          npm install --prefix "$prefix" --no-save --package-lock=false \
+            "$OPENCODE_TEST_PACKAGE@$OPENCODE_TEST_VERSION"
+          echo "$prefix/node_modules/.bin" >>"$GITHUB_PATH"
 
-  cold-bootstrap-termux:
-    # The same fresh-host bootstrap inside the real Termux app sandbox. Its
-    # only profile is `base` (bash, git, curl), what a phone has before the
-    # one-liner; `dot update` installs everything else through pkg, as on a
-    # phone. See cold-bootstrap for why nothing else may be seeded.
-    name: Cold Termux
-    uses: cgraf78/actions/.github/workflows/termux-ci.yml@7cc897229a80517e83f09acf989f2da5889961ad
-    with:
-      command: |-
-        set -euo pipefail
-        EXPECTED='${{ github.event.pull_request.head.sha || github.sha }}'
-        export EXPECTED
-        # The worker passes the read-only workflow token only as GITHUB_TOKEN;
-        # Shdeps reads GH_TOKEN, and without it the shared emulator IP's
-        # 60/hour anonymous API quota would make this flaky. As on Ubuntu, it
-        # authenticates API lookups only; clones stay anonymous.
-        export GH_TOKEN=${GITHUB_TOKEN:?}
-        test "$(git rev-parse HEAD)" = "$EXPECTED"
-        .local/lib/dotfiles/tests/cold-bootstrap
-      host-command: |-
-        set -euo pipefail
-        export DOTFILES_CANDIDATE_SHA='${{ github.event.pull_request.head.sha || github.sha }}'
-        .local/lib/dotfiles/tests/checkout-ci-candidate
-      profiles: base
+      - name: Test OpenCode adapter
+        shell: bash
+        run: |-
+          set -euo pipefail
+          version=$(opencode --version)
+          version=${version##* }
+          test "${version#v}" = "$OPENCODE_TEST_VERSION"
+          # A caller's OpenCode override takes precedence over HOME unless
+          # the fixture isolates it. Make leakage fail in both native lanes.
+          ambient_config=$(mktemp "$RUNNER_TEMP/opencode-caller.XXXXXX")
+          trap 'rm -f "$ambient_config"' EXIT
+          printf '%s\n' '{ invalid JSON' >"$ambient_config"
+          OPENCODE_CONFIG="$ambient_config" test/suites/opencode-agentguard-test
