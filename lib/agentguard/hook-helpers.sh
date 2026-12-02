@@ -1802,8 +1802,8 @@ _hook_team_busy() {
   # enters it when a root Stop reports background work.
   if [ "$agent_name" = claude ] && [ ! -e "$state_dir/busy-team/state.json" ]; then
     [ "$actor" = child ] && [ "$action" = set ] || return 1
-    # busy-team.py compares this with the parent's live direct mark, so a team
-    # created mid-turn inherits the parent's turn.
+    # busy-team.py compares this with the parent's live turn key, so a team
+    # created mid-turn inherits the parent's turn without a renderer too.
     _hook_busy_turn_key root_key
   elif [ "$agent_name" = grok ] && [ ! -e "$state_dir/busy-team/state.json" ]; then
     case "${_HOOK_INPUT:-}" in
@@ -1935,9 +1935,9 @@ _hook_pane_busy() {
   if [ -f "$cache_file" ]; then
     IFS= read -r cached <"$cache_file" || true
   fi
-  # The cache only avoids another provider call during the same turn. Its
-  # content is the identity, not a boolean, so a late Stop cannot disarm a
-  # newer turn. A failed cache write merely costs another provider call.
+  # The cache skips repeated transitions and gives a new Claude team its
+  # parent's live turn. Its content is the identity, not a boolean, so a
+  # late Stop cannot disarm a newer turn.
   if [ "$1" = set ] && [ "$cached" = "$_HOOK_BUSY_TURN_KEY" ]; then
     return 0
   fi
@@ -1961,8 +1961,7 @@ _hook_pane_busy() {
     # which still holds the mark until the next owned Stop or idle prompt.
     return 0
   fi
-  if [ "$team_status" = 1 ]; then
-    command -v term-pane-mark >/dev/null 2>&1 || return 0
+  if [ "$team_status" = 1 ] && command -v term-pane-mark >/dev/null 2>&1; then
     mark_args=("$mark_action" busy --owner "$PPID")
     [ -z "$token" ] || mark_args+=(--token "$token")
     term-pane-mark "${mark_args[@]}" >/dev/null 2>&1 || mark_status=$?
@@ -1978,6 +1977,12 @@ _hook_pane_busy() {
       mark_status=0
       term-pane-mark "$mark_action" busy --owner "$PPID" >/dev/null 2>&1 || mark_status=$?
     fi
+  elif [ "$team_status" = 1 ]; then
+    # There is nothing to render, but a new Claude child still needs the
+    # active root key to fence a delayed Stop from a different turn.
+    _hook_agent_name busy_agent
+    [ "$busy_agent" = claude ] || return 0
+    case "$_HOOK_BUSY_TURN_KEY" in *:) return 0 ;; esac
   fi
   if [ "$1" = set ] && [ "$mark_status" = 0 ]; then
     _hook_busy_cache_publish "$cache_file" "$_HOOK_BUSY_TURN_KEY" || true

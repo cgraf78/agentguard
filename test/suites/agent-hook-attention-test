@@ -312,6 +312,16 @@ _hook agent-hook-telemetry claude \
 _assert_eq "child lifecycle: idle backstop removes the last child and root" "no" \
   "$(if [[ -e $att_team ]]; then printf yes; else printf no; fi)"
 _assert_eq "child lifecycle: no providers means no presentation calls" "" "$(_notify_calls)"
+
+_case
+_hook agent-hook-prompt-submit claude "$(_payload '{prompt:"Earlier.",prompt_id:"old"}')"
+_hook agent-hook-prompt-submit claude "$(_payload '{prompt:"New work.",prompt_id:"new"}')"
+_hook agent-hook-telemetry claude \
+  "$(_payload '{hook_event_name:"SubagentStart",agent_id:"child-a",prompt_id:"new"}')"
+_hook agent-hook-stop claude \
+  "$(_payload '{hook_event_name:"Stop",prompt_id:"old",background_tasks:[]}')"
+_assert_eq "child lifecycle: a stale root snapshot cannot reconcile a newer child without a marker" \
+  '["child-a"]' "$(jq -c '.children | keys' "${ATT_FLAG%/*}/busy-team/state.json" 2>/dev/null)"
 unset ATT_HOOK_PATH ATT_HOOK_HOME
 
 _case
