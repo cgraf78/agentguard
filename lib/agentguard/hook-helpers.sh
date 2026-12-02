@@ -1748,15 +1748,8 @@ _hook_muse_side_session() {
     [ -n "$_HOOK_INPUT_SESSION" ] && [ "$_HOOK_INPUT_SESSION" != "$_HOOK_SESSION_KEY" ]
 }
 
-# Set or clear the busy mark on the agent's tmux pane, so the terminal can show
-# which agents are working. tmux-tools' term-pane-mark owns the mark and finds
-# the hook's pane even when an agent strips the tmux variables. --owner names
-# the agent process that runs this hook, and term-pane-mark changes the mark
-# only while that process is the pane terminal's foreground program: an agent
-# the outer one launches (a reviewer, Hive Memory's classifier) inherits the
-# pane but not its terminal, so it cannot set or clear the outer agent's mark.
-# Optional and best effort: without the command, or outside tmux, nothing is
-# marked.
+# When child hooks use a different session key, route their lifecycle
+# transitions to the parent's state without changing the caller's state.
 _hook_team_parent_state_dir() (
   # A child's key can select a different writable tier from its parent.
   # Resolve the parent's tier without changing the caller's hook state.
@@ -1764,10 +1757,10 @@ _hook_team_parent_state_dir() (
   printf '%s\n' "$_HOOK_STATE_ROOT/$1"
 )
 
+# Track observed child work independently of whether a pane can display it.
 _hook_team_busy() {
   local actor="$1" action="$2" agent_name payload state_dir session_key owner_map parent_file mapped=''
   local root_key=''
-  command -v term-pane-mark >/dev/null 2>&1 || return 1
   _hook_agent_name agent_name
   case "$agent_name" in codex | claude | grok | muse) ;; *) return 1 ;; esac
   if [ "$actor" = root ]; then
@@ -1863,10 +1856,9 @@ _hook_team_busy() {
 # this session, per the team state above: a Claude child counts from its
 # SubagentStart to its SubagentStop. Extensions use it to defer to a child
 # that still owns some follow-up work. Every doubt reads as "not working":
-# no team state (no child running, or no term-pane-mark, so busy marks never
-# ran), unreadable or malformed state, state from a release that recorded no
-# start times, and a last start six hours old or more, so a child whose Stop
-# never arrived cannot defer the parent forever.
+# no team state, unreadable or malformed state, state from a release that
+# recorded no start times, and a last start six hours old or more, so a child
+# whose Stop never arrived cannot defer the parent forever.
 _hook_child_working() {
   local child="${1:-}" file="${_HOOK_STATE_DIR:-}/busy-team/state.json" now=''
   [ -n "$child" ] && [ -n "${_HOOK_STATE_DIR:-}" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
@@ -1930,11 +1922,12 @@ _hook_busy_turn_key() {
 
 # $1 is set, clear, or idle. Idle is Claude's report that the parent and every
 # child agent are idle: it clears the direct mark like clear, and also retires
-# team children whose Stop never arrived.
+# team children whose Stop never arrived. Only the display calls need the
+# tmux-tools provider. It checks that --owner is still in the terminal's
+# foreground, so a reviewer launched by an agent cannot change its mark.
 _hook_pane_busy() {
   local token='' mark_status=0 cached='' cache_file team_status=0 mark_action="$1" busy_agent=''
   local -a mark_args
-  command -v term-pane-mark >/dev/null 2>&1 || return 0
   _hook_activity_is_foreground || return 0
   _hook_busy_turn_token token
   [ "$1" != idle ] || mark_action=clear
@@ -1969,6 +1962,7 @@ _hook_pane_busy() {
     return 0
   fi
   if [ "$team_status" = 1 ]; then
+    command -v term-pane-mark >/dev/null 2>&1 || return 0
     mark_args=("$mark_action" busy --owner "$PPID")
     [ -z "$token" ] || mark_args+=(--token "$token")
     term-pane-mark "${mark_args[@]}" >/dev/null 2>&1 || mark_status=$?

@@ -1024,6 +1024,8 @@ _assert_file_missing 'busy: late Claude child cannot revive a closed session' "$
 _claude_case retry-team
 _claude_prompt a
 TERM_PANE_MARK_FAIL_ONCE="$MOCK_BUSY_DIR/claude-retry-team.failed" _claude_child Start a asub-1
+_assert_eq 'child working: a failed pane set still records the running child' 0 \
+  "$(_claude_child_working asub-1)"
 _claude_stop a '[{"id":"asub-1","type":"subagent","status":"running"}]'
 _assert_eq 'busy: next event retries a failed Claude team set' \
   "team:$cb_session" "$(cat "$cb_state" 2>/dev/null)"
@@ -1037,6 +1039,8 @@ _claude_prompt a
 TERM_PANE_MARK_FAIL_ONCE="$MOCK_BUSY_DIR/claude-retry-end-first.failed" _claude_child Start a asub-1
 TERM_PANE_MARK_FAIL_ONCE="$MOCK_BUSY_DIR/claude-retry-end-second.failed" \
   _claude_end
+_assert_eq 'child working: a failed pane transition still retires the child' 1 \
+  "$(_claude_child_working asub-1)"
 _assert_file_missing 'busy: SessionEnd recovers direct mark after failed team transition' "$cb_state"
 
 _claude_case retry-replace
@@ -2299,8 +2303,8 @@ _assert_file_exists 'busy: owner-dir Interrupt keeps the sticky veto' \
   "$abortowner_state/muse-child-session"
 
 # The mark is optional: without term-pane-mark a hook still answers normally.
-# Drop every PATH entry that provides it (this suite's no-op stub, a host
-# install) and keep the rest, whose layout differs by platform (Termux).
+# Keep the platform's other tools but use a clean HOME so the hook will not
+# restore a real install from ~/.local/bin.
 no_mark_path=''
 IFS=: read -r -a busy_path_dirs <<<"$PATH"
 for busy_dir in "${busy_path_dirs[@]}"; do
@@ -2310,7 +2314,7 @@ _assert_eq "busy: the filtered PATH lacks term-pane-mark" "" \
   "$(PATH="$no_mark_path" command -v term-pane-mark)"
 # shellcheck disable=SC2016 # the child shell expands the script's variables
 busy_out=$(
-  PATH="$no_mark_path" "$BASH" -c '
+  HOME="$(_tmpdir)" PATH="$no_mark_path" "$BASH" -c '
     _HOOK_SELF=agent-hook-test
     source "$1"
     _hook_pane_busy set

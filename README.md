@@ -343,13 +343,16 @@ filter, compare its output, and prove a second reconciliation is unchanged.
 Optional integrations are detected at runtime: `hm` enables Hive Memory hook
 context when its config is available through `HIVE_MEMORY_CONFIG`, an absolute
 `XDG_CONFIG_HOME`, or `~/.config`; `sl`, `git`, and `jj` enable repository
-status context; `term-notify-sound` plays the `agent-hook-stop` and
-`agent-hook-notification` terminal notifications; `term-pane-mark` marks the
-agent's tmux pane busy from a submitted prompt or the first tool of a
-notification-started turn. Background child work keeps the pane busy when the
-host exposes a reliable parent task snapshot or child turn identity. Sessions
-an agent runs in the background of its own process mark nothing and clear
-nothing: Codex's transcript-less sessions, and Muse side sessions (its
+status context; `term-notify-sound` plays terminal notifications for attention
+events, including a failed turn reported as `StopFailure`; `term-pane-mark`
+marks the agent's tmux pane busy from a submitted prompt or the first tool
+of a notification-started turn. Background child work keeps the pane busy
+when the host exposes a reliable parent task snapshot or child turn identity.
+Child lifecycle tracking and bells do not require a pane marker or audit
+logging. AgentGuard does not set Herdr's native agent indicators.
+
+Sessions an agent runs in the background of its own process mark nothing and
+clear nothing: Codex's transcript-less sessions, and Muse side sessions (its
 reminder judge), whose tool events name a session other than
 `MUSE_SESSION_ID` with no `SubagentStart` before them. The
 pane terminal's foreground agent owns the mark, so launched agents cannot
@@ -539,7 +542,7 @@ knob gate before anything else runs.
   epoch), `_hook_write_atomic`
 - child lifecycle: `_hook_child_working <agent-id>` succeeds while that child
   has a turn in progress in this session (a Claude child from its
-  `SubagentStart` to its `SubagentStop`, as busy marks track it); missing,
+  `SubagentStart` to its `SubagentStop`, even without a pane marker); missing,
   unreadable, or older team state, and a last start six hours old or more,
   read as not working
 - target directory setup: `_hook_cd_to_target`
@@ -650,10 +653,12 @@ To add a new managed agent runtime:
   the foreground without `run_in_background`, because either way nobody
   receives the watcher's result; `AGENTGUARD_WATCH_BLOCK=1` blocks instead
   (see [watch obligations](docs/watch-protocol.md)).
+
 - `agent-hook-pre-search` dispatches file-search tool calls to agent-specific
   extensions and enforces nothing itself. `agent-hook-pre-search-muse` blocks
   Muse file searches that do not follow symlinks; uninspectable payloads fail
   open.
+
 - `agent-hook-post-bash` scans command stdout for high-confidence credential
   patterns. After a successful `git push` or `gh pr create`, `ready`, `reopen`,
   or `update-branch`, or output showing a push summary or a new pull-request
@@ -679,6 +684,7 @@ To add a new managed agent runtime:
   Muse's JSON output envelope (unwrapped only when the detected runtime is
   Muse, whose `exit_code`, or without one a `failed` or `timed_out`
   `terminal_status`, also decides whether the command failed).
+
 - `agent-hook-pre-edit` parses edited paths, blocks edits to secret and
   credential files (such as `.env`, SSH keys, `*.pem`, `credentials`, and
   `.netrc`), reminds once per user prompt on
@@ -687,6 +693,7 @@ To add a new managed agent runtime:
   the same file unless bypassed (`agentguard-churn-bypass on`, or
   `AGENTGUARD_EDIT_CHURN_BYPASS` in the hook environment), and leaves
   room for environment-specific generated-file or readonly-file guards.
+
 - `agent-hook-post-edit` formats changed files through
   `sley hook format --stdin`, one batch per directory so repo detection
   matches the old per-file path. It then lints every edited file with
@@ -701,6 +708,7 @@ To add a new managed agent runtime:
   hook/launcher environment to turn it off for all file types. Formatting still
   runs, and the commit gate still lints. Like the churn knobs, an `export` in
   an agent tool shell cannot reach hook processes.
+
 - `agent-hook-pre-mcp` guards MCP calls: it blocks a server after three
   consecutive failures, warns on exact `search_files` leaf-tool calls without
   a path filter, and warns once on exact `knowledge_load` leaf-tool calls
@@ -712,16 +720,21 @@ To add a new managed agent runtime:
   may never have seen it and repeated failures are often bad arguments
   rather than a down server. The expensive-call warnings are skipped for a
   blocked call.
+
 - `agent-hook-post-mcp` tracks MCP failure streaks for that circuit breaker:
   a success resets it, a failure (including a failed probe) counts, records
   the tool and error, and restarts the cooldown.
+
 - `agent-hook-session-start` detects repo type in `sl`, `git`, then `jj` order,
   reports uncommitted changes, warns on high disk usage, and injects Hive Memory
   startup context when `hm` is installed and configured.
+
 - `agent-hook-session-end` parses session metadata for agent-specific naming or
   sync extensions.
+
 - `agent-hook-compact` handles PreCompact: it tells Hive Memory the host is
   about to drop earlier context (see delivery tracking below).
+
 - `agent-hook-permission-request` (PermissionRequest) does nothing, not even
   an audit record, unless `AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` is set in
   the hook/launcher environment. Then, in a Claude Code `bypassPermissions`
@@ -731,10 +744,12 @@ To add a new managed agent runtime:
   `rm -rf` targets listed under Default Policy (see agent-hook-pre-bash(1)).
   See `agent-hook-permission-request(1)` and
   `agent-hook-permission-request-claude(1)`.
+
 - `agent-hook-prompt-submit` lets `hm hook prompt-submit` handle memory-intent
   reminders and context refresh decisions, then resets prompt-cycle state used
   by once-per-prompt guidance. The hook passes prompt text and path facts; it
   does not decide what should be written.
+
 - `agent-hook-stop` asks Hive Memory for any pending-memory reminder, runs its
   extensions, checks the session's watch obligations (once per prompt, a
   stderr reminder naming recorded pull requests with no live watcher and no
