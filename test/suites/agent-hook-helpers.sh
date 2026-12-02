@@ -84,16 +84,22 @@ TEST_SID="agent-hook-test-$$"
 export XDG_RUNTIME_DIR="$TEST_TMPDIR"
 export XDG_CACHE_HOME="$TEST_TMPDIR"
 
-# Lifecycle hooks mark the agent's tmux pane busy through PATH-visible
-# term-pane-mark, which finds a pane from the tmux variables or the controlling
-# terminal. Drop the variables and shadow the command with a no-op so a suite
-# run from a tmux pane never marks it busy; suites that assert marks install
-# their own logging stub ahead of this one. Fixtures that run the host's real
-# term-notify-sound can still ring and mark a pane pending, as before.
-unset TMUX TMUX_PANE
+# Neither busy marks nor bells may reach the user's pane, through inherited
+# mux identity or the controlling terminal. Suites that assert delivery use a
+# logging stub ahead of these no-ops.
+unset TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH
 mkdir -p "$TEST_TMPDIR/hermetic-bin"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$TEST_TMPDIR/hermetic-bin/term-pane-mark"
-chmod +x "$TEST_TMPDIR/hermetic-bin/term-pane-mark"
+for _provider in term-pane-mark term-notify-sound; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$TEST_TMPDIR/hermetic-bin/$_provider"
+  chmod +x "$TEST_TMPDIR/hermetic-bin/$_provider"
+done
+unset _provider
+# The hook adds a missing ~/.local/bin ahead of PATH. Keep that fallback
+# behind our stubs even when the test runner started with a sparse PATH.
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) [ ! -d "$HOME/.local/bin" ] || PATH="$PATH:$HOME/.local/bin" ;;
+esac
 export PATH="$TEST_TMPDIR/hermetic-bin:$PATH"
 
 PRE_MCP="$BIN_DIR/agent-hook-pre-mcp"

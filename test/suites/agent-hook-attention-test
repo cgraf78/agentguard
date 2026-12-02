@@ -66,8 +66,8 @@ _hook() {
   shift 3
   printf '%s' "$payload" |
     env "$@" AGENTGUARD_SESSION_ID="$ATT_SESSION" TMPDIR="$TEST_TMPDIR" \
-      AGENTGUARD_NAME="$agent" AGENTGUARD_TELEMETRY=0 ATT_LOG="$ATT_LOG" \
-      ATT_FLAG="$ATT_FLAG" PATH="$ATT_DIR/bin:$PATH" \
+      AGENTGUARD_NAME="$agent" AGENTGUARD_TELEMETRY="${ATT_TELEMETRY:-0}" ATT_LOG="$ATT_LOG" \
+      ATT_FLAG="$ATT_FLAG" PATH="${ATT_HOOK_PATH:-$ATT_DIR/bin:$PATH}" HOME="${ATT_HOOK_HOME:-$HOME}" \
       bash -c 'printf "%s" "$$" >"$1.owner"; "$2"; exit "$?"' _ "$ATT_LOG" \
       "$ATT_DIR/bin/$hook" >/dev/null 2>&1
   return "${PIPESTATUS[1]}"
@@ -261,6 +261,68 @@ _assert_eq "StopFailure: the next prompt clears blocked" "" "$(_flag)"
 _assert_contains "StopFailure: with a sticky clear" \
   "clear pending --if sticky --owner $(_owner) flag=absent" "$(_pending_calls)"
 _assert_eq "StopFailure: the pane no longer shows it" "" "$(_pending_kind)"
+
+# A Herdr install may have the notifier without a tmux pane marker, or
+# neither. Use a clean HOME because hooks restore ~/.local/bin on sparse PATHs.
+ATT_NO_PROVIDERS=''
+IFS=: read -r -a att_path_dirs <<<"$PATH"
+for att_path_dir in "${att_path_dirs[@]}"; do
+  if [[ ! -x $att_path_dir/term-pane-mark && ! -x $att_path_dir/term-notify-sound ]]; then
+    ATT_NO_PROVIDERS+="${ATT_NO_PROVIDERS:+:}$att_path_dir"
+  fi
+done
+mkdir "$ATT_DIR/sound-only" "$ATT_DIR/home"
+ln -s ../bin/term-notify-sound "$ATT_DIR/sound-only/term-notify-sound"
+ATT_HOOK_HOME="$ATT_DIR/home"
+ATT_HOOK_PATH="$ATT_DIR/sound-only:$ATT_NO_PROVIDERS"
+_assert_eq "StopFailure: notifier-only fixture has no marker" "" \
+  "$(PATH="$ATT_HOOK_PATH" command -v term-pane-mark)"
+for telemetry in 0 1; do
+  _case
+  _hook agent-hook-prompt-submit claude "$(_payload '{prompt:"Work.",prompt_id:"p1"}')"
+  ATT_TELEMETRY="$telemetry" _hook agent-hook-telemetry claude \
+    "$(_payload '{hook_event_name:"StopFailure",prompt_id:"p1"}')"
+  _assert_eq "StopFailure: notifier-only rings with telemetry=$telemetry" \
+    "--owner $(_owner) --kind blocked flag=absent" "$(_notify_calls)"
+  _hook agent-hook-prompt-submit claude "$(_payload '{prompt:"Retry.",prompt_id:"p2"}')"
+  _assert_eq "StopFailure: notifier-only rearm clears sticky state" "" "$(_flag)"
+done
+ATT_HOOK_PATH="$ATT_NO_PROVIDERS"
+_assert_eq "child lifecycle: providerless fixture has no notifier" "" \
+  "$(PATH="$ATT_HOOK_PATH" command -v term-notify-sound)"
+_case
+_hook agent-hook-prompt-submit claude "$(_payload '{prompt:"Work.",prompt_id:"p1"}')"
+_hook agent-hook-telemetry claude \
+  "$(_payload '{hook_event_name:"SubagentStart",agent_id:"child-a",prompt_id:"p1"}')"
+_hook agent-hook-telemetry claude \
+  "$(_payload '{hook_event_name:"SubagentStart",agent_id:"child-b",prompt_id:"p1"}')"
+att_team="${ATT_FLAG%/*}/busy-team/state.json"
+_assert_eq "child lifecycle: providerless starts are committed" "true" \
+  "$(jq -c '.pending == false and (.children | keys) == ["child-a", "child-b"]' "$att_team" 2>/dev/null)"
+att_state="${ATT_FLAG%/*}"
+_assert_eq "child lifecycle: the extension helper sees the running child" 0 \
+  "$(bash -c 'source "$1"; _HOOK_STATE_DIR=$2; _hook_child_working child-a; printf "%s" "$?"' \
+    _ "$HELPERS" "$att_state")"
+_hook agent-hook-telemetry claude \
+  "$(_payload '{hook_event_name:"StopFailure",agent_id:"child-a",prompt_id:"p1"}')"
+_assert_eq "child lifecycle: child failure retires only its own state" '["child-b"]' \
+  "$(jq -c '.children | keys' "$att_team" 2>/dev/null)"
+_hook agent-hook-telemetry claude \
+  "$(_payload '{hook_event_name:"Notification",notification_type:"idle_prompt",prompt_id:"p1"}')"
+_assert_eq "child lifecycle: idle backstop removes the last child and root" "no" \
+  "$(if [[ -e $att_team ]]; then printf yes; else printf no; fi)"
+_assert_eq "child lifecycle: no providers means no presentation calls" "" "$(_notify_calls)"
+
+_case
+_hook agent-hook-prompt-submit claude "$(_payload '{prompt:"Earlier.",prompt_id:"old"}')"
+_hook agent-hook-prompt-submit claude "$(_payload '{prompt:"New work.",prompt_id:"new"}')"
+_hook agent-hook-telemetry claude \
+  "$(_payload '{hook_event_name:"SubagentStart",agent_id:"child-a",prompt_id:"new"}')"
+_hook agent-hook-stop claude \
+  "$(_payload '{hook_event_name:"Stop",prompt_id:"old",background_tasks:[]}')"
+_assert_eq "child lifecycle: a stale root snapshot cannot reconcile a newer child without a marker" \
+  '["child-a"]' "$(jq -c '.children | keys' "${ATT_FLAG%/*}/busy-team/state.json" 2>/dev/null)"
+unset ATT_HOOK_PATH ATT_HOOK_HOME
 
 _case
 _hook agent-hook-prompt-submit claude "$(_payload '{prompt:"Work.",prompt_id:"p1"}')"

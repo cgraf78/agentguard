@@ -138,12 +138,14 @@ their JSON payload, so their richer session-state precedence remains in
 Optional integrations are detected at runtime: `hm` enables Hive Memory hook
 context when its config is available through `HIVE_MEMORY_CONFIG`, an absolute
 `XDG_CONFIG_HOME`, or `~/.config`; `sl`, `git`, and `jj` enable repository
-status context; `term-notify-sound` plays the `agent-hook-stop` and
-`agent-hook-notification` terminal notifications; `term-pane-mark` marks the
-agent's tmux pane busy from a submitted prompt until the turn ends, changed
-only by the pane terminal's foreground agent so agents it launches cannot
-clear it early (both commands come from
-[tmux-tools](https://github.com/cgraf78/tmux-tools)); and
+status context; `term-notify-sound` plays terminal notifications for attention
+events, including a failed turn reported as `StopFailure`; `term-pane-mark`
+marks the agent's tmux pane busy from a submitted prompt until the turn ends.
+Only the pane terminal's foreground agent can change the mark, so agents it
+launches cannot clear it early. Both commands come from
+[tmux-tools](https://github.com/cgraf78/tmux-tools), but child lifecycle
+tracking and bells do not require the pane marker or audit logging.
+Herdr retains its native agent indicators. Separately,
 `claude-templates` enables a Claude-specific maintenance hook when that
 command is installed.
 
@@ -272,7 +274,7 @@ knob gate before anything else runs.
   epoch), `_hook_write_atomic`
 - child lifecycle: `_hook_child_working <agent-id>` succeeds while that child
   has a turn in progress in this session (a Claude child from its
-  `SubagentStart` to its `SubagentStop`, as busy marks track it); missing,
+  `SubagentStart` to its `SubagentStop`, even without a pane marker); missing,
   unreadable, or older team state, and a last start six hours old or more,
   read as not working
 - target directory setup: `_hook_cd_to_target`

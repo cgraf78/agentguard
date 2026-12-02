@@ -254,10 +254,11 @@ trap _cleanup EXIT
 AGENTGUARD_TELEMETRY_DIR="$(_tmpdir)/telemetry"
 export AGENTGUARD_TELEMETRY_DIR
 
-# term-notify-sound logs every bell under the state home too; a suite that
-# runs a real hook with the real HOME must not add its bells to that log.
+# Keep the real provider away from the caller's terminal and state even
+# during tests that construct their own PATH instead of using our stubs.
 TERM_NOTIFY_LOG="$(_tmpdir)/term-notify-sound.log"
-export TERM_NOTIFY_LOG
+TERM_NOTIFY_TTY="$(_tmpdir)/term-notify-sound.tty"
+export TERM_NOTIFY_LOG TERM_NOTIFY_TTY
 
 # ---------------------------------------------------------------------------
 # Common test setup

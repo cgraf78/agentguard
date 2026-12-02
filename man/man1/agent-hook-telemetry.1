@@ -41,8 +41,8 @@ A
 or
 .B Interrupt
 event for the foreground turn ends it without a Stop callback, and only this
-hook is wired to those events, so it also clears the agent's busy tmux pane
-mark with
+hook is wired to those events. It settles the turn's lifecycle and, when
+the pane marker is available, clears the agent's busy tmux pane mark with
 .BR "term-pane-mark clear busy" ,
 whether or not recording is enabled.
 A subagent's event (one carrying
@@ -161,10 +161,13 @@ replaces it.
 The team state also records each child's latest start time, which hook
 extensions read through
 .BR _hook_child_working .
+Neither lifecycle tracking nor bells require the pane marker or audit
+recording. Herdr retains its native agent indicators.
 .SH ENVIRONMENT
 .TP
 .B AGENTGUARD_TELEMETRY
-Set to 0, false, no, or off to disable recording.
+Set to 0, false, no, or off to disable recording. Lifecycle and attention
+handling still run.
 .TP
 .B AGENTGUARD_TELEMETRY_DIR
 Absolute path of the telemetry root; relative values are ignored.

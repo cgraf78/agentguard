@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep one pane busy while a root or its observed background work runs."""
+"""Track an agent's background work and optionally reflect it on a tmux pane."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,8 +19,11 @@ SAFE_TOKEN = re.compile(r"^[A-Za-z0-9:._-]{1,256}$")
 
 
 def mark(action: str, owner: str, token: str) -> bool:
-    """Update the owned pane while the state lock still orders hook events."""
-    args = ["term-pane-mark", action, "busy", "--owner", owner, "--token", token]
+    """Project lifecycle state to an optional provider while events stay ordered."""
+    provider = shutil.which("term-pane-mark")
+    if provider is None:
+        return True
+    args = [provider, action, "busy", "--owner", owner, "--token", token]
     try:
         result = subprocess.run(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=1.5
@@ -52,7 +56,7 @@ def publish(path: Path, state: dict[str, object]) -> None:
 
 
 def child_cache(directory: Path, child: str, turn: str | None) -> None:
-    """Publish a cheap first-tool check only after the marker succeeds."""
+    """Publish a cheap first-tool check after the transition commits."""
     cache_path = directory / ("child." + child)
     if turn is None:
         cache_path.unlink(missing_ok=True)
@@ -415,8 +419,9 @@ def run() -> int:
             )
             if before == after and not state.get("pending"):
                 return 0
-            # If the process dies before tmux accepts the mark, the next
-            # event retries instead of trusting an incomplete transition.
+            # Publish child lifetimes before optional display I/O. Readers
+            # use this state even when the provider fails; pending only says
+            # that the next event must retry the projection under this lock.
             was_pending = bool(state.get("pending"))
             state["pending"] = True
             publish(state_path, state)
