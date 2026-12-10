@@ -173,8 +173,9 @@ if you use it.
   default, and values above `999999` are capped there. Every session start,
   and context compaction where the runtime wires `agent-hook-compact`
   (PreCompact: Claude Code, Codex, and Muse), clears the session's counts,
-  except in Hive Memory backend jobs, which share their parent's session. Older counter files from the lifetime-count
-  format read as no recent edits and are rewritten on the next edit. Run
+  except in Hive Memory backend jobs, which share their parent's session.
+  Older counter files from the lifetime-count format read as no recent edits
+  and are rewritten on the next edit. Run
   `agentguard-churn-bypass on` for a deliberate mid-session edit
   pass (writes a session-scoped marker the agent itself can manage);
   `AGENTGUARD_EDIT_CHURN_BYPASS=1` in the hook/launcher environment bypasses

@@ -48,8 +48,10 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
 - `agent-hook-pre-edit` warns after `AGENTGUARD_EDIT_CHURN_WARN` edits to a
   file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits, counting only
   edits from the last `AGENTGUARD_EDIT_CHURN_WINDOW_MIN` minutes. Defaults are
-  `5`, `10`, and `30`. Session start and `agent-hook-compact` clear the
-  counts. Run
+  `5`, `10`, and `30`; a value that is not a positive whole number uses the
+  default, and values above `999999` are capped there. Session start and
+  `agent-hook-compact` clear the counts, except in Hive Memory backend jobs,
+  which share their parent's session. Run
   `agentguard-churn-bypass on` for a deliberate mid-session edit
   pass, or set `AGENTGUARD_EDIT_CHURN_BYPASS=1` in the hook/launcher
   environment for a launch-time bypass.

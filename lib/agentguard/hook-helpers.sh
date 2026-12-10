@@ -2086,22 +2086,26 @@ _HOOK_EDIT_CHURN_TAG='agentguard-edit-churn-v2'
 # "practically never" (a hook-env way to loosen the guard), so it is capped,
 # not reset; the cap keeps `minutes * 60` far from overflow. The digits are
 # spelled out because a `[0-9]` range also matches non-ASCII digits in some
-# UTF-8 locales, which `$((10#...))` then rejects. Leading zeros are stripped
-# before the length check, and forced base 10 keeps `08` from reading as
-# octal.
+# UTF-8 locales, which `$((10#...))` then rejects. A value longer than six
+# digits is capped only when a nonzero digit precedes its last six, so
+# leading zeros never count; checking that prefix in one pattern match keeps
+# the cost linear even for a pathological env value (stripping zeros one at
+# a time copies the string per zero). Forced base 10 keeps `08` from
+# reading as octal.
 _hook_edit_churn_number() {
-  local _hook_ecn_value="$2"
+  local _hook_ecn_value="$2" _hook_ecn_len
   case "$_hook_ecn_value" in
     '' | *[!0123456789]*) _hook_ecn_value="$3" ;;
     *)
-      while [ "${_hook_ecn_value#0}" != "$_hook_ecn_value" ]; do
-        _hook_ecn_value="${_hook_ecn_value#0}"
-      done
-      case "$_hook_ecn_value" in
-        '') _hook_ecn_value="$3" ;;
-        ???????*) _hook_ecn_value=999999 ;;
-        *) _hook_ecn_value=$((10#$_hook_ecn_value)) ;;
-      esac
+      _hook_ecn_len=${#_hook_ecn_value}
+      if [ "$_hook_ecn_len" -gt 6 ]; then
+        case "${_hook_ecn_value:0:_hook_ecn_len-6}" in
+          *[123456789]*) _hook_ecn_value=999999 ;;
+          *) _hook_ecn_value="${_hook_ecn_value:_hook_ecn_len-6}" ;;
+        esac
+      fi
+      _hook_ecn_value=$((10#$_hook_ecn_value))
+      [ "$_hook_ecn_value" -gt 0 ] || _hook_ecn_value="$3"
       ;;
   esac
   printf -v "$1" '%s' "$_hook_ecn_value"

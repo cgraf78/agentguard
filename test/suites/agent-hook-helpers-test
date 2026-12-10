@@ -208,14 +208,15 @@ _assert_eq "churn scan: a missing file reads as zero" "0" \
 # passing vacuously.
 churn_digit_locale=''
 for _loc in en_US.UTF-8 en_US.utf8 C.UTF-8; do
-  if LC_ALL="$_loc" bash -c 'case "１" in [0-9]) exit 0 ;; esac; exit 1' 2>/dev/null; then
+  # Probe with the exact character the cases below use (fullwidth three).
+  if LC_ALL="$_loc" bash -c 'case "３" in [0-9]) exit 0 ;; esac; exit 1' 2>/dev/null; then
     churn_digit_locale="$_loc"
     break
   fi
 done
 if [ -n "$churn_digit_locale" ]; then
   _assert_eq "churn scan: a non-ASCII digit line is skipped ($churn_digit_locale)" "2" \
-    "$(LC_ALL="$churn_digit_locale" _churn_scan_case "$tag\n999000\n１２\n999999\n" 1000000 1800 2>/dev/null)"
+    "$(LC_ALL="$churn_digit_locale" _churn_scan_case "$tag\n999000\n３３\n999999\n" 1000000 1800 2>/dev/null)"
 else
   echo "SKIP: churn scan non-ASCII digits (no locale where [0-9] matches them)"
 fi
@@ -261,6 +262,24 @@ _assert_eq "churn window: a value too long for arithmetic is capped" "999999" \
   "$(_churn_window_case 99999999999999999999)"
 _assert_eq "churn window: leading zeros don't count toward the cap" "5" "$(_churn_window_case 0000005)"
 _assert_eq "churn window: all zeros fall back" "30" "$(_churn_window_case 000)"
+_assert_eq "churn window: many leading zeros before a small value" "1" \
+  "$(_churn_window_case 0000000000001)"
+_assert_eq "churn window: a zero prefix before a six-digit tail keeps the tail" "999999" \
+  "$(_churn_window_case 00000999999)"
+
+# Parsing stays linear in the value's length: a hook-env value of 30000
+# zeros used to take seconds per hook with a zero-at-a-time strip, on every
+# edit. Whole-second granularity with a 3 s ceiling is 100x the linear cost.
+_churn_long_zeros=$(printf '%030000d' 5)
+_churn_long_start=$SECONDS
+_churn_long_out=$(_churn_window_case "$_churn_long_zeros")
+_churn_long_elapsed=$((SECONDS - _churn_long_start))
+_assert_eq "churn window: 30000 leading zeros parse to the value" "5" "$_churn_long_out"
+if [ "$_churn_long_elapsed" -le 3 ]; then
+  _pass "churn window: 30000 leading zeros parse quickly (${_churn_long_elapsed}s)"
+else
+  _fail "churn window: 30000 leading zeros took ${_churn_long_elapsed}s"
+fi
 if [ -n "$churn_digit_locale" ]; then
   _assert_eq "churn window: non-ASCII digits fall back ($churn_digit_locale)" "30" \
     "$(LC_ALL="$churn_digit_locale" _churn_window_case ３ 2>/dev/null)"
