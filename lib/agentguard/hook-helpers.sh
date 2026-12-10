@@ -1835,16 +1835,16 @@ _hook_team_busy() {
   printf '%s' "$payload" | python3 "$_HOOK_BIN_DIR/../lib/agentguard/busy-team.py" \
     "$state_dir" "$session_key" "$PPID" "$agent_name" "$actor" "$action" \
     ${root_key:+"$root_key"} >/dev/null 2>&1 && {
-    if [ "$agent_name" = muse ] && [ "$actor" = root ]; then
-      if [ "$action" = set ]; then
-        _hook_busy_cache_publish "$owner_map" "$session_key" || return 2
-      elif [ "$action" = end ]; then
-        IFS= read -r mapped <"$owner_map" 2>/dev/null || mapped=''
-        [ "$mapped" != "$session_key" ] || rm -f -- "$owner_map" 2>/dev/null || true
+      if [ "$agent_name" = muse ] && [ "$actor" = root ]; then
+        if [ "$action" = set ]; then
+          _hook_busy_cache_publish "$owner_map" "$session_key" || return 2
+        elif [ "$action" = end ]; then
+          IFS= read -r mapped <"$owner_map" 2>/dev/null || mapped=''
+          [ "$mapped" != "$session_key" ] || rm -f -- "$owner_map" 2>/dev/null || true
+        fi
       fi
-    fi
-    return 0
-  }
+      return 0
+    }
   # A failed transition may already own the stable team token. Do not mix it
   # with a direct per-turn marker; the next hook can retry pending state. A
   # broken Python before first publication retains the original provider path.
@@ -2443,12 +2443,52 @@ _hook_fits_environment() {
   [ "${#1}" -le 120000 ]
 }
 
+# Succeeds when the cached payload is a Codex code-mode call: the `exec` tool
+# (`functions.exec` in namespaced form), whose tool_input.command is a
+# JavaScript program that calls `tools.exec_command(...)` and other tools, not
+# shell text. Codex delivers it to the shell hooks even though their matcher
+# does not name `exec`, so the matcher cannot drop it without dropping real
+# shell calls. Shell guards would misread the program (a long one trips the
+# classifier's word limits), and add no protection: every command or patch it
+# runs reaches the hooks again as its own `Bash` or `apply_patch` call.
+#
+# The exception is `write_stdin`: Codex runs no hook for it, inside code mode
+# or out, so typing into a shell session the program opened is never
+# inspected on its own. A program that mentions it keeps the whole-program
+# parse, as before code mode was recognized. A top-level `write_stdin` call
+# is the same unhooked gap with or without code mode. The test is textual,
+# an accepted low residual risk: dynamic property access
+# (`tools["write_"+"stdin"]`, `tools[name]`, Unicode escapes) misses it, and
+# the whole-program parse caught typed text only when it was literal.
+#
+# Only Codex and only these tool names: another runtime's `exec` and Codex's
+# `Bash`, `shell`, and `exec_command` stay guarded. The substring tests keep
+# every other call free of a jq fork: in JSON text, `exec` directly followed
+# by an unescaped `"` ends a string token, so it is present whenever the tool
+# name is spelled plainly. A name spelled with escapes misses the skip and is
+# guarded as before. jq must see exactly one JSON value: the command parse
+# reads every value in the stream, so a second one could carry a command past
+# a skip decided by the first.
+_hook_codex_code_mode_call() {
+  [[ "${_HOOK_INPUT:-}" == *'exec"'* ]] || return 1
+  [[ "$_HOOK_INPUT" == *write_stdin* ]] && return 1
+  local _cm_agent _cm_tool
+  _hook_agent_name _cm_agent
+  [ "$_cm_agent" = codex ] || return 1
+  _cm_tool=$(printf '%s' "$_HOOK_INPUT" |
+    jq -rs 'select(length == 1) | .[0].tool_name? | strings' 2>/dev/null) || return 1
+  case "$_cm_tool" in
+    exec | functions.exec) return 0 ;;
+  esac
+  return 1
+}
+
 # Parses the shell command from hook JSON input. Caches the full JSON in
 # _HOOK_INPUT (same contract as _hook_parse_mcp) so agent-specific and local
 # extensions can read additional fields. Sets AGENTGUARD_CMD_TRIMMED (full command,
 # exported for local `-work` variants) and AGENTGUARD_CMD_LINE1 (first line only, for
 # command-detection guards that must ignore heredoc bodies). Exits early if no
-# command.
+# command, or for a Codex code-mode program (_hook_codex_code_mode_call).
 _hook_parse_command() {
   _hook_read_input || exit 0
   # A payload is present (genuinely empty stdin already returned above). If we
@@ -2494,6 +2534,13 @@ _hook_parse_command() {
   # normal allow response; jq 1.7 decodes a lone \u0000 to an empty string.
   # _hook_finish always exits.
   [ -n "$cmd" ] || _hook_finish
+  # Allow a Codex code-mode program without the shell parse or extensions.
+  # The program goes into this hook's record as its command, so the audit
+  # text survives even when the recorder's event record is lost.
+  if _hook_codex_code_mode_call; then
+    AGENTGUARD_CMD_TRIMMED="$cmd"
+    _hook_finish
+  fi
   _hook_cd_to_command_cwd "$_can_block"
   # Strip leading whitespace exactly like the historical
   # `sed 's/^[[:space:]]*//'` (every line: sed is line-oriented, so a leading
@@ -3669,6 +3716,9 @@ _hook_hm_emitted_context() {
 
 # Forget every recorded tail and overflow count (a new context epoch).
 _hook_hm_forget_tail() {
+  # An empty state dir would aim the glob at the filesystem root.
+  [ -n "$_HOOK_STATE_DIR" ] || return 0
+  # shellcheck disable=SC2115 # Guarded non-empty just above.
   rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX"* 2>/dev/null || true
 }
 

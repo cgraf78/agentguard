@@ -539,6 +539,92 @@ _run_hook_as codex "" "$PRE_EDIT" "$codex_patch"
 _assert_eq "codex apply_patch: edit files from tool_input.command" "/tmp/test/a.py" \
   "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/codex/thread-P" | jq -r '.edit_files[0]')"
 
+# Codex code mode: the `exec` tool's input is a JavaScript program, not shell
+# text. The shell hooks allow it without parsing and still record it; the
+# commands it runs arrive as their own Bash calls and stay guarded. The
+# program below trips the classifier's word limit and embeds a blocked
+# command and a patch, so any shell parsing of it would block.
+_fresh_root
+codex_js_words=$(printf '1, %.0s' $(seq 1 2100))
+codex_js=$(printf '%s\n' \
+  'const r = await tools.exec_command({cmd:"grep -r foo /"});' \
+  'text(r.output);' \
+  "const big = [${codex_js_words}1];" \
+  'await tools.apply_patch("*** Begin Patch\n*** Add File: /tmp/test/x.py\n+x\n*** End Patch\n");')
+codex_exec_payload() { # event tool_name tool_use_id
+  jq -cn --arg event "$1" --arg tool "$2" --arg id "$3" --arg program "$codex_js" \
+    '{session_id:"thread-X",hook_event_name:$event,tool_name:$tool,tool_use_id:$id,tool_input:{command:$program}}'
+}
+codex_x_dir="$AGENTGUARD_TELEMETRY_DIR/sessions/codex/thread-X"
+_run_hook_as codex "" "$PRE_BASH" "$(codex_exec_payload PreToolUse exec call_js)"
+_assert_eq "codex exec: pre-bash allows the program" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
+_assert_eq "codex exec: pre-bash records ok for the exec call" "agent-hook-pre-bash exec call_js ok" \
+  "$(_dir_records "$codex_x_dir" | jq -r '[.hook, .tool_name, .tool_use_id, .outcome] | join(" ")')"
+# The record keeps the program, unparsed, so the audit text survives a lost
+# recorder event.
+_assert_eq "codex exec: pre-bash record keeps the program as its command" "$codex_js" \
+  "$(_dir_records "$codex_x_dir" | jq -r '.command')"
+# The namespaced tool name is code mode too, and so is a Codex runtime known
+# only from its environment (no AGENTGUARD_NAME identity).
+_run_hook_as codex "" "$PRE_BASH" "$(codex_exec_payload PreToolUse functions.exec call_fx)"
+_assert_eq "codex exec: functions.exec is allowed too" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
+_run_hook_as "" "CODEX_THREAD_ID=thread-X" "$PRE_BASH" "$(codex_exec_payload PreToolUse exec call_env)"
+_assert_eq "codex exec: env-detected Codex is allowed too" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
+_assert_eq "codex exec: env-detected Codex records under codex" "ok" \
+  "$(_dir_records "$codex_x_dir" | jq -r 'select(.tool_use_id == "call_env") | .outcome')"
+
+# Codex runs no hook for write_stdin, so text a program types into a shell
+# session it opened is never inspected on its own; such a program keeps the
+# whole-program parse, which blocks this one as it did before code mode was
+# recognized (the template literal reads as a shell command substitution).
+# shellcheck disable=SC2016 # Literal JavaScript, not shell expansions.
+codex_stdin_js='const s = await tools.exec_command({cmd:"bash", tty:true});
+await tools.write_stdin({session_id:s.session_id, chars:`grep -r foo /
+`});'
+_run_hook_as codex "" "$PRE_BASH" \
+  "$(jq -cn --arg program "$codex_stdin_js" '{session_id:"thread-X",hook_event_name:"PreToolUse",tool_name:"exec",tool_use_id:"call_stdin",tool_input:{command:$program}}')"
+_assert_eq "codex exec: a write_stdin program keeps the full parse" "2" "$HOOK_EXIT"
+_assert_contains "codex exec: the write_stdin program's typed command is blocked" \
+  "rg instead of grep -r" "$HOOK_STDERR"
+# Post-bash skips its scans too (nested calls get their own): this output
+# would otherwise draw the credential warning.
+codex_aws_key="AKIA""IOSFODNN7EXAMPLE" # gitleaks:allow
+_run_hook_as codex "" "$BIN_DIR/agent-hook-post-bash" \
+  "$(codex_exec_payload PostToolUse exec call_js | jq -c --arg out "$codex_aws_key" '. + {tool_response:$out}')"
+_assert_eq "codex exec: post-bash skips the program and its output" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
+_assert_eq "codex exec: post-bash records ok" "ok" \
+  "$(_dir_records "$codex_x_dir" | jq -r 'select(.hook == "agent-hook-post-bash") | .outcome')"
+
+# The nested command the program runs reaches pre-bash as its own Bash call.
+_run_hook_as codex "" "$PRE_BASH" \
+  '{"session_id":"thread-X","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"exec-1","tool_input":{"command":"grep -r foo /"}}'
+_assert_eq "codex exec: nested Bash call still blocked" "2" "$HOOK_EXIT"
+_assert_contains "codex exec: nested Bash call block reason" "rg instead of grep -r" "$HOOK_STDERR"
+
+# Only the top-level tool name counts: an `"exec"` token elsewhere in the
+# payload, or Codex's other shell tool names, keep the guards.
+_run_hook_as codex "" "$PRE_BASH" \
+  '{"session_id":"thread-X","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"grep -r foo /","description":"exec"}}'
+_assert_eq "codex exec: decoy exec token in tool_input still blocked" "2" "$HOOK_EXIT"
+# A second JSON value after an `exec` object must not ride on its skip: the
+# command parse reads every value in the stream.
+_run_hook_as codex "" "$PRE_BASH" \
+  '{"session_id":"thread-X","tool_name":"exec"} {"tool_input":{"command":"grep -r foo /"}}'
+_assert_eq "codex exec: trailing second JSON value still blocked" "2" "$HOOK_EXIT"
+for codex_shell_tool in exec_command functions.exec_command shell; do
+  _run_hook_as codex "" "$PRE_BASH" \
+    "{\"session_id\":\"thread-X\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"$codex_shell_tool\",\"tool_input\":{\"cmd\":\"grep -r foo /\"}}"
+  _assert_eq "codex exec: $codex_shell_tool still blocked" "2" "$HOOK_EXIT"
+done
+
+# Another runtime's tool named `exec` is shell text there and stays guarded.
+for codex_other_agent in claude muse agent; do
+  _run_hook_as "$codex_other_agent" "" "$PRE_BASH" "$(codex_exec_payload PreToolUse exec call_js)"
+  _assert_eq "codex exec: $codex_other_agent exec tool still guarded" "2" "$HOOK_EXIT"
+  _assert_contains "codex exec: $codex_other_agent exec tool hits the word limit" \
+    "more than 2048 words" "$HOOK_STDERR"
+done
+
 # Gemini: the state key is the CLI pid, but records file under the payload's
 # real session id so pid reuse and `/clear` cannot merge sessions.
 _fresh_root

@@ -247,6 +247,12 @@ Extension scripts are sourced, not executed:
   the hook's filename, so any runtime identity can have its own extension.
 - `-work` files are environment-specific overlays.
 
+Neither kind sees a Codex code-mode `exec` call, except one whose program
+mentions `write_stdin`: the shell hooks allow the others before extensions
+run, while those take the normal path, extensions included, because Codex
+runs no hook for `write_stdin` (see
+`share/agentguard/integrations/codex/README.md`).
+
 Each hook emits one JSON response through `_hook_finish`, except that a
 switched-off `agent-hook-permission-request` prints `{}` from the helpers'
 knob gate before anything else runs.

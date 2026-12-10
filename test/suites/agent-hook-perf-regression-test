@@ -121,6 +121,19 @@ _assert_eq "jq: invalid payload still costs exactly one jq" "1" "$count"
 count=$(_parse_jq_calls '{"tool_input":{"command":"ls"}}' 1)
 _assert_eq "jq: telemetry record adds exactly one jq" "2" "$count"
 
+# Codex code mode: the `exec` check runs jq only when the payload holds a
+# string ending in `exec`, and an `exec` program skips the Codex cwd check
+# and everything after the command parse. An ordinary Codex Bash call pays
+# the command parse plus that cwd check, as before.
+codex_bash_count=$(AGENTGUARD_NAME=codex _parse_jq_calls '{"tool_name":"Bash","tool_input":{"command":"ls"}}')
+_assert_eq "jq: codex Bash call costs the parse and cwd check only" "2" "$codex_bash_count"
+count=$(AGENTGUARD_NAME=codex _parse_jq_calls '{"tool_name":"Bash","tool_input":{"command":"ls","description":"exec"}}')
+_assert_eq "jq: codex Bash call with an exec token adds one jq" "$((codex_bash_count + 1))" "$count"
+count=$(AGENTGUARD_NAME=codex _parse_jq_calls '{"tool_name":"exec","tool_input":{"command":"text(1)"}}')
+_assert_eq "jq: codex exec program costs the parse and the name check only" "2" "$count"
+count=$(AGENTGUARD_NAME=claude _parse_jq_calls '{"tool_name":"exec","tool_input":{"command":"ls"}}')
+_assert_eq "jq: another runtime's exec call costs exactly one jq" "1" "$count"
+
 echo "=== perf-regression: refresh skipped without session fields ==="
 
 _refresh_jq_calls() {

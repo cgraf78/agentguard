@@ -178,7 +178,7 @@ normal finish path.
 | `duration_ms` | all | Hook wall time, including session resolution. |
 | `blocked`, `warnings`, `reminders` | hook | Messages the hook emitted, in order. |
 | `context` | hook | Model-visible context the hook injected. |
-| `command` | hook | Shell command parsed by a Bash guard. |
+| `command` | hook | Shell command parsed by a Bash guard. For a Codex code-mode `exec` call, the JavaScript program: recorded unparsed, or as the parsed text when the program mentions `write_stdin` and takes the shell parse. |
 | `edit_files` | hook | Files parsed by an edit guard. |
 | `mcp_server` | hook | Server parsed by an MCP guard. |
 | `decision` | hook | Permission decision a PermissionRequest hook answered with (`allow`); omitted when it left the prompt to the user. |
