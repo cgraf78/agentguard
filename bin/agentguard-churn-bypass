@@ -96,7 +96,7 @@ _churn_bypass_summary() {
     for file in "$dir/edit-churn"/*; do
       # A `~` name is a write a killed hook left half done
       # (_hook_write_atomic's temporary), not a file's counter.
-      case "$file" in *~*) continue ;; esac
+      case "${file##*/}" in *~*) continue ;; esac
       [ -f "$file" ] || continue
       _hook_edit_churn_scan "$file" "$now" "$((minutes * 60))"
       [ "$_HOOK_EDIT_CHURN_COUNT" -gt 0 ] || continue

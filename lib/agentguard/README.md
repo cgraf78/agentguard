@@ -279,9 +279,12 @@ knob gate before anything else runs.
   (delivery-tracking policy per runtime lives in `_hook_hm_delivery_policy`)
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
-- state helpers: `_hook_edit_churn_file`, `_hook_edit_churn_record`,
-  `_hook_edit_churn_scan` (edits in the window: sets
-  `_HOOK_EDIT_CHURN_COUNT`), `_hook_edit_churn_window`,
+- state helpers: `_hook_edit_churn_file <path>`,
+  `_hook_edit_churn_record <counter> <epoch> <window-minutes>`,
+  `_hook_edit_churn_scan <counter> <epoch> <window-seconds> [keep]` (sets
+  `_HOOK_EDIT_CHURN_COUNT`, and with `keep` `_HOOK_EDIT_CHURN_KEPT`),
+  `_hook_edit_churn_window <var>`, `_hook_edit_churn_number <var> <value>
+  <default>`, `_hook_edit_churn_span <var> <minutes>`,
   `_hook_edit_churn_clear`, `_hook_counter_read`,
   `_hook_counter_increment`, `_hook_counter_reset`, `_hook_now` (current
   epoch), `_hook_write_atomic`

@@ -2079,20 +2079,29 @@ _hook_counter_reset() {
 # rewrites it in this format. Migration therefore needs no separate step.
 _HOOK_EDIT_CHURN_TAG='agentguard-edit-churn-v2'
 
-# Store $2 in the variable named by $1 when it is a positive whole number of
-# at most six digits, else default $3. The churn knobs (window, warn, block)
+# Store $2 in the variable named by $1 when it is a positive whole number,
+# capped at 999999, else default $3. The churn knobs (window, warn, block)
 # share this so a typo can neither disable the guard nor raise a Bash error
-# that fails the pre-edit hook closed on every edit. The digits are spelled
-# out because a `[0-9]` range also matches non-ASCII digits in some UTF-8
-# locales, which `$((10#...))` then rejects. Six digits keep `minutes * 60`
-# far from overflow; forced base 10 keeps `08` from reading as octal.
+# that fails the pre-edit hook closed on every edit. A huge value still means
+# "practically never" (a hook-env way to loosen the guard), so it is capped,
+# not reset; the cap keeps `minutes * 60` far from overflow. The digits are
+# spelled out because a `[0-9]` range also matches non-ASCII digits in some
+# UTF-8 locales, which `$((10#...))` then rejects. Leading zeros are stripped
+# before the length check, and forced base 10 keeps `08` from reading as
+# octal.
 _hook_edit_churn_number() {
   local _hook_ecn_value="$2"
   case "$_hook_ecn_value" in
-    '' | *[!0123456789]* | ???????*) _hook_ecn_value="$3" ;;
+    '' | *[!0123456789]*) _hook_ecn_value="$3" ;;
     *)
-      _hook_ecn_value=$((10#$_hook_ecn_value))
-      [ "$_hook_ecn_value" -gt 0 ] || _hook_ecn_value="$3"
+      while [ "${_hook_ecn_value#0}" != "$_hook_ecn_value" ]; do
+        _hook_ecn_value="${_hook_ecn_value#0}"
+      done
+      case "$_hook_ecn_value" in
+        '') _hook_ecn_value="$3" ;;
+        ???????*) _hook_ecn_value=999999 ;;
+        *) _hook_ecn_value=$((10#$_hook_ecn_value)) ;;
+      esac
       ;;
   esac
   printf -v "$1" '%s' "$_hook_ecn_value"

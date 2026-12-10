@@ -55,8 +55,8 @@ or
 in the hook or launcher environment to bypass the churn guard for the
 whole session.
 .PP
-For the warn, block, and window settings, zero, a non-numeric value, or
-more than six digits falls back to the default.
+For the warn, block, and window settings, zero or a non-numeric value
+falls back to the default, and a value above 999999 is capped there.
 .SH EXIT STATUS
 .TP
 .B 0

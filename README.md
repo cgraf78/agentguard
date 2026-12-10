@@ -170,9 +170,10 @@ if you use it.
   file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits, counting only
   edits from the last `AGENTGUARD_EDIT_CHURN_WINDOW_MIN` minutes. Defaults are
   `5`, `10`, and `30`; a value that is not a positive whole number uses the
-  default. Every session start, and context compaction where the runtime
-  wires `agent-hook-compact` (PreCompact: Claude Code, Codex, and Muse),
-  clears the session's counts. Older counter files from the lifetime-count
+  default, and values above `999999` are capped there. Every session start,
+  and context compaction where the runtime wires `agent-hook-compact`
+  (PreCompact: Claude Code, Codex, and Muse), clears the session's counts,
+  except in Hive Memory backend jobs, which share their parent's session. Older counter files from the lifetime-count
   format read as no recent edits and are rewritten on the next edit. Run
   `agentguard-churn-bypass on` for a deliberate mid-session edit
   pass (writes a session-scoped marker the agent itself can manage);
@@ -549,9 +550,12 @@ knob gate before anything else runs.
   `_hook_hm_tool_complete`, `_hook_hm_stop`
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
-- state helpers: `_hook_edit_churn_file`, `_hook_edit_churn_record`,
-  `_hook_edit_churn_scan` (edits in the window: sets
-  `_HOOK_EDIT_CHURN_COUNT`), `_hook_edit_churn_window`,
+- state helpers: `_hook_edit_churn_file <path>`,
+  `_hook_edit_churn_record <counter> <epoch> <window-minutes>`,
+  `_hook_edit_churn_scan <counter> <epoch> <window-seconds> [keep]` (sets
+  `_HOOK_EDIT_CHURN_COUNT`, and with `keep` `_HOOK_EDIT_CHURN_KEPT`),
+  `_hook_edit_churn_window <var>`, `_hook_edit_churn_number <var> <value>
+  <default>`, `_hook_edit_churn_span <var> <minutes>`,
   `_hook_edit_churn_clear`, `_hook_counter_read`,
   `_hook_counter_increment`, `_hook_counter_reset`, `_hook_now` (current
   epoch), `_hook_write_atomic`
@@ -750,8 +754,9 @@ To add a new managed agent runtime:
 
 - `agent-hook-session-start` detects repo type in `sl`, `git`, then `jj` order,
   reports uncommitted changes, warns on high disk usage, and injects Hive Memory
-  startup context when `hm` is installed and configured. It also clears the
-  session's edit-churn bypass marker and churn counts.
+  startup context when `hm` is installed and configured. Outside Hive Memory
+  backend jobs, it also clears the session's edit-churn bypass marker and
+  churn counts.
 
 - `agent-hook-session-end` parses session metadata for agent-specific naming or
   sync extensions.

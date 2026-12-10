@@ -157,6 +157,24 @@ _assert_contains "status: ignores a leftover temporary" \
   "files edited in the last 30 minutes: 1," "$CLI_STDOUT"
 rm -f "$_churn_counter~12345"
 
+# Only the counter's own name is checked for `~`: a session key (or state
+# root) containing one must not hide every counter.
+_tilde_sid="agent-churn~tilde-$$"
+_run_hook_tilde() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$_tilde_sid"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+  )
+  _run_hook_env "$@"
+}
+_run_hook_tilde "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/t.py"}}'
+_run_cli "$_tilde_sid" status
+_assert_contains "status: a session key with ~ still counts its files" \
+  "files edited in the last 30 minutes: 1," "$CLI_STDOUT"
+
 # The shell's own window knob sets the span it reports.
 _RUN_CLI_ENV=(AGENTGUARD_EDIT_CHURN_WINDOW_MIN=1)
 _run_cli "$TEST_SID" status

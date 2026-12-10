@@ -201,11 +201,24 @@ _assert_eq "churn scan: an empty file reads as zero" "0" \
 _assert_eq "churn scan: a missing file reads as zero" "0" \
   "$(bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800; printf "%s" "$_HOOK_EDIT_CHURN_COUNT"' \
     _ "$HELPERS" "$churn_dir/missing")"
-# In a UTF-8 locale a `[0-9]` range can match non-ASCII digits, which
-# `$((10#...))` rejects with an error that would abort the whole scan (and
-# with it the guard). Such a line must be skipped like any other garbage.
-_assert_eq "churn scan: a non-ASCII digit line is skipped in a UTF-8 locale" "2" \
-  "$(LC_ALL=C.UTF-8 _churn_scan_case "$tag\n999000\n１２\n999999\n" 1000000 1800 2>/dev/null)"
+# In some UTF-8 locales (glibc en_US, not C.UTF-8) a `[0-9]` range matches
+# non-ASCII digits, which `$((10#...))` rejects with an error that would
+# abort the whole scan (and with it the guard). Find such a locale; without
+# one the bug cannot show here, so the cases below report SKIP instead of
+# passing vacuously.
+churn_digit_locale=''
+for _loc in en_US.UTF-8 en_US.utf8 C.UTF-8; do
+  if LC_ALL="$_loc" bash -c 'case "１" in [0-9]) exit 0 ;; esac; exit 1' 2>/dev/null; then
+    churn_digit_locale="$_loc"
+    break
+  fi
+done
+if [ -n "$churn_digit_locale" ]; then
+  _assert_eq "churn scan: a non-ASCII digit line is skipped ($churn_digit_locale)" "2" \
+    "$(LC_ALL="$churn_digit_locale" _churn_scan_case "$tag\n999000\n１２\n999999\n" 1000000 1800 2>/dev/null)"
+else
+  echo "SKIP: churn scan non-ASCII digits (no locale where [0-9] matches them)"
+fi
 _assert_eq "churn scan: the kept list holds the counted stamps in order" "999000,999999," \
   "$(
     printf '%s\n998000\n999000\n999999\n' "$tag" >"$churn_file"
@@ -243,9 +256,17 @@ _assert_eq "churn window: zero falls back" "30" "$(_churn_window_case 0)"
 _assert_eq "churn window: non-numeric falls back" "30" "$(_churn_window_case 1h)"
 _assert_eq "churn window: negative falls back" "30" "$(_churn_window_case -5)"
 _assert_eq "churn window: six digits are accepted" "999999" "$(_churn_window_case 999999)"
-_assert_eq "churn window: seven digits fall back" "30" "$(_churn_window_case 1000000)"
-_assert_eq "churn window: non-ASCII digits fall back in a UTF-8 locale" "30" \
-  "$(LC_ALL=C.UTF-8 _churn_window_case ３ 2>/dev/null)"
+_assert_eq "churn window: a larger value is capped, not reset" "999999" "$(_churn_window_case 1000000)"
+_assert_eq "churn window: a value too long for arithmetic is capped" "999999" \
+  "$(_churn_window_case 99999999999999999999)"
+_assert_eq "churn window: leading zeros don't count toward the cap" "5" "$(_churn_window_case 0000005)"
+_assert_eq "churn window: all zeros fall back" "30" "$(_churn_window_case 000)"
+if [ -n "$churn_digit_locale" ]; then
+  _assert_eq "churn window: non-ASCII digits fall back ($churn_digit_locale)" "30" \
+    "$(LC_ALL="$churn_digit_locale" _churn_window_case ３ 2>/dev/null)"
+else
+  echo "SKIP: churn window non-ASCII digits (no locale where [0-9] matches them)"
+fi
 
 # The same validation guards the warn and block thresholds; a bad value
 # falls back to the caller's default instead of raising a Bash error.
