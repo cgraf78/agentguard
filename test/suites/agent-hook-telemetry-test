@@ -2,6 +2,7 @@
 # agent-hook-telemetry-test — audit telemetry records and the read-side CLI.
 
 # shellcheck disable=SC1090,SC1091,SC2030,SC2031 # dynamic helper path; subshell env fixtures.
+# shellcheck disable=SC2016 # fixture scripts expand in the hook, not here.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
 . "$AGENTGUARD_TEST_HELPERS"
 
@@ -366,6 +367,307 @@ printf '%s' '{"hook_event_name":"Stop","session_id":"payload-only-sid"}' |
   env -u AGENTGUARD_SESSION_ID AGENTGUARD_NAME=agent "$BIN_DIR/agent-hook-stop" >/dev/null 2>&1
 _assert_eq "stop hook: recorded under the payload session id" "true" \
   "$(compgen -G "$AGENTGUARD_TELEMETRY_DIR/sessions/agent/payload-only-sid/*-stop.json" >/dev/null && echo true || echo false)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== hook records: phase timings ==="
+
+# The `env bash` hooks run the first bash on PATH.
+read -r _env_bash_major _ <<<"$(bash -c 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"')"
+# Pre-bash's secure launcher picks its own Bash 4+ from fixed locations
+# (Homebrew first, /bin/bash later), so ask the hook process itself: a probe
+# extension reports the version it runs under. It writes beside itself: the
+# secure launcher scrubs the environment, so no path can be passed in.
+# The trailing newline matters: `read` fails on a final unterminated line.
+_pre_bash_home="$(_tmpdir)"
+_install_hook_fixture "$_pre_bash_home" agent-hook-pre-bash
+printf '%s\n' 'printf "%s %s\n" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}" >"${BASH_SOURCE[0]}.version"' \
+  >"$_pre_bash_home/bin/agent-hook-pre-bash-work"
+_fresh_root
+_run_hook "$_pre_bash_home/bin/agent-hook-pre-bash" \
+  '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls -la; true"}}'
+_pre_bash_rec=$(_records)
+read -r _pre_bash_major _pre_bash_minor <"$_pre_bash_home/bin/agent-hook-pre-bash-work.version" ||
+  _pre_bash_major=0 _pre_bash_minor=0
+_assert_eq "phases: pre-bash probe extension ran" "true" \
+  "$([ "$_pre_bash_major" -ge 4 ] && echo true || echo "false (got '$_pre_bash_major')")"
+
+# Succeeds when record $1 has a phases object of numbers, including every
+# phase named in the remaining arguments.
+_phases_ok() {
+  local rec="$1" phase
+  # jq 1.6 `-e` succeeds on empty input, so a missing record must fail here.
+  [ -n "$rec" ] || return 1
+  jq -e '(.phases | type) == "object" and (.phases | length) > 0 and
+    ([.phases[] | type] | all(. == "number")) and (has("phases_unavailable") | not)' \
+    <<<"$rec" >/dev/null || return 1
+  shift
+  for phase in "$@"; do
+    jq -e --arg p "$phase" '.phases | has($p)' <<<"$rec" >/dev/null || return 1
+  done
+}
+
+# Succeeds when the phases of record $1, except `launch` (which starts before
+# the record clock), add up to its duration_ms.
+_phases_sum_to_duration() {
+  [ -n "$1" ] || return 1
+  jq -e '([.phases | to_entries[] | select(.key != "launch") | .value] | add) as $sum
+    | (($sum - .duration_ms) | fabs) < 0.01' <<<"$1" >/dev/null
+}
+
+if [ "$_env_bash_major" -ge 5 ]; then
+  _fresh_root
+  _run_hook "$BIN_DIR/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  rec=$(_records)
+  if _phases_ok "$rec" launch load policy finish; then
+    _pass "phases: stop record has numeric launch/load/policy/finish phases"
+  else
+    _fail "phases: stop record has numeric launch/load/policy/finish phases (got $(jq -c .phases <<<"$rec"))"
+  fi
+  if _phases_sum_to_duration "$rec"; then
+    _pass "phases: phases after launch add up to duration_ms"
+  else
+    _fail "phases: phases after launch add up to duration_ms (got $(jq -c '[.duration_ms, .phases]' <<<"$rec"))"
+  fi
+  _assert_eq "phases: no hm_exit when Hive Memory is off" "false" "$(jq 'has("hm_exit")' <<<"$rec")"
+  _assert_eq "phases: no error_tail on a clean exit" "false" "$(jq 'has("error_tail")' <<<"$rec")"
+
+  # The payload read is its own phase.
+  _fresh_root
+  _run_hook "$BIN_DIR/agent-hook-post-bash" \
+    '{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"x"}}'
+  rec=$(_records)
+  if _phases_ok "$rec" input policy; then
+    _pass "phases: post-bash times the payload read as input"
+  else
+    _fail "phases: post-bash times the payload read as input (got $(jq -c .phases <<<"$rec"))"
+  fi
+
+  # An extension is timed under its own file name, whatever files exist, and
+  # is sourced with no positional parameters.
+  _fresh_root
+  ext_home="$(_tmpdir)"
+  _install_hook_fixture "$ext_home" agent-hook-stop
+  printf '%s\n' 'printf "%s" "$#" >"$AGENTGUARD_TEST_EXT_ARGC"' 'sleep 0.06' \
+    >"$ext_home/bin/agent-hook-stop-work"
+  _RUN_HOOK_ENV=(AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=agent
+    AGENTGUARD_TEST_EXT_ARGC="$TEST_TMPDIR/ext-argc")
+  _run_hook_env "$ext_home/bin/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  rec=$(_records)
+  if _phases_ok "$rec" ext:agent-hook-stop-work; then
+    _pass "phases: extension keyed by its file name"
+  else
+    _fail "phases: extension keyed by its file name (got $(jq -c .phases <<<"$rec"))"
+  fi
+  # A lower bound only: the extension sleeps at least this long however
+  # loaded the host is, so the check cannot flake.
+  _assert_eq "phases: extension time charged to the extension" "true" \
+    "$(jq '.phases["ext:agent-hook-stop-work"] >= 50' <<<"$rec")"
+  _assert_eq "phases: extension sourced without positional parameters" "0" \
+    "$(cat "$TEST_TMPDIR/ext-argc" 2>/dev/null)"
+  if _phases_sum_to_duration "$rec"; then
+    _pass "phases: extension phase stays inside duration_ms"
+  else
+    _fail "phases: extension phase stays inside duration_ms (got $(jq -c '[.duration_ms, .phases]' <<<"$rec"))"
+  fi
+
+  # Hive Memory: its own phase and its exit status. The stub fails so the
+  # status is distinguishable from a default.
+  _fresh_root
+  hm_home="$(_tmpdir)"
+  mkdir -p "$hm_home/bin"
+  : >"$hm_home/config.toml"
+  printf '#!/bin/sh\nprintf "hm %%s\\n" "$*" >>"%s/calls"\nexit 3\n' "$hm_home" >"$hm_home/bin/hm"
+  chmod +x "$hm_home/bin/hm"
+  _RUN_HOOK_ENV=(-u XDG_CONFIG_HOME AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME=agent AGENTGUARD_HIVE_MEMORY_HOOKS=1
+    HIVE_MEMORY_CONFIG="$hm_home/config.toml" PATH="$hm_home/bin:$PATH")
+  _run_hook_env "$BIN_DIR/agent-hook-post-bash" \
+    '{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"x"}}'
+  rec=$(_records)
+  _assert_contains "phases: the hm stub ran" "hm hook tool-complete" "$(cat "$hm_home/calls" 2>/dev/null)"
+  if _phases_ok "$rec" hm; then
+    _pass "phases: Hive Memory call timed as hm"
+  else
+    _fail "phases: Hive Memory call timed as hm (got $(jq -c .phases <<<"$rec"))"
+  fi
+  _assert_eq "phases: hm exit status recorded" "3" "$(jq -r .hm_exit <<<"$rec")"
+else
+  echo "  SKIP: phases: PATH bash is older than 5; covered by the unavailable cases below"
+fi
+
+# Post-edit splits formatting from linting; a stub sley stands in for both.
+if [ "$_env_bash_major" -ge 5 ]; then
+  _fresh_root
+  sley_home="$(_tmpdir)"
+  mkdir -p "$sley_home/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$sley_home/bin/sley"
+  chmod +x "$sley_home/bin/sley"
+  : >"$sley_home/a.py"
+  _RUN_HOOK_ENV=(AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=agent
+    PATH="$sley_home/bin:$PATH")
+  _run_hook_env "$BIN_DIR/agent-hook-post-edit" \
+    "$(jq -cn --arg f "$sley_home/a.py" '{hook_event_name:"PostToolUse",tool_name:"Edit",tool_input:{file_path:$f}}')"
+  rec=$(_records)
+  if _phases_ok "$rec" format lint; then
+    _pass "phases: post-edit times format and lint separately"
+  else
+    _fail "phases: post-edit times format and lint separately (got $(jq -c .phases <<<"$rec"))"
+  fi
+  _fresh_root
+  _RUN_HOOK_ENV+=(AGENTGUARD_POST_EDIT_LINT=0)
+  _run_hook_env "$BIN_DIR/agent-hook-post-edit" \
+    "$(jq -cn --arg f "$sley_home/a.py" '{hook_event_name:"PostToolUse",tool_name:"Edit",tool_input:{file_path:$f}}')"
+  _assert_eq "phases: no lint phase when edit-time lint is off" "false" \
+    "$(_records | jq '.phases | has("lint")')"
+fi
+
+# Pre-bash (the probe run above): the classifier path has its own phase.
+rec="$_pre_bash_rec"
+if [ "$_pre_bash_major" -ge 5 ]; then
+  if _phases_ok "$rec" launch load input classify policy ext:agent-hook-pre-bash-work finish; then
+    _pass "phases: pre-bash classifier path times classify"
+  else
+    _fail "phases: pre-bash classifier path times classify (got $(jq -c .phases <<<"$rec"))"
+  fi
+  if _phases_sum_to_duration "$rec"; then
+    _pass "phases: pre-bash phases add up to duration_ms"
+  else
+    _fail "phases: pre-bash phases add up to duration_ms (got $(jq -c '[.duration_ms, .phases]' <<<"$rec"))"
+  fi
+else
+  _assert_eq "phases: pre-bash under Bash 4 flags timing unavailable" "true" \
+    "$(jq -r .phases_unavailable <<<"$rec")"
+fi
+
+# Shells without EPOCHREALTIME record that timing was unavailable instead of
+# forking a clock. Unsetting the variable simulates Bash < 5 under any Bash.
+_fresh_root
+printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
+  AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+    bash -c 'unset EPOCHREALTIME; _HOOK_SELF=agent-hook-stop; source "$1"; exit 0' _ \
+    "$AGENTGUARD_ROOT/lib/agentguard/hook-helpers.sh" >/dev/null 2>&1
+rec=$(_records)
+_assert_eq "phases unavailable: flagged" "true" "$(jq -r .phases_unavailable <<<"$rec")"
+_assert_eq "phases unavailable: no phases object" "false" "$(jq 'has("phases")' <<<"$rec")"
+
+# A real Bash 3 when the host has one (AGENTGUARD_TEST_BASH3, or a Bash 3
+# /bin/bash as on stock macOS).
+_bash3="${AGENTGUARD_TEST_BASH3:-}"
+if [ -z "$_bash3" ] && [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" = 3 ]; then
+  _bash3=/bin/bash
+fi
+if [ -n "$_bash3" ]; then
+  _fresh_root
+  printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      "$_bash3" "$BIN_DIR/agent-hook-stop" >/dev/null 2>&1
+  rec=$(_records)
+  _assert_eq "phases unavailable (bash 3): flagged" "true" "$(jq -r .phases_unavailable <<<"$rec")"
+  _assert_eq "phases unavailable (bash 3): no phases object" "false" "$(jq 'has("phases")' <<<"$rec")"
+fi
+
+# Every literal phase name in the code is documented in the schema doc's
+# phase table and in agent-hook-telemetry(1), so neither can drift.
+_phase_names=$(cd "$AGENTGUARD_ROOT" &&
+  cat bin/agent-hook-* lib/agentguard/*.sh |
+  sed -nE '/^[[:space:]]*#/d; s/.*_hook_(phase|timed) ([a-z][a-z_-]*).*/\2/p' | sort -u)
+_assert_contains "phase drift: code names phases" "classify" "$_phase_names"
+# First cell of each phase-table row, one backticked name per line.
+_phase_doc_names=$(sed -n '/^### Phase timings/,/^```/p' "$AGENTGUARD_ROOT/docs/telemetry.md" |
+  awk -F'|' '/^\| `/ {print $2}' | grep -oE '`[^`]+`' | tr -d '`' | sed 's/<file>$//')
+# Bold words of the man page's phase list (`.B name`, `.BR name ,`,
+# `.RB ( name ,`), from `.B phases` to the end of the list, one per line.
+_phase_man_names=$(sed -n '/^\.B phases$/,/^to its milliseconds/p' \
+  "$AGENTGUARD_ROOT/man/man1/agent-hook-telemetry.1" |
+  sed -nE 's/^\.(B|BR|RB \() ([a-z:_-]+).*/\2/p')
+for _phase in $_phase_names launch ext:; do
+  _assert_eq "phase drift: docs table lists $_phase" "true" \
+    "$(grep -qFx -- "$_phase" <<<"$_phase_doc_names" && echo true || echo false)"
+  _assert_eq "phase drift: man page lists $_phase" "true" \
+    "$(grep -qFx -- "$_phase" <<<"$_phase_man_names" && echo true || echo false)"
+done
+
+# Event records time agent-hook-telemetry itself and carry neither field.
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$PRE_TOOL"
+_assert_eq "phases: not on event records" "false" \
+  "$(_records | jq 'has("phases") or has("phases_unavailable")')"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== hook records: error_tail ==="
+
+# Guard hooks capture their stderr under Bash 4.1+ (pre-bash's own Bash, as
+# probed above). An internal failure keeps the last three lines, where a
+# fatal Bash error lands, capped at 1 KiB in total.
+if [ "$_pre_bash_major" -gt 4 ] || { [ "$_pre_bash_major" -eq 4 ] && [ "$_pre_bash_minor" -ge 1 ]; }; then
+  err_home="$(_tmpdir)"
+  _install_hook_fixture "$err_home" agent-hook-pre-bash
+  printf '%s\n' 'for i in 1 2 3 4 5; do echo "line $i" >&2; done' \
+    'echo "$agentguard_error_tail_unset_variable"' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_eq "error_tail: internal error blocks" "blocked" "$(jq -r .outcome <<<"$rec")"
+  _assert_eq "error_tail: three lines" "3" "$(jq -r '.error_tail | split("\n") | length' <<<"$rec")"
+  _assert_eq "error_tail: earlier lines dropped" "line 4|line 5" \
+    "$(jq -r '.error_tail | split("\n")[:2] | join("|")' <<<"$rec")"
+  _assert_contains "error_tail: ends with the fatal Bash error" \
+    "agentguard_error_tail_unset_variable: unbound variable" \
+    "$(jq -r '.error_tail | split("\n")[2]' <<<"$rec")"
+  if [ "$_pre_bash_major" -ge 5 ]; then
+    _assert_eq "error_tail: crashed extension's phase still closed" "true" \
+      "$(jq '.phases | has("ext:agent-hook-pre-bash-work")' <<<"$rec")"
+  fi
+
+  # A non-fatal internal error (in a `$(...)` inside a shipped library file)
+  # is followed by more output; it is kept ahead of the last two lines.
+  printf '%s\n' 'x=$(echo "$agentguard_error_tail_subshell_unset")' \
+    >"$err_home/lib/agentguard/error-tail-fixture.sh"
+  printf '%s\n' 'source "$_AGENTGUARD_LIB_DIR/error-tail-fixture.sh"' \
+    'for i in 1 2 3 4; do echo "after $i" >&2; done' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_eq "error_tail: non-fatal internal error blocks" "blocked" "$(jq -r .outcome <<<"$rec")"
+  _assert_contains "error_tail: non-fatal internal error kept first" \
+    "agentguard_error_tail_subshell_unset: unbound variable" \
+    "$(jq -r '.error_tail | split("\n")[0]' <<<"$rec")"
+  _assert_eq "error_tail: then the last two lines" "after 3|after 4" \
+    "$(jq -r '.error_tail | split("\n")[1:] | join("|")' <<<"$rec")"
+  rm -f "$err_home/lib/agentguard/error-tail-fixture.sh"
+
+  long_line=$(printf 'x%.0s' $(seq 1 700))
+  printf '%s\n' "for i in 1 2 3; do echo '$long_line' >&2; done" \
+    'echo "$agentguard_error_tail_unset_variable"' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  _assert_eq "error_tail: capped at 1024 bytes" "1024" \
+    "$(_records | jq -j .error_tail | LC_ALL=C wc -c | tr -d ' ')"
+
+  # A cut through a multibyte character drops it rather than leaving a
+  # replacement character that would push the field past the cap. 300
+  # two-byte characters per line put the 1024-byte cut mid-character.
+  wide_line=$(printf 'é%.0s' $(seq 1 300))
+  printf '%s\n' "for i in 1 2 3; do echo '$wide_line' >&2; done" 'exit 1' \
+    >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_eq "error_tail: multibyte cut stays within 1024 bytes" "1023" \
+    "$(jq -j .error_tail <<<"$rec" | LC_ALL=C wc -c | tr -d ' ')"
+  _assert_eq "error_tail: multibyte cut leaves no replacement character" "false" \
+    "$(jq '.error_tail | contains("�")' <<<"$rec")"
+
+  # A deliberate block is not an internal error.
+  _fresh_root
+  _run_hook "$PRE_BASH" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
+  _assert_eq "error_tail: absent on a policy block" "false" "$(_records | jq 'has("error_tail")')"
+else
+  echo "  SKIP: error_tail: pre-bash's Bash cannot capture hook stderr (needs Bash 4.1+)"
+fi
+unset _RUN_HOOK_ENV
 
 # ---------------------------------------------------------------------------
 echo ""
