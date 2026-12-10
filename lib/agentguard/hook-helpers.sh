@@ -1835,16 +1835,16 @@ _hook_team_busy() {
   printf '%s' "$payload" | python3 "$_HOOK_BIN_DIR/../lib/agentguard/busy-team.py" \
     "$state_dir" "$session_key" "$PPID" "$agent_name" "$actor" "$action" \
     ${root_key:+"$root_key"} >/dev/null 2>&1 && {
-    if [ "$agent_name" = muse ] && [ "$actor" = root ]; then
-      if [ "$action" = set ]; then
-        _hook_busy_cache_publish "$owner_map" "$session_key" || return 2
-      elif [ "$action" = end ]; then
-        IFS= read -r mapped <"$owner_map" 2>/dev/null || mapped=''
-        [ "$mapped" != "$session_key" ] || rm -f -- "$owner_map" 2>/dev/null || true
+      if [ "$agent_name" = muse ] && [ "$actor" = root ]; then
+        if [ "$action" = set ]; then
+          _hook_busy_cache_publish "$owner_map" "$session_key" || return 2
+        elif [ "$action" = end ]; then
+          IFS= read -r mapped <"$owner_map" 2>/dev/null || mapped=''
+          [ "$mapped" != "$session_key" ] || rm -f -- "$owner_map" 2>/dev/null || true
+        fi
       fi
-    fi
-    return 0
-  }
+      return 0
+    }
   # A failed transition may already own the stable team token. Do not mix it
   # with a direct per-turn marker; the next hook can retry pending state. A
   # broken Python before first publication retains the original provider path.
@@ -2443,12 +2443,40 @@ _hook_fits_environment() {
   [ "${#1}" -le 120000 ]
 }
 
+# Succeeds when the cached payload is a Codex code-mode call: the `exec` tool,
+# whose tool_input.command is a JavaScript program that calls
+# `tools.exec_command(...)` and other tools, not shell text. Codex delivers it
+# to the shell hooks even though their matcher does not name `exec`, so the
+# matcher cannot drop it without dropping real shell calls. Shell guards would
+# misread the program (a long one trips the classifier's word limits), and add
+# no protection: every command or patch it runs reaches the hooks again as its
+# own `Bash` or `apply_patch` call. The agent-hook-telemetry recorder keeps the
+# program itself.
+#
+# Only Codex and only this tool name: another runtime's `exec` and Codex's
+# `Bash`, `shell`, and `exec_command` stay guarded. The substring test keeps
+# every other call free of a jq fork: `"exec"` with both quotes unescaped can
+# only be a whole JSON string token, so it is present whenever the tool name
+# is spelled plainly. A name spelled with escapes misses the skip and is
+# guarded as before. jq must see exactly one JSON value: the command parse
+# below reads every value in the stream, so a second one could carry a
+# command past a skip decided by the first.
+_hook_codex_code_mode_call() {
+  [[ "${_HOOK_INPUT:-}" == *'"exec"'* ]] || return 1
+  local _cm_agent _cm_tool
+  _hook_agent_name _cm_agent
+  [ "$_cm_agent" = codex ] || return 1
+  _cm_tool=$(printf '%s' "$_HOOK_INPUT" |
+    jq -rs 'select(length == 1) | .[0].tool_name? | strings' 2>/dev/null) || return 1
+  [ "$_cm_tool" = exec ]
+}
+
 # Parses the shell command from hook JSON input. Caches the full JSON in
 # _HOOK_INPUT (same contract as _hook_parse_mcp) so agent-specific and local
 # extensions can read additional fields. Sets AGENTGUARD_CMD_TRIMMED (full command,
 # exported for local `-work` variants) and AGENTGUARD_CMD_LINE1 (first line only, for
 # command-detection guards that must ignore heredoc bodies). Exits early if no
-# command.
+# command, or for a Codex code-mode program (_hook_codex_code_mode_call).
 _hook_parse_command() {
   _hook_read_input || exit 0
   # A payload is present (genuinely empty stdin already returned above). If we
@@ -2472,6 +2500,8 @@ _hook_parse_command() {
     fi
     exit 0
   fi
+  # Allow without parsing; the exit trap still writes this hook's record.
+  _hook_codex_code_mode_call && _hook_finish
   # One jq pass serves as both the validity check and the extraction: jq
   # exits nonzero on unparsable input and prints nothing for valid JSON
   # without a command field, which are exactly the two old branches below.
@@ -3669,6 +3699,9 @@ _hook_hm_emitted_context() {
 
 # Forget every recorded tail and overflow count (a new context epoch).
 _hook_hm_forget_tail() {
+  # An empty state dir would aim the glob at the filesystem root.
+  [ -n "$_HOOK_STATE_DIR" ] || return 0
+  # shellcheck disable=SC2115 # Guarded non-empty just above.
   rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX"* 2>/dev/null || true
 }
 

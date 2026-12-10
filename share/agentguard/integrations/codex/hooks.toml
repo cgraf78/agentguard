@@ -10,6 +10,9 @@ hooks = true
 # agent-hook-* entry here so base Codex config stays agentguard-complete.
 # Depending on the Codex runtime, shell commands arrive as either Bash or
 # exec_command tool calls; both carry shell text and need the same guards.
+# Code mode's `exec` tool (a JavaScript program) also reaches the shell hooks
+# although no matcher names it; the hooks skip it, and the commands it runs
+# arrive as their own Bash calls (see README.md).
 # File edits likewise arrive as Edit/Write or apply_patch, depending on
 # whether the runtime exposes Claude-compatible or Codex API tool names.
 

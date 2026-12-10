@@ -35,6 +35,19 @@ Codex 0.165.0 still reports its session directory instead of the shell's
 context includes this guidance. The protected-home guards remain enabled.
 Runtimes that report the corrected native `cwd` need no configuration change.
 
+Codex code mode runs a JavaScript program through a tool named `exec`; the
+program calls `tools.exec_command(...)`, `tools.apply_patch(...)`, and other
+tools. Codex delivers that call's `PreToolUse` to the shell hooks with the
+program in `tool_input.command`, even though their matcher does not name
+`exec`, so the matcher cannot exclude it without dropping real shell calls. The
+shell hooks allow it without parsing or running hook extensions, for Codex and
+that tool name only, and still write their decision record. Each command or
+patch the program runs reaches the hooks again as its own `Bash` or
+`apply_patch` call, where every guard and extension applies, and the telemetry
+recorder keeps the program itself. A guard therefore refuses the offending
+nested call rather than the whole program, so statements before it have
+already run.
+
 Codex also sends shell output as a string without an exit status. AgentGuard
 keeps that status unknown; output text cannot establish success. Watch
 obligations remain conservative, and an unknown-status merge or close prompts
