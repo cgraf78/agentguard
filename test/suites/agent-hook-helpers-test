@@ -220,18 +220,27 @@ if [ -n "$churn_digit_locale" ]; then
 else
   echo "SKIP: churn scan non-ASCII digits (no locale where [0-9] matches them)"
 fi
-_assert_eq "churn scan: the kept list holds the counted stamps in order" "999000,999999," \
-  "$(
-    printf '%s\n998000\n999000\n999999\n' "$tag" >"$churn_file"
-    bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800 keep; printf "%s" "$_HOOK_EDIT_CHURN_KEPT" | tr "\n" ","' \
-      _ "$HELPERS" "$churn_file"
-  )"
+# Print "count:kept,..." for counter content $1 scanned at 1000000 with a
+# 1800 s window, keeping the newest $2 stamps ('' keeps none).
+_churn_keep_case() {
+  # shellcheck disable=SC2059 # the fixture content is the format on purpose.
+  printf "$1" >"$churn_file"
+  bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800 $3
+    printf "%s:" "$_HOOK_EDIT_CHURN_COUNT"
+    for s in ${_HOOK_EDIT_CHURN_KEPT[@]+"${_HOOK_EDIT_CHURN_KEPT[@]}"}; do printf "%s," "$s"; done' \
+    _ "$HELPERS" "$churn_file" "$2"
+}
+_assert_eq "churn scan: the kept list holds the counted stamps in order" "2:999000,999999," \
+  "$(_churn_keep_case "$tag\n998000\n999000\n999999\n" 10)"
 _assert_eq "churn scan: readers skip building the kept list" "2:" \
-  "$(
-    printf '%s\n998000\n999000\n999999\n' "$tag" >"$churn_file"
-    bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800; printf "%s:%s" "$_HOOK_EDIT_CHURN_COUNT" "$_HOOK_EDIT_CHURN_KEPT"' \
-      _ "$HELPERS" "$churn_file"
-  )"
+  "$(_churn_keep_case "$tag\n998000\n999000\n999999\n" '')"
+_assert_eq "churn scan: the list keeps only the newest N, oldest first" \
+  "5:999997,999998,999999," \
+  "$(_churn_keep_case "$tag\n999995\n999996\n999997\n999998\n999999\n" 3)"
+_assert_eq "churn scan: a list exactly N long is unrotated" "3:999997,999998,999999," \
+  "$(_churn_keep_case "$tag\n999997\n999998\n999999\n" 3)"
+_assert_eq "churn scan: a ring that wrapped twice is still in order" "7:999996,999997,999998," \
+  "$(_churn_keep_case "$tag\n999992\n999993\n999994\n999995\n999996\n999997\n999998\n" 3)"
 _assert_eq "churn scan: an unreadable file reads as zero, quietly" "0|" \
   "$(if [ "$(id -u)" -eq 0 ]; then printf '0|'; else
     printf '%s\n999999\n' "$tag" >"$churn_file"
@@ -312,17 +321,68 @@ record_out=$(
   printf '%s\n%s\n%s\n' "$CHURN_TAG" "$((now - 3600))" "$((now - 60))" >"$churn_dir/seed"
   mkdir -p "${rec_file%/*}"
   cp "$churn_dir/seed" "$rec_file"
-  _hook_edit_churn_record "$rec_file" "$now" 30
+  _hook_edit_churn_record "$rec_file" "$now" 30 64
   printf 'content=%s\n' "$(tr '\n' ',' <"$rec_file")"
+  printf '%s\n%s\n%s\n%s\n' "$CHURN_TAG" "$((now - 30))" "$((now - 20))" "$((now - 10))" >"$rec_file"
+  _hook_edit_churn_record "$rec_file" "$now" 30 3
+  printf 'capped=%s\n' "$(tr '\n' ',' <"$rec_file")"
+  _hook_edit_churn_record "$rec_file" "$now" 30 1
+  printf 'one=%s\n' "$(tr '\n' ',' <"$rec_file")"
   rm -rf "$churn_dir/state"
-  _hook_edit_churn_record "$rec_file" "$now" 30
+  _hook_edit_churn_record "$rec_file" "$now" 30 64
   printf 'fresh=%s\n' "$(tr '\n' ',' <"$rec_file")"
   printf 'mode=%s\n' "$(stat -c '%a' "${rec_file%/*}" 2>/dev/null || stat -f '%Lp' "${rec_file%/*}")"
 )
 _assert_contains "churn record: drops the expired stamp, keeps the recent one, appends now" \
   "content=$tag,999940,1000000," "$record_out"
+_assert_contains "churn record: keeps only the newest stamps up to the cap" \
+  "capped=$tag,999980,999990,1000000," "$record_out"
+_assert_contains "churn record: a cap of one keeps just this edit" "one=$tag,1000000," "$record_out"
 _assert_contains "churn record: creates a missing counter dir" "fresh=$tag,1000000," "$record_out"
 _assert_contains "churn record: the counter dir is private" "mode=700" "$record_out"
+
+# The cap is the larger of the thresholds and a floor of 64.
+_churn_cap_case() {
+  env AGENTGUARD_EDIT_CHURN_WARN="$1" AGENTGUARD_EDIT_CHURN_BLOCK="$2" \
+    bash -c 'source "$1"; _hook_edit_churn_cap c; printf "%s" "$c"' _ "$HELPERS"
+}
+_assert_eq "churn cap: default thresholds use the floor" "64" "$(_churn_cap_case '' '')"
+_assert_eq "churn cap: a higher block threshold raises it" "200" "$(_churn_cap_case 10 200)"
+_assert_eq "churn cap: a higher warn threshold raises it" "300" "$(_churn_cap_case 300 20)"
+
+# A huge counter file (a planted or pre-cap file, or a cap raised by a huge
+# threshold) is rewritten in one linear pass: 20000 stamps used to take
+# about 16 s when the kept list was a string appended per stamp. Whole-second
+# granularity with a 5 s ceiling is far above the linear cost.
+big_out=$(
+  # shellcheck disable=SC1090
+  source "$HELPERS"
+  big_file="$churn_dir/big"
+  now=1000000
+  {
+    printf '%s\n' "$CHURN_TAG"
+    i=0
+    while [ "$i" -lt 20000 ]; do
+      printf '%s\n' "$((now - 1000 + i % 1000))"
+      i=$((i + 1))
+    done
+  } >"$big_file"
+  started=$SECONDS
+  _hook_edit_churn_record "$big_file" "$now" 30 64
+  printf 'record_s=%s\n' "$((SECONDS - started))"
+  printf 'lines=%s\n' "$(wc -l <"$big_file" | tr -d ' ')"
+  started=$SECONDS
+  _hook_edit_churn_scan "$big_file" "$now" 1800
+  printf 'scan_s=%s count=%s\n' "$((SECONDS - started))" "$_HOOK_EDIT_CHURN_COUNT"
+)
+_assert_contains "churn record: a 20000-stamp file shrinks to the cap" "lines=65" "$big_out"
+_assert_contains "churn record: and the next scan sees the cap" "count=64" "$big_out"
+big_record_s=$(printf '%s\n' "$big_out" | sed -n 's/^record_s=//p')
+if [ -n "$big_record_s" ] && [ "$big_record_s" -le 5 ]; then
+  _pass "churn record: 20000 stamps rewrite quickly (${big_record_s}s)"
+else
+  _fail "churn record: 20000 stamps took '${big_record_s}'s"
+fi
 
 # The clear helper refuses an unsafe or missing session identity, so its rm
 # can never leave the session's own state dir.

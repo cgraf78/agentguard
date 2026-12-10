@@ -25,7 +25,10 @@ Each edited file's edit time is recorded for the
 .BR agent-hook-pre-edit (1)
 churn guard; times older than
 .B AGENTGUARD_EDIT_CHURN_WINDOW_MIN
-minutes (default 30) are dropped on the same write.
+minutes (default 30), and all but the newest few beyond the guard's
+thresholds, are dropped on the same write. Nothing is recorded while
+the churn bypass is on (see
+.BR agentguard-churn-bypass (1)).
 .SH ENVIRONMENT
 .TP
 .B AGENTGUARD_POST_EDIT_LINT

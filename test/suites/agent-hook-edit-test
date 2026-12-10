@@ -341,6 +341,45 @@ _assert_eq "churn marker removed: blocked again" "2" "$HOOK_EXIT"
 _assert_contains "churn marker removed: BLOCKED" "BLOCKED" "$HOOK_STDERR"
 _assert_contains "churn marker removed: names command" "agentguard-churn-bypass on" "$HOOK_STDERR"
 
+echo "=== edit churn: edits under the bypass are not recorded ==="
+
+# A deliberate pass under the bypass must not leave counts that block the
+# first edit after `off`; that recreated the on/off toggling loop.
+_reset_state
+mkdir -p "$(dirname "$(_bypass_file)")"
+: >"$(_bypass_file)"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  _run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/pass.py"}}'
+done
+_assert_path_missing "bypass marker: post-edit records nothing" \
+  "$(_churn_file /tmp/test/pass.py)"
+_churn_seed /tmp/test/kept.py 120 60
+_run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/kept.py"}}'
+_assert_eq "bypass marker: an existing counter is left as it was" "2" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/kept.py)")"
+rm -f "$(_bypass_file)"
+_run_hook "$PRE_EDIT" '{"tool_input":{"file_path":"/tmp/test/pass.py"}}'
+_assert_eq "bypass marker: the first edit after off passes" "0" "$HOOK_EXIT"
+_assert_not_contains "bypass marker: and gets no warning" "WARNING" "$HOOK_STDERR"
+_run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/pass.py"}}'
+_assert_eq "bypass marker: recording resumes after off" "1" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/pass.py)")"
+
+_run_hook_bypass_env() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+    AGENTGUARD_EDIT_CHURN_BYPASS=1
+  )
+  _run_hook_env "$@"
+}
+_run_hook_bypass_env "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/envpass.py"}}'
+_assert_path_missing "bypass env: post-edit records nothing" \
+  "$(_churn_file /tmp/test/envpass.py)"
+
 echo "=== edit churn: first edit has no warning ==="
 
 _reset_state

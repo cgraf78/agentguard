@@ -54,7 +54,8 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   which share their parent's session. Run
   `agentguard-churn-bypass on` for a deliberate mid-session edit
   pass, or set `AGENTGUARD_EDIT_CHURN_BYPASS=1` in the hook/launcher
-  environment for a launch-time bypass.
+  environment for a launch-time bypass. Edits made under either bypass are
+  not recorded.
 - `agent-hook-pre-bash` can guard a broad bare-Git work tree when an integration
   sets `AGENTGUARD_PROTECTED_BARE_GIT_DIR`. Optional companion settings are
   `AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE` (defaults to `$HOME`),
@@ -282,10 +283,12 @@ knob gate before anything else runs.
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
 - state helpers: `_hook_edit_churn_file <path>`,
-  `_hook_edit_churn_record <counter> <epoch> <window-minutes>`,
-  `_hook_edit_churn_scan <counter> <epoch> <window-seconds> [keep]` (sets
-  `_HOOK_EDIT_CHURN_COUNT`, and with `keep` `_HOOK_EDIT_CHURN_KEPT`),
-  `_hook_edit_churn_window <var>`, `_hook_edit_churn_number <var> <value>
+  `_hook_edit_churn_record <counter> <epoch> <window-minutes> <cap>`,
+  `_hook_edit_churn_scan <counter> <epoch> <window-seconds> [keep-n]` (sets
+  `_HOOK_EDIT_CHURN_COUNT`, and with `keep-n` the array
+  `_HOOK_EDIT_CHURN_KEPT` of the newest stamps), `_hook_edit_churn_window
+  <var>`, `_hook_edit_churn_thresholds <warn-var> <block-var>`,
+  `_hook_edit_churn_cap <var>`, `_hook_edit_churn_number <var> <value>
   <default>`, `_hook_edit_churn_span <var> <minutes>`,
   `_hook_edit_churn_clear`, `_hook_counter_read`,
   `_hook_counter_increment`, `_hook_counter_reset`, `_hook_now` (current

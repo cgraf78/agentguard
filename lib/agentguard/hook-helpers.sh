@@ -2127,20 +2127,46 @@ _hook_edit_churn_span() {
   fi
 }
 
+# Store the warn and block thresholds (AGENTGUARD_EDIT_CHURN_WARN, default 5;
+# AGENTGUARD_EDIT_CHURN_BLOCK, default 10) in the variables named by $1 and
+# $2. The guard and the writer's cap both read them here.
+_hook_edit_churn_thresholds() {
+  _hook_edit_churn_number "$1" "${AGENTGUARD_EDIT_CHURN_WARN:-}" 5
+  _hook_edit_churn_number "$2" "${AGENTGUARD_EDIT_CHURN_BLOCK:-}" 10
+}
+
+# The fewest stamps a counter file keeps, so reported counts stay
+# informative when the thresholds are small.
+_HOOK_EDIT_CHURN_MIN_KEEP=64
+
+# Store in the variable named by $1 how many stamps a counter file keeps:
+# the larger of the thresholds and _HOOK_EDIT_CHURN_MIN_KEEP. Counts past
+# the block threshold change no verdict, and capping the file bounds every
+# later read and rewrite (a bypassed pass, or many agents on one file, could
+# otherwise grow it for a whole window).
+_hook_edit_churn_cap() {
+  local _hook_ecc_cap="$_HOOK_EDIT_CHURN_MIN_KEEP" _hook_ecc_warn _hook_ecc_block
+  _hook_edit_churn_thresholds _hook_ecc_warn _hook_ecc_block
+  [ "$_hook_ecc_warn" -le "$_hook_ecc_cap" ] || _hook_ecc_cap="$_hook_ecc_warn"
+  [ "$_hook_ecc_block" -le "$_hook_ecc_cap" ] || _hook_ecc_cap="$_hook_ecc_block"
+  printf -v "$1" '%s' "$_hook_ecc_cap"
+}
+
 # Count the stamps in counter file $1 inside the window that ends at epoch $2
 # and spans $3 seconds: newer than $2 - $3 and not after $2. A future stamp can
 # only come from a clock step backwards; counting it would hold the guard shut
 # until the clock caught up, so it is dropped (fail open, like every churn
 # read). Sets _HOOK_EDIT_CHURN_COUNT instead of printing, so the pre-edit hot
-# path pays no `$(...)` fork. With $4 = keep it also sets _HOOK_EDIT_CHURN_KEPT
-# to the counted stamps, each newline-terminated, oldest first, for the
-# writer; readers skip building it, since the string grows with the file.
-# Builtins only; stderr is muted so an unreadable or binary file reads as
-# empty rather than as noise.
+# path pays no `$(...)` fork. With $4 = N > 0 it also sets the array
+# _HOOK_EDIT_CHURN_KEPT to the newest N counted stamps, oldest first, for the
+# writer. They go through a ring of N slots, so a long file costs one pass
+# and N slots of memory instead of a string that is copied on every append.
+# Readers pass nothing and build no list. Builtins only; stderr is muted so
+# an unreadable or binary file reads as empty rather than as noise.
 _hook_edit_churn_scan() {
-  local file="$1" now="$2" cutoff=$(($2 - $3)) keep="${4:-}" stamp=''
+  local file="$1" now="$2" cutoff=$(($2 - $3)) keep="${4:-0}" stamp='' start
   _HOOK_EDIT_CHURN_COUNT=0
-  _HOOK_EDIT_CHURN_KEPT=''
+  _HOOK_EDIT_CHURN_KEPT=()
   [ -f "$file" ] || return 0
   {
     IFS= read -r stamp && [ "$stamp" = "$_HOOK_EDIT_CHURN_TAG" ] || return 0
@@ -2151,30 +2177,39 @@ _hook_edit_churn_scan() {
       case "$stamp" in '' | *[!0123456789]* | ????????????????*) continue ;; esac
       stamp=$((10#$stamp))
       [ "$stamp" -gt "$cutoff" ] && [ "$stamp" -le "$now" ] || continue
+      [ "$keep" -le 0 ] ||
+        _HOOK_EDIT_CHURN_KEPT[_HOOK_EDIT_CHURN_COUNT % keep]="$stamp"
       _HOOK_EDIT_CHURN_COUNT=$((_HOOK_EDIT_CHURN_COUNT + 1))
-      [ -z "$keep" ] || _HOOK_EDIT_CHURN_KEPT="$_HOOK_EDIT_CHURN_KEPT$stamp
-"
     done
   } 2>/dev/null <"$file"
+  # Once the ring wrapped, its oldest slot follows the newest write.
+  if [ "$keep" -gt 0 ] && [ "$_HOOK_EDIT_CHURN_COUNT" -gt "$keep" ]; then
+    start=$((_HOOK_EDIT_CHURN_COUNT % keep))
+    _HOOK_EDIT_CHURN_KEPT=("${_HOOK_EDIT_CHURN_KEPT[@]:start}" "${_HOOK_EDIT_CHURN_KEPT[@]:0:start}")
+  fi
   return 0
 }
 
-# Record one edit at epoch $2 in counter file $1, for a window of $3 minutes:
-# drop stamps that left the window, append $2, and replace the file
-# atomically, so a concurrent pre-edit sees the old list or the new one,
-# never a truncated one. The caller reads the clock once per hook, since on
-# Bash before 4.2 every read is a date(1) fork. Two post-edits recording the
+# Record one edit at epoch $2 in counter file $1, for a window of $3 minutes,
+# keeping at most $4 stamps (see _hook_edit_churn_cap): drop stamps that left
+# the window or the cap, append $2, and replace the file atomically, so a
+# concurrent pre-edit sees the old list or the new one, never a truncated
+# one. The caller reads the clock and knobs once per hook, since on Bash
+# before 4.2 every clock read is a date(1) fork. Two post-edits recording the
 # same file at once can lose one stamp (last writer wins); that undercounts,
 # which fails open, and needs no lock tool that macOS or BusyBox may lack.
 _hook_edit_churn_record() {
-  local file="$1" dir
+  local file="$1" dir content=''
   dir="${file%/*}"
   if [ "$dir" != "$file" ] && [ ! -d "$dir" ]; then
     _hook_mkstate "$dir" || return 0
   fi
-  _hook_edit_churn_scan "$file" "$2" "$(($3 * 60))" keep
-  _hook_write_atomic "$file" "$_HOOK_EDIT_CHURN_TAG
-$_HOOK_EDIT_CHURN_KEPT$2" || true
+  _hook_edit_churn_scan "$file" "$2" "$(($3 * 60))" "$(($4 - 1))"
+  # One printf builds the whole record; `+` keeps an empty list from
+  # tripping `set -u` on Bash before 4.4.
+  printf -v content '%s\n' "$_HOOK_EDIT_CHURN_TAG" \
+    ${_HOOK_EDIT_CHURN_KEPT[@]+"${_HOOK_EDIT_CHURN_KEPT[@]}"} "$2"
+  _hook_write_atomic "$file" "${content%?}" || true
 }
 
 # Forget every churn counter for this session. Compaction drops the edits
@@ -2208,7 +2243,9 @@ _hook_edit_churn_bypass_file() {
 
 _hook_edit_churn_bypassed() {
   _hook_flag_enabled "${AGENTGUARD_EDIT_CHURN_BYPASS:-}" && return 0
-  [ -f "$(_hook_edit_churn_bypass_file)" ]
+  # Same path as _hook_edit_churn_bypass_file, spelled inline: both edit
+  # hooks ask on every edit, and a `$(...)` would fork each time.
+  [ -f "$_HOOK_STATE_DIR/edit-churn-bypass" ]
 }
 
 # Remove this session's bypass marker from every root tier. Called from
@@ -3844,7 +3881,7 @@ _hook_hm_emitted_context() {
 # Forget every recorded tail and overflow count (a new context epoch).
 _hook_hm_forget_tail() {
   # An empty state dir would aim the glob at the filesystem root.
-  [ -n "$_HOOK_STATE_DIR" ] || return 0
+  [ -n "${_HOOK_STATE_DIR:-}" ] || return 0
   # shellcheck disable=SC2115 # Guarded non-empty just above.
   rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX"* 2>/dev/null || true
 }

@@ -115,8 +115,7 @@ if ! _hook_edit_churn_bypassed; then
       _hook_now _churn_now || break
       _hook_edit_churn_window _churn_min
       _hook_edit_churn_span _churn_span "$_churn_min"
-      _hook_edit_churn_number _churn_warn "${AGENTGUARD_EDIT_CHURN_WARN:-}" 5
-      _hook_edit_churn_number _churn_block "${AGENTGUARD_EDIT_CHURN_BLOCK:-}" 10
+      _hook_edit_churn_thresholds _churn_warn _churn_block
     fi
     _hook_edit_churn_scan "$_churn_file" "$_churn_now" "$((_churn_min * 60))"
     _count=$_HOOK_EDIT_CHURN_COUNT

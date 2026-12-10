@@ -10,21 +10,26 @@ paths, blocks edits to secret-like files, tracks repeated edit churn, and
 reminds the agent to apply the loaded design, workflow, code-style, and
 language-specific rule fragments before changing code or configuration.
 .PP
-The churn guard warns at
+The churn guard warns after
 .B AGENTGUARD_EDIT_CHURN_WARN
-edits to one file and blocks at
-.BR AGENTGUARD_EDIT_CHURN_BLOCK ,
-counting only the edits
+edits to one file and blocks after
+.B AGENTGUARD_EDIT_CHURN_BLOCK
+edits, counting only the edits
 .BR agent-hook-post-edit (1)
 recorded in the last
 .B AGENTGUARD_EDIT_CHURN_WINDOW_MIN
 minutes, so a file edited steadily over a long session is not blocked
-for its history. Every session start
+for its history. Each counter keeps at most the larger of the two
+thresholds and 64 edits; counts past that change no verdict. Every
+session start
 .RB ( agent-hook-session-start (1)),
 and context compaction on runtimes that wire
 .BR agent-hook-compact (1),
-clears the session's counts. A counter file from the older lifetime-count
-format reads as no recent edits and is rewritten on the next edit.
+clears the session's counts, except in Hive Memory backend jobs
+.RB ( HIVE_MEMORY_HOOK_ACTIVE=1 ),
+which share their parent's session. A counter file from the older
+lifetime-count format reads as no recent edits and is rewritten on the
+next edit.
 Run
 .B agentguard-churn-bypass on
 for a deliberate mid-session repeated-edit pass; the command writes a
@@ -32,7 +37,9 @@ session-scoped bypass marker the agent itself can manage. Setting
 .B AGENTGUARD_EDIT_CHURN_BYPASS=1
 in the hook or launcher environment bypasses the same guard at launch
 time. An export in an agent tool shell cannot reach hook processes, so
-it never bypasses the guard.
+it never bypasses the guard. Edits made while either bypass is on are
+not recorded, so turning the bypass off does not block the next edit
+for the pass that just finished.
 .SH ENVIRONMENT
 .TP
 .B AGENTGUARD_EDIT_CHURN_WARN
