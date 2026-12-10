@@ -143,6 +143,19 @@ to block those launches instead of warning.
 After base policy runs, AgentGuard sources matching extension files through
 its hook helper API. Extensions can add warnings, blocks, or context while the
 base hook keeps ownership of the protocol response.
+.SH CODEX CODE MODE
+A Codex code-mode call (tool
+.B exec
+or
+.BR functions.exec )
+carries a JavaScript program, not shell text. The hook allows it without the
+shell parse or extensions and records the program as its command, because
+every command or patch the program runs reaches the hooks again as its own
+tool call. A program that mentions
+.B write_stdin
+keeps the shell parse: Codex runs no hook for that tool. See
+.I share/agentguard/integrations/codex/README.md
+in the AgentGuard checkout.
 .SH EXIT STATUS
 .TP
 .B 0

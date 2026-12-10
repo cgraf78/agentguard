@@ -72,6 +72,17 @@ of
 or
 .B timed_out
 counts as a failure.
+.PP
+A Codex code-mode call (tool
+.B exec
+or
+.BR functions.exec )
+is allowed without inspection or extensions, because every command the
+program runs reaches the hook again as its own tool call; a program that
+mentions
+.B write_stdin
+is inspected as before. See
+.BR agent-hook-pre-bash (1).
 .SH ENVIRONMENT
 .TP
 .B AGENTGUARD_WATCH

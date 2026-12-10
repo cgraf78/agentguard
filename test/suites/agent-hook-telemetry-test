@@ -560,8 +560,32 @@ _run_hook_as codex "" "$PRE_BASH" "$(codex_exec_payload PreToolUse exec call_js)
 _assert_eq "codex exec: pre-bash allows the program" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
 _assert_eq "codex exec: pre-bash records ok for the exec call" "agent-hook-pre-bash exec call_js ok" \
   "$(_dir_records "$codex_x_dir" | jq -r '[.hook, .tool_name, .tool_use_id, .outcome] | join(" ")')"
-_assert_eq "codex exec: pre-bash record has no parsed command" "absent" \
-  "$(_dir_records "$codex_x_dir" | jq -r '.command // "absent"')"
+# The record keeps the program, unparsed, so the audit text survives a lost
+# recorder event.
+_assert_eq "codex exec: pre-bash record keeps the program as its command" "$codex_js" \
+  "$(_dir_records "$codex_x_dir" | jq -r '.command')"
+# The namespaced tool name is code mode too, and so is a Codex runtime known
+# only from its environment (no AGENTGUARD_NAME identity).
+_run_hook_as codex "" "$PRE_BASH" "$(codex_exec_payload PreToolUse functions.exec call_fx)"
+_assert_eq "codex exec: functions.exec is allowed too" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
+_run_hook_as "" "CODEX_THREAD_ID=thread-X" "$PRE_BASH" "$(codex_exec_payload PreToolUse exec call_env)"
+_assert_eq "codex exec: env-detected Codex is allowed too" "0 {}" "$HOOK_EXIT $HOOK_STDOUT"
+_assert_eq "codex exec: env-detected Codex records under codex" "ok" \
+  "$(_dir_records "$codex_x_dir" | jq -r 'select(.tool_use_id == "call_env") | .outcome')"
+
+# Codex runs no hook for write_stdin, so text a program types into a shell
+# session it opened is never inspected on its own; such a program keeps the
+# whole-program parse, which blocks this one as it did before code mode was
+# recognized (the template literal reads as a shell command substitution).
+# shellcheck disable=SC2016 # Literal JavaScript, not shell expansions.
+codex_stdin_js='const s = await tools.exec_command({cmd:"bash", tty:true});
+await tools.write_stdin({session_id:s.session_id, chars:`grep -r foo /
+`});'
+_run_hook_as codex "" "$PRE_BASH" \
+  "$(jq -cn --arg program "$codex_stdin_js" '{session_id:"thread-X",hook_event_name:"PreToolUse",tool_name:"exec",tool_use_id:"call_stdin",tool_input:{command:$program}}')"
+_assert_eq "codex exec: a write_stdin program keeps the full parse" "2" "$HOOK_EXIT"
+_assert_contains "codex exec: the write_stdin program's typed command is blocked" \
+  "rg instead of grep -r" "$HOOK_STDERR"
 # Post-bash skips its scans too (nested calls get their own): this output
 # would otherwise draw the credential warning.
 codex_aws_key="AKIA""IOSFODNN7EXAMPLE" # gitleaks:allow

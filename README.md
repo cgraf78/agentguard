@@ -516,6 +516,9 @@ Extension scripts are sourced, not executed:
 - `-work` files are a second, site-local extension slot, for example for an
   employer's policy.
 
+Neither kind sees a Codex code-mode `exec` call: the shell hooks allow it
+before extensions run (see `share/agentguard/integrations/codex/README.md`).
+
 Each hook emits one JSON response through `_hook_finish`, except that a
 switched-off `agent-hook-permission-request` prints `{}` from the helpers'
 knob gate before anything else runs.
@@ -609,6 +612,12 @@ To add a new managed agent runtime:
   helper or document why it is unsupported
 
 ## Base Hook Policy
+
+- `agent-hook-pre-bash` and `agent-hook-post-bash` allow a Codex code-mode
+  `exec` program without the shell parse or extensions, because each command
+  or patch it runs is hooked as its own call; a program that mentions
+  `write_stdin` keeps the shell parse (see
+  `share/agentguard/integrations/codex/README.md`).
 
 - `agent-hook-pre-bash` blocks destructive `rm -rf` targets such as `/`,
   `~`, `$HOME`, `$HOME`'s parent, `.`, `..`, and their `/*` globs, and warns on

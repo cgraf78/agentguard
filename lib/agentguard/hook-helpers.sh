@@ -2443,32 +2443,41 @@ _hook_fits_environment() {
   [ "${#1}" -le 120000 ]
 }
 
-# Succeeds when the cached payload is a Codex code-mode call: the `exec` tool,
-# whose tool_input.command is a JavaScript program that calls
-# `tools.exec_command(...)` and other tools, not shell text. Codex delivers it
-# to the shell hooks even though their matcher does not name `exec`, so the
-# matcher cannot drop it without dropping real shell calls. Shell guards would
-# misread the program (a long one trips the classifier's word limits), and add
-# no protection: every command or patch it runs reaches the hooks again as its
-# own `Bash` or `apply_patch` call. The agent-hook-telemetry recorder keeps the
-# program itself.
+# Succeeds when the cached payload is a Codex code-mode call: the `exec` tool
+# (`functions.exec` in namespaced form), whose tool_input.command is a
+# JavaScript program that calls `tools.exec_command(...)` and other tools, not
+# shell text. Codex delivers it to the shell hooks even though their matcher
+# does not name `exec`, so the matcher cannot drop it without dropping real
+# shell calls. Shell guards would misread the program (a long one trips the
+# classifier's word limits), and add no protection: every command or patch it
+# runs reaches the hooks again as its own `Bash` or `apply_patch` call.
 #
-# Only Codex and only this tool name: another runtime's `exec` and Codex's
-# `Bash`, `shell`, and `exec_command` stay guarded. The substring test keeps
-# every other call free of a jq fork: `"exec"` with both quotes unescaped can
-# only be a whole JSON string token, so it is present whenever the tool name
-# is spelled plainly. A name spelled with escapes misses the skip and is
+# The exception is `write_stdin`: Codex runs no hook for it, inside code mode
+# or out, so typing into a shell session the program opened is never
+# inspected on its own. A program that mentions it keeps the whole-program
+# parse, as before code mode was recognized. A top-level `write_stdin` call
+# is the same unhooked gap with or without code mode.
+#
+# Only Codex and only these tool names: another runtime's `exec` and Codex's
+# `Bash`, `shell`, and `exec_command` stay guarded. The substring tests keep
+# every other call free of a jq fork: in JSON text, `exec` directly followed
+# by an unescaped `"` ends a string token, so it is present whenever the tool
+# name is spelled plainly. A name spelled with escapes misses the skip and is
 # guarded as before. jq must see exactly one JSON value: the command parse
-# below reads every value in the stream, so a second one could carry a
-# command past a skip decided by the first.
+# reads every value in the stream, so a second one could carry a command past
+# a skip decided by the first.
 _hook_codex_code_mode_call() {
-  [[ "${_HOOK_INPUT:-}" == *'"exec"'* ]] || return 1
+  [[ "${_HOOK_INPUT:-}" == *'exec"'* ]] || return 1
+  [[ "$_HOOK_INPUT" == *write_stdin* ]] && return 1
   local _cm_agent _cm_tool
   _hook_agent_name _cm_agent
   [ "$_cm_agent" = codex ] || return 1
   _cm_tool=$(printf '%s' "$_HOOK_INPUT" |
     jq -rs 'select(length == 1) | .[0].tool_name? | strings' 2>/dev/null) || return 1
-  [ "$_cm_tool" = exec ]
+  case "$_cm_tool" in
+    exec | functions.exec) return 0 ;;
+  esac
+  return 1
 }
 
 # Parses the shell command from hook JSON input. Caches the full JSON in
@@ -2500,8 +2509,6 @@ _hook_parse_command() {
     fi
     exit 0
   fi
-  # Allow without parsing; the exit trap still writes this hook's record.
-  _hook_codex_code_mode_call && _hook_finish
   # One jq pass serves as both the validity check and the extraction: jq
   # exits nonzero on unparsable input and prints nothing for valid JSON
   # without a command field, which are exactly the two old branches below.
@@ -2524,6 +2531,13 @@ _hook_parse_command() {
   # normal allow response; jq 1.7 decodes a lone \u0000 to an empty string.
   # _hook_finish always exits.
   [ -n "$cmd" ] || _hook_finish
+  # Allow a Codex code-mode program without the shell parse or extensions.
+  # The program goes into this hook's record as its command, so the audit
+  # text survives even when the recorder's event record is lost.
+  if _hook_codex_code_mode_call; then
+    AGENTGUARD_CMD_TRIMMED="$cmd"
+    _hook_finish
+  fi
   _hook_cd_to_command_cwd "$_can_block"
   # Strip leading whitespace exactly like the historical
   # `sed 's/^[[:space:]]*//'` (every line: sed is line-oriented, so a leading
