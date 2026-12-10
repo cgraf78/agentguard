@@ -40,10 +40,11 @@ Codex code mode runs a JavaScript program through a tool named `exec`
 `tools.exec_command(...)`, `tools.apply_patch(...)`, and other tools. Codex
 delivers that call's `PreToolUse` to the shell hooks with the program in
 `tool_input.command`, even though their matcher does not name `exec`, so the
-matcher cannot exclude it without dropping real shell calls. The shell hooks
-allow it without the shell parse or hook extensions (so `-codex` and `-work`
-extensions never see it), for Codex and those tool names only, and record the
-unparsed program as their decision record's `command`. Each command or patch
+matcher cannot exclude it without dropping real shell calls. Except for
+programs that mention `write_stdin` (below), the shell hooks allow it without
+the shell parse or hook extensions (so `-codex` and `-work` extensions never
+see it), for Codex and those tool names only, and record the unparsed program
+as their decision record's `command`. Each command or patch
 the program runs reaches the hooks again as its own `Bash` or `apply_patch`
 call, where every guard and extension applies. A guard therefore refuses the
 offending nested call rather than the whole program, so statements before it
@@ -51,8 +52,16 @@ have already run.
 
 `write_stdin` is the exception: Codex runs no hook for it, so text typed into
 a shell session is never inspected on its own. A program that mentions
-`write_stdin` keeps the whole-program shell parse. A top-level `write_stdin`
-call is the same unhooked gap, with or without code mode.
+`write_stdin` keeps the whole-program shell parse, extensions included. A
+top-level `write_stdin` call is the same unhooked gap, with or without code
+mode.
+
+The `write_stdin` check is textual, an accepted low residual risk: a program
+that reaches the tool through dynamic property access
+(`tools["write_" + "stdin"]`, `tools[name]`, or a JavaScript Unicode escape
+in the name) is skipped like any other. The whole-program parse caught typed
+text only when it was a literal in the program text anyway, so such programs
+evaded it before too.
 
 Codex also sends shell output as a string without an exit status. AgentGuard
 keeps that status unknown; output text cannot establish success. Watch

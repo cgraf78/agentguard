@@ -2456,7 +2456,10 @@ _hook_fits_environment() {
 # or out, so typing into a shell session the program opened is never
 # inspected on its own. A program that mentions it keeps the whole-program
 # parse, as before code mode was recognized. A top-level `write_stdin` call
-# is the same unhooked gap with or without code mode.
+# is the same unhooked gap with or without code mode. The test is textual,
+# an accepted low residual risk: dynamic property access
+# (`tools["write_"+"stdin"]`, `tools[name]`, Unicode escapes) misses it, and
+# the whole-program parse caught typed text only when it was literal.
 #
 # Only Codex and only these tool names: another runtime's `exec` and Codex's
 # `Bash`, `shell`, and `exec_command` stay guarded. The substring tests keep
