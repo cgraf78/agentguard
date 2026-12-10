@@ -4293,6 +4293,12 @@ _HOOK_TELEMETRY_JQ='
     list | map(split("\u001f") | select(length == 2))
     | reduce .[] as $e ({}; .[$e[0]] += ([(try ($e[1] | tonumber) catch 0), 0] | max))
     | map_values(. / 1000);
+  # At most $n UTF-8 bytes, cut on a character boundary. jq counts bytes on
+  # every platform; Bash cannot, because Android libc treats even the C locale
+  # as UTF-8. A string of $n characters has at least $n bytes, and dropping
+  # ceil(excess / 4) characters per pass never overshoots by more than three.
+  def capbytes($n):
+    .[:$n] | until(utf8bytelength <= $n; .[:length - (((utf8bytelength - $n) + 3) / 4 | floor)]);
   split("\u001f") as $f
   | ($f[7:] | join("\u001f")) as $raw
   | (if $raw == "" then null
@@ -4331,7 +4337,7 @@ _HOOK_TELEMETRY_JQ='
       phases: (if $phases == "" then null else ($phases | phases) end),
       phases_unavailable: (if $phases_off == "1" then true else null end),
       hm_exit: (if $hm_exit == "" then null else ($hm_exit | tonumber) end),
-      error_tail: $error_tail
+      error_tail: ($error_tail | capbytes(1024))
     }
   | with_entries(select(.value | nonempty))
   | if $kind == "event" then . + {payload: $payload} else . end
@@ -4390,24 +4396,6 @@ _hook_telemetry_key() {
   [ -n "$candidate" ] || candidate="${_HOOK_SESSION_KEY:-}"
   _hook_telemetry_component candidate || return 1
   printf -v "$1" '%s' "$candidate"
-}
-
-# Store at most the first $3 bytes of $2 into the variable named by $1. The C
-# locale makes the substring count bytes. A cut can split a multibyte
-# character, which jq would widen into a 3-byte U+FFFD past the cap, so a cut
-# also drops a trailing multibyte character, whole or partial: its UTF-8
-# continuation bytes, then its lead byte.
-_hook_telemetry_bytes() {
-  local LC_ALL=C
-  local value="${2:0:$3}" i=0
-  if ((${#2} > $3)); then
-    while ((i < 3)) && [[ "$value" == *[$'\x80'-$'\xbf'] ]]; do
-      value="${value%?}"
-      i=$((i + 1))
-    done
-    [[ "$value" != *[$'\xc0'-$'\xff'] ]] || value="${value%?}"
-  fi
-  printf -v "$1" '%s' "$value"
 }
 
 # Called from the EXIT trap (_hook_exit): write one audit record for this hook
@@ -4483,7 +4471,7 @@ _hook_telemetry_exit() {
     else
       phases_off=1
     fi
-    [ -z "$_HOOK_ERROR_TAIL" ] || _hook_telemetry_bytes error_tail "$_HOOK_ERROR_TAIL" 1024
+    error_tail="$_HOOK_ERROR_TAIL"
   fi
 
   raw="${_HOOK_INPUT:-}"

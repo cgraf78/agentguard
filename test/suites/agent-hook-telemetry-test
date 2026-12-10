@@ -646,17 +646,18 @@ if [ "$_pre_bash_major" -gt 4 ] || { [ "$_pre_bash_major" -eq 4 ] && [ "$_pre_ba
   _assert_eq "error_tail: capped at 1024 bytes" "1024" \
     "$(_records | jq -j .error_tail | LC_ALL=C wc -c | tr -d ' ')"
 
-  # A cut through a multibyte character drops it rather than leaving a
-  # replacement character that would push the field past the cap. 300
-  # two-byte characters per line put the 1024-byte cut mid-character.
+  # The cap counts bytes, not characters, in every locale (Android's C
+  # locale is UTF-8), and cuts on a character boundary. 300 two-byte
+  # characters per line: 900 characters, 1802 bytes.
   wide_line=$(printf 'é%.0s' $(seq 1 300))
   printf '%s\n' "for i in 1 2 3; do echo '$wide_line' >&2; done" 'exit 1' \
     >"$err_home/bin/agent-hook-pre-bash-work"
   _fresh_root
   _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
   rec=$(_records)
-  _assert_eq "error_tail: multibyte cut stays within 1024 bytes" "1023" \
-    "$(jq -j .error_tail <<<"$rec" | LC_ALL=C wc -c | tr -d ' ')"
+  wide_bytes=$(jq -j .error_tail <<<"$rec" | LC_ALL=C wc -c | tr -d ' ')
+  _assert_eq "error_tail: multibyte text capped at 1021-1024 bytes" "true" \
+    "$([ "${wide_bytes:-0}" -le 1024 ] && [ "${wide_bytes:-0}" -ge 1021 ] && echo true || echo "false ($wide_bytes)")"
   _assert_eq "error_tail: multibyte cut leaves no replacement character" "false" \
     "$(jq '.error_tail | contains("�")' <<<"$rec")"
 

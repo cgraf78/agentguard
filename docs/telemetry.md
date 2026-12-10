@@ -185,7 +185,7 @@ normal finish path.
 | `phases` | hook | Milliseconds (microsecond precision) per hook phase; see [Phase timings](#phase-timings). Bash 5 only. |
 | `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
 | `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
-| `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 bytes without splitting a character (bytes that are not UTF-8 become U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
+| `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 UTF-8 bytes on a character boundary (bytes that are not UTF-8 count as U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
 | `payload` | event | The raw host payload (parsed JSON, or `{"unparsed": "..."}`). |
 | `payload_truncated_chars` | event | Original payload length when truncated. |
 
