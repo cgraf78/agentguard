@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # agent-hook-compact — PreCompact handler.
 # Tells Hive Memory the host is about to drop earlier context, so memories
-# already injected are offered again afterwards instead of being skipped.
+# already injected are offered again afterwards instead of being skipped,
+# and clears the session's edit-churn counters.
 
 set -u
 _HOOK_SELF="${AGENTGUARD_HOOK_SELF:-$0}" # captured before sourcing so _hook_source_extensions finds agent/local variants
@@ -47,5 +48,12 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 # END GENERATED LAUNCHER BOOTSTRAP
 
 _hook_hm_context_reset
+# After compaction the model no longer sees the edits the churn guard
+# counted, so they stop counting. The reset above already read input today;
+# reading here again is free and keeps the clear on the payload's session
+# even if that reset stops reading it. A memory backend that inherited the
+# live parent's key leaves its counters alone, as at session start.
+_hook_read_input || true
+_hook_hm_backend || _hook_edit_churn_clear
 _hook_source_extensions
 _hook_finish

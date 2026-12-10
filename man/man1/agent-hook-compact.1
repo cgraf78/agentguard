@@ -1,4 +1,4 @@
-.TH AGENT-HOOK-COMPACT 1 "2026-10-13" "agentguard" "User Commands"
+.TH AGENT-HOOK-COMPACT 1 "2026-12-10" "agentguard" "User Commands"
 .SH NAME
 agent-hook-compact \- record that an agent is about to compact its context
 .SH SYNOPSIS
@@ -14,6 +14,18 @@ them again after compaction. It does so only for runtimes whose Hive Memory
 delivery tracking needs it (Claude Code and Codex); elsewhere it does nothing.
 Muse keeps session-start context through compaction and drops prompt context
 every turn, so its compaction loses nothing and needs no reset.
+.PP
+On every runtime that wires it (PreCompact: Claude Code, Codex, and Muse),
+the hook also clears the session's edit-churn counts (see
+.BR agent-hook-pre-edit (1)):
+after compaction the model no longer sees the edits they counted. This
+hook leaves the churn bypass marker in place, but Claude Code follows
+compaction with a session start, which removes it (see
+.BR agent-hook-session-start (1)).
+A Hive Memory backend job
+.RB ( HIVE_MEMORY_HOOK_ACTIVE=1 )
+inherits the live parent's session key, so its compaction leaves the
+counts alone.
 .PP
 If the reset fails, the hook leaves a marker in the session state directory and
 the next
@@ -40,6 +52,7 @@ to keep every runtime on untracked Hive Memory hooks.
 .B 0
 Always; compaction is never blocked.
 .SH SEE ALSO
+.BR agent-hook-pre-edit (1),
 .BR agent-hook-prompt-submit (1),
 .BR agent-hook-session-start (1),
 .BR hm (1)

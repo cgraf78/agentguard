@@ -24,7 +24,8 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
 - `agentguard-churn-bypass` is the PATH-visible mid-session API for the
   edit-churn guard: `on`/`off` manage a session-scoped bypass marker the
   agent itself can write (a tool-shell `export` cannot reach hook
-  processes), and `status` reports bypass state and churn totals.
+  processes), and `status` reports bypass state and churn counts in the
+  window.
 - `hook-helpers.sh` is the hook-runtime API for `agent-hook-*` entry points and
   sourced extensions.
   Sourced extensions can read `AGENTGUARD_CMD_TRIMMED`,
@@ -45,8 +46,11 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `share/agentguard/integrations/`. Consumers own activation and configuration
   merging; AgentGuard owns the reusable runtime protocol mapping.
 - `agent-hook-pre-edit` warns after `AGENTGUARD_EDIT_CHURN_WARN` edits to a
-  file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits. Defaults are `5`
-  and `10`. Run `agentguard-churn-bypass on` for a deliberate mid-session edit
+  file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits, counting only
+  edits from the last `AGENTGUARD_EDIT_CHURN_WINDOW_MIN` minutes. Defaults are
+  `5`, `10`, and `30`. Session start and `agent-hook-compact` clear the
+  counts. Run
+  `agentguard-churn-bypass on` for a deliberate mid-session edit
   pass, or set `AGENTGUARD_EDIT_CHURN_BYPASS=1` in the hook/launcher
   environment for a launch-time bypass.
 - `agent-hook-pre-bash` can guard a broad bare-Git work tree when an integration
@@ -275,7 +279,10 @@ knob gate before anything else runs.
   (delivery-tracking policy per runtime lives in `_hook_hm_delivery_policy`)
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
-- state helpers: `_hook_edit_churn_file`, `_hook_counter_read`,
+- state helpers: `_hook_edit_churn_file`, `_hook_edit_churn_record`,
+  `_hook_edit_churn_scan` (edits in the window: sets
+  `_HOOK_EDIT_CHURN_COUNT`), `_hook_edit_churn_window`,
+  `_hook_edit_churn_clear`, `_hook_counter_read`,
   `_hook_counter_increment`, `_hook_counter_reset`, `_hook_now` (current
   epoch), `_hook_write_atomic`
 - child lifecycle: `_hook_child_working <agent-id>` succeeds while that child

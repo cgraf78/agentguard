@@ -159,6 +159,151 @@ _assert_contains "hook_write_atomic: refuses a directory" "dir=refused" "$now_ou
 _assert_not_contains "hook_write_atomic: no temporary left" "leftover=" "$now_out"
 
 echo ""
+echo "=== hook-helpers: edit-churn window ==="
+
+# The clock is an argument to _hook_edit_churn_scan, so the window edge is
+# pinned exactly here; agent-hook-edit-test covers the hooks end to end.
+churn_dir=$(_tmpdir)
+churn_file="$churn_dir/counter"
+
+# Print the count for counter content $1 (printf format, no added newline)
+# at epoch $2 with a window of $3 seconds.
+_churn_scan_case() {
+  # shellcheck disable=SC2059 # the fixture content is the format on purpose.
+  printf "$1" >"$churn_file"
+  bash -c 'source "$1"; _hook_edit_churn_scan "$2" "$3" "$4"; printf "%s" "$_HOOK_EDIT_CHURN_COUNT"' \
+    _ "$HELPERS" "$churn_file" "$2" "$3"
+}
+
+tag="$CHURN_TAG"
+_assert_eq "churn tag: the library and the test fixtures agree" "$CHURN_TAG" \
+  "$(bash -c 'source "$1"; printf "%s" "$_HOOK_EDIT_CHURN_TAG"' _ "$HELPERS")"
+_assert_eq "churn scan: a stamp exactly one window old has expired" "0" \
+  "$(_churn_scan_case "$tag\n998200\n" 1000000 1800)"
+_assert_eq "churn scan: a stamp one second inside the window counts" "1" \
+  "$(_churn_scan_case "$tag\n998201\n" 1000000 1800)"
+_assert_eq "churn scan: a stamp from this second counts" "1" \
+  "$(_churn_scan_case "$tag\n1000000\n" 1000000 1800)"
+_assert_eq "churn scan: a stamp one second in the future is dropped" "0" \
+  "$(_churn_scan_case "$tag\n1000001\n" 1000000 1800)"
+_assert_eq "churn scan: mixed stamps count only the window" "2" \
+  "$(_churn_scan_case "$tag\n990000\n998200\n999000\n999999\n" 1000000 1800)"
+_assert_eq "churn scan: a final stamp without a newline counts" "2" \
+  "$(_churn_scan_case "$tag\n999000\n999999" 1000000 1800)"
+_assert_eq "churn scan: garbage and oversized lines are skipped" "1" \
+  "$(_churn_scan_case "$tag\nx\n\n-5\n9999999999999999\n999999\n" 1000000 1800)"
+_assert_eq "churn scan: a leading-zero stamp is decimal, not octal" "1" \
+  "$(_churn_scan_case "$tag\n0999999\n" 1000000 1800)"
+_assert_eq "churn scan: an old bare count reads as zero" "0" \
+  "$(_churn_scan_case "25\n" 1000000 1800)"
+_assert_eq "churn scan: an empty file reads as zero" "0" \
+  "$(_churn_scan_case "" 1000000 1800)"
+_assert_eq "churn scan: a missing file reads as zero" "0" \
+  "$(bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800; printf "%s" "$_HOOK_EDIT_CHURN_COUNT"' \
+    _ "$HELPERS" "$churn_dir/missing")"
+# In a UTF-8 locale a `[0-9]` range can match non-ASCII digits, which
+# `$((10#...))` rejects with an error that would abort the whole scan (and
+# with it the guard). Such a line must be skipped like any other garbage.
+_assert_eq "churn scan: a non-ASCII digit line is skipped in a UTF-8 locale" "2" \
+  "$(LC_ALL=C.UTF-8 _churn_scan_case "$tag\n999000\n１２\n999999\n" 1000000 1800 2>/dev/null)"
+_assert_eq "churn scan: the kept list holds the counted stamps in order" "999000,999999," \
+  "$(
+    printf '%s\n998000\n999000\n999999\n' "$tag" >"$churn_file"
+    bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800 keep; printf "%s" "$_HOOK_EDIT_CHURN_KEPT" | tr "\n" ","' \
+      _ "$HELPERS" "$churn_file"
+  )"
+_assert_eq "churn scan: readers skip building the kept list" "2:" \
+  "$(
+    printf '%s\n998000\n999000\n999999\n' "$tag" >"$churn_file"
+    bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800; printf "%s:%s" "$_HOOK_EDIT_CHURN_COUNT" "$_HOOK_EDIT_CHURN_KEPT"' \
+      _ "$HELPERS" "$churn_file"
+  )"
+_assert_eq "churn scan: an unreadable file reads as zero, quietly" "0|" \
+  "$(if [ "$(id -u)" -eq 0 ]; then printf '0|'; else
+    printf '%s\n999999\n' "$tag" >"$churn_file"
+    chmod 000 "$churn_file"
+    bash -c 'source "$1"; _hook_edit_churn_scan "$2" 1000000 1800; printf "%s|" "$_HOOK_EDIT_CHURN_COUNT"' \
+      _ "$HELPERS" "$churn_file" 2>&1
+    chmod 600 "$churn_file"
+  fi)"
+
+# Print the window minutes for AGENTGUARD_EDIT_CHURN_WINDOW_MIN=$1 ('-' unset).
+_churn_window_case() {
+  if [ "$1" = - ]; then
+    env -u AGENTGUARD_EDIT_CHURN_WINDOW_MIN bash -c 'source "$1"; _hook_edit_churn_window m; printf "%s" "$m"' _ "$HELPERS"
+  else
+    AGENTGUARD_EDIT_CHURN_WINDOW_MIN="$1" bash -c 'source "$1"; _hook_edit_churn_window m; printf "%s" "$m"' _ "$HELPERS"
+  fi
+}
+_assert_eq "churn window: default 30 when unset" "30" "$(_churn_window_case -)"
+_assert_eq "churn window: default 30 when empty" "30" "$(_churn_window_case '')"
+_assert_eq "churn window: a positive value is used" "45" "$(_churn_window_case 45)"
+_assert_eq "churn window: a leading zero is decimal" "8" "$(_churn_window_case 08)"
+_assert_eq "churn window: zero falls back" "30" "$(_churn_window_case 0)"
+_assert_eq "churn window: non-numeric falls back" "30" "$(_churn_window_case 1h)"
+_assert_eq "churn window: negative falls back" "30" "$(_churn_window_case -5)"
+_assert_eq "churn window: six digits are accepted" "999999" "$(_churn_window_case 999999)"
+_assert_eq "churn window: seven digits fall back" "30" "$(_churn_window_case 1000000)"
+_assert_eq "churn window: non-ASCII digits fall back in a UTF-8 locale" "30" \
+  "$(LC_ALL=C.UTF-8 _churn_window_case ３ 2>/dev/null)"
+
+# The same validation guards the warn and block thresholds; a bad value
+# falls back to the caller's default instead of raising a Bash error.
+_churn_number_case() {
+  bash -c 'source "$1"; _hook_edit_churn_number n "$2" "$3"; printf "%s" "$n"' _ "$HELPERS" "$1" "$2"
+}
+_assert_eq "churn number: a valid threshold is used" "20" "$(_churn_number_case 20 10)"
+_assert_eq "churn number: a word falls back" "10" "$(_churn_number_case ten 10)"
+_assert_eq "churn number: empty falls back" "5" "$(_churn_number_case '' 5)"
+_assert_eq "churn number: a decimal point falls back" "5" "$(_churn_number_case 2.5 5)"
+
+_churn_span_case() {
+  bash -c 'source "$1"; _hook_edit_churn_span s "$2"; printf "%s" "$s"' _ "$HELPERS" "$1"
+}
+_assert_eq "churn span: plural minutes" "30 minutes" "$(_churn_span_case 30)"
+_assert_eq "churn span: a one-minute window" "minute" "$(_churn_span_case 1)"
+
+# Recording prunes in the same pass and creates the private counter dir.
+record_out=$(
+  rec_file="$churn_dir/state/edit-churn/rec"
+  # shellcheck disable=SC1090
+  source "$HELPERS"
+  now=1000000
+  printf '%s\n%s\n%s\n' "$CHURN_TAG" "$((now - 3600))" "$((now - 60))" >"$churn_dir/seed"
+  mkdir -p "${rec_file%/*}"
+  cp "$churn_dir/seed" "$rec_file"
+  _hook_edit_churn_record "$rec_file" "$now" 30
+  printf 'content=%s\n' "$(tr '\n' ',' <"$rec_file")"
+  rm -rf "$churn_dir/state"
+  _hook_edit_churn_record "$rec_file" "$now" 30
+  printf 'fresh=%s\n' "$(tr '\n' ',' <"$rec_file")"
+  printf 'mode=%s\n' "$(stat -c '%a' "${rec_file%/*}" 2>/dev/null || stat -f '%Lp' "${rec_file%/*}")"
+)
+_assert_contains "churn record: drops the expired stamp, keeps the recent one, appends now" \
+  "content=$tag,999940,1000000," "$record_out"
+_assert_contains "churn record: creates a missing counter dir" "fresh=$tag,1000000," "$record_out"
+_assert_contains "churn record: the counter dir is private" "mode=700" "$record_out"
+
+# The clear helper refuses an unsafe or missing session identity, so its rm
+# can never leave the session's own state dir.
+clear_out=$(
+  # shellcheck disable=SC1090
+  source "$HELPERS"
+  _HOOK_STATE_DIR="$churn_dir/sess"
+  mkdir -p "$_HOOK_STATE_DIR/edit-churn"
+  _HOOK_SESSION_KEY='../x'
+  _hook_edit_churn_clear
+  [ -d "$_HOOK_STATE_DIR/edit-churn" ] && printf 'unsafe=kept\n'
+  _HOOK_SESSION_KEY=sess
+  _hook_edit_churn_clear
+  [ -d "$_HOOK_STATE_DIR/edit-churn" ] || printf 'safe=cleared\n'
+  _hook_edit_churn_clear && printf 'absent=ok\n'
+)
+_assert_contains "churn clear: refuses an unsafe session key" "unsafe=kept" "$clear_out"
+_assert_contains "churn clear: removes the counters" "safe=cleared" "$clear_out"
+_assert_contains "churn clear: no counters is fine" "absent=ok" "$clear_out"
+
+echo ""
 echo "=== hook-helpers: _hook_child_working ==="
 
 # Team state fixtures; agent-hook-session-test drives the same state through

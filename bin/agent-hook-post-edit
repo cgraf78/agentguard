@@ -182,12 +182,16 @@ $abs_fp"
 
 _post_edit_format_all || exit $?
 
-# Track edit churn per file
-if [ -n "$AGENTGUARD_EDIT_FILES" ]; then
+# Track edit churn per file: one timestamp per edit, pruned to the window
+# agent-hook-pre-edit counts (see _hook_edit_churn_record). One clock read
+# serves every file; without a clock the edit goes unrecorded (fail open).
+_churn_now='' _churn_min=''
+if [ -n "$AGENTGUARD_EDIT_FILES" ] && _hook_now _churn_now; then
+  _hook_edit_churn_window _churn_min
   while IFS= read -r _fp; do
     [ -n "$_fp" ] || continue
     _churn_file=$(_hook_edit_churn_file "$_fp")
-    _hook_counter_increment "$_churn_file"
+    _hook_edit_churn_record "$_churn_file" "$_churn_now" "$_churn_min"
   done <<<"$AGENTGUARD_EDIT_FILES"
 fi
 

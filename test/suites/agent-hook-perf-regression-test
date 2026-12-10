@@ -636,6 +636,90 @@ _muse_side=$(jq -cn \
 _assert_eq "attention: a Muse side session's tool marks nothing" \
   "jq=3 mark=0 attention=1" "$(_tool_attention_cost muse-side "$_muse_side" "${_muse_env[@]}")"
 
+echo "=== perf-regression: churn window reads the clock without date(1) ==="
+
+# pre-edit runs on every edit. With a churn counter present it reads the
+# clock once; on Bash 4.2+ that must be the printf builtin, not a date(1)
+# fork. Mock date logs each call, and the count with a counter must equal
+# the count without one.
+_mock_date_dir=$(_tmpdir)
+_mock_date_calls="$_mock_date_dir/calls"
+_real_date=$(command -v date)
+cat >"$_mock_date_dir/date" <<SCRIPT
+#!/usr/bin/env bash
+printf 'call\\n' >>"$_mock_date_calls"
+exec "$_real_date" "\$@"
+SCRIPT
+chmod +x "$_mock_date_dir/date"
+
+_pre_edit_date_calls() {
+  : >"$_mock_date_calls"
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID-churn-clock"
+    AGENTGUARD_NAME=agent
+    AGENTGUARD_PROCESS_DETECT=0
+    CODEX_THREAD_ID=
+    TMPDIR="$TEST_TMPDIR"
+    PATH="$_mock_date_dir:$PATH"
+  )
+  _run_hook_env "$PRE_EDIT" '{"tool_input":{"file_path":"/tmp/perf-regression/churn.txt"}}'
+  wc -l <"$_mock_date_calls" | tr -d ' '
+}
+
+_churn_clock_file=$(AGENTGUARD_SESSION_ID="$TEST_SID-churn-clock" AGENTGUARD_NAME=agent \
+  AGENTGUARD_PROCESS_DETECT=0 TMPDIR="$TEST_TMPDIR" \
+  bash -c 'source "$1"; _hook_edit_churn_file /tmp/perf-regression/churn.txt' _ "$HELPERS")
+_date_without=$(_pre_edit_date_calls)
+mkdir -p "${_churn_clock_file%/*}"
+_now=$(date +%s)
+printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+  "$CHURN_TAG" "$_now" "$_now" "$_now" "$_now" "$_now" >"$_churn_clock_file"
+# Not in $(...): the hook's stderr must survive for the check below.
+_pre_edit_date_calls >"$_mock_date_dir/count"
+_date_with=$(cat "$_mock_date_dir/count")
+# Five recent edits reach the warn threshold, proving the hook read this
+# counter (a mismatched state dir would pass the count check vacuously).
+_assert_contains "churn clock: the hook read the seeded counter" \
+  "5 times in the last 30 minutes" "$HOOK_STDERR"
+if [ "${BASH_VERSINFO[0]}" -gt 4 ] ||
+  { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 2 ]; }; then
+  _assert_eq "churn clock: a counter adds no date(1) call" "$_date_without" "$_date_with"
+else
+  # Bash 3.2 has no printf %(...)T; one date(1) per hook is the budget.
+  _assert_eq "churn clock: a counter adds one date(1) call on old Bash" \
+    "$((_date_without + 1))" "$_date_with"
+fi
+
+# post-edit records every edited file against one clock read, so a
+# three-file edit costs the same date(1) calls as a one-file edit on any
+# Bash. A stub sley stands in for the formatter post-edit requires.
+printf '#!/bin/sh\nexit 0\n' >"$_mock_date_dir/sley"
+chmod +x "$_mock_date_dir/sley"
+_post_edit_date_calls() {
+  : >"$_mock_date_calls"
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID-churn-post"
+    AGENTGUARD_NAME=agent
+    AGENTGUARD_PROCESS_DETECT=0
+    AGENTGUARD_POST_EDIT_LINT=0
+    CODEX_THREAD_ID=
+    TMPDIR="$TEST_TMPDIR"
+    PATH="$_mock_date_dir:$PATH"
+  )
+  _run_hook_env "$POST_EDIT" "$1"
+  wc -l <"$_mock_date_calls" | tr -d ' '
+}
+_post_one=$(_post_edit_date_calls '{"tool_input":{"file_path":"/tmp/perf-regression/one.txt"}}')
+# shellcheck disable=SC2154 # shared apply_patch fixture from agent-hook-helpers.sh.
+_post_three=$(_post_edit_date_calls "$_apply_patch_json")
+_assert_eq "churn clock: post-edit reads the clock once for many files" \
+  "$_post_one" "$_post_three"
+# one.txt plus the patch's three files, so the runs above really recorded.
+_assert_eq "churn clock: post-edit recorded every file" "4" \
+  "$(find "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID-churn-post/edit-churn" -type f | wc -l | tr -d ' ')"
+
 echo "=== perf-regression: generous end-to-end ceilings ==="
 
 _assert_hook_median_under() {

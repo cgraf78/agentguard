@@ -1,4 +1,4 @@
-.TH AGENT-HOOK-PRE-EDIT 1 "2026-09-10" "agentguard" "User Commands"
+.TH AGENT-HOOK-PRE-EDIT 1 "2026-12-10" "agentguard" "User Commands"
 .SH NAME
 agent-hook-pre-edit \- guard agent file edits before they are applied
 .SH SYNOPSIS
@@ -13,7 +13,18 @@ language-specific rule fragments before changing code or configuration.
 The churn guard warns at
 .B AGENTGUARD_EDIT_CHURN_WARN
 edits to one file and blocks at
-.B AGENTGUARD_EDIT_CHURN_BLOCK .
+.BR AGENTGUARD_EDIT_CHURN_BLOCK ,
+counting only the edits
+.BR agent-hook-post-edit (1)
+recorded in the last
+.B AGENTGUARD_EDIT_CHURN_WINDOW_MIN
+minutes, so a file edited steadily over a long session is not blocked
+for its history. Every session start
+.RB ( agent-hook-session-start (1)),
+and context compaction on runtimes that wire
+.BR agent-hook-compact (1),
+clears the session's counts. A counter file from the older lifetime-count
+format reads as no recent edits and is rewritten on the next edit.
 Run
 .B agentguard-churn-bypass on
 for a deliberate mid-session repeated-edit pass; the command writes a
@@ -22,6 +33,30 @@ session-scoped bypass marker the agent itself can manage. Setting
 in the hook or launcher environment bypasses the same guard at launch
 time. An export in an agent tool shell cannot reach hook processes, so
 it never bypasses the guard.
+.SH ENVIRONMENT
+.TP
+.B AGENTGUARD_EDIT_CHURN_WARN
+Edits to one file within the window that trigger a warning (default 5).
+.TP
+.B AGENTGUARD_EDIT_CHURN_BLOCK
+Edits to one file within the window that block the next edit
+(default 10).
+.TP
+.B AGENTGUARD_EDIT_CHURN_WINDOW_MIN
+Length of the churn window in minutes (default 30).
+.TP
+.B AGENTGUARD_EDIT_CHURN_BYPASS
+Set to
+.BR 1 ,
+.BR true ,
+.BR yes ,
+or
+.B on
+in the hook or launcher environment to bypass the churn guard for the
+whole session.
+.PP
+For the warn, block, and window settings, zero, a non-numeric value, or
+more than six digits falls back to the default.
 .SH EXIT STATUS
 .TP
 .B 0

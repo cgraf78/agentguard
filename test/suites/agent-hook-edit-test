@@ -156,32 +156,95 @@ _bypass_file() {
     bash -c 'source "$1"; _hook_edit_churn_bypass_file' _ "$HELPERS"
 }
 
+# Counter files hold $CHURN_TAG (agent-hook-helpers.sh), then one epoch per
+# recorded edit.
+
+# Print how many edits counter file $1 records: the stamps after the tag.
+# A missing file prints 0; a file without the tag prints "untagged".
+_churn_recorded() {
+  local file="$1" line n=0
+  [ -f "$file" ] || {
+    echo 0
+    return
+  }
+  {
+    IFS= read -r line
+    if [ "$line" != "$CHURN_TAG" ]; then
+      echo untagged
+      return
+    fi
+    while IFS= read -r line; do
+      n=$((n + 1))
+    done
+  } <"$file"
+  echo "$n"
+}
+
+# Write counter file for path $1 holding stamps aged $2.. seconds (one
+# argument per stamp, oldest first), relative to the current clock.
+_churn_seed() {
+  local file now age
+  file=$(_churn_file "$1")
+  shift
+  now=$(date +%s)
+  mkdir -p "${file%/*}"
+  {
+    printf '%s\n' "$CHURN_TAG"
+    for age in "$@"; do
+      printf '%s\n' "$((now - age))"
+    done
+  } >"$file"
+}
+
+# Run pre-edit for one path with extra env operands ($2...).
+_churn_pre_edit() {
+  local fp="$1"
+  shift
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+    "$@"
+  )
+  _run_hook_env "$PRE_EDIT" "{\"tool_input\":{\"file_path\":\"$fp\"}}"
+}
+
 _reset_state
 
-# Counter increments on each edit
+# Each edit appends one stamp
+before=$(date +%s)
 _run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/foo.py"}}'
-_assert_file_content "churn: first edit count is 1" "1" \
-  "$(_churn_file "/tmp/test/foo.py")"
+after=$(date +%s)
+_assert_eq "churn: first edit records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/foo.py")")"
+stamp=$(sed -n 2p "$(_churn_file "/tmp/test/foo.py")")
+if [ "$stamp" -ge "$before" ] && [ "$stamp" -le "$after" ]; then
+  _pass "churn: the record is the edit's epoch"
+else
+  _fail "churn: the record is the edit's epoch ('$stamp' outside $before..$after)"
+fi
 
 _run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/foo.py"}}'
-_assert_file_content "churn: second edit count is 2" "2" \
-  "$(_churn_file "/tmp/test/foo.py")"
+_assert_eq "churn: second edit records 2" "2" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/foo.py")")"
 
 # Independent files tracked separately
 _run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/bar.py"}}'
-_assert_file_content "churn: bar.py count is 1" "1" \
-  "$(_churn_file "/tmp/test/bar.py")"
-_assert_file_content "churn: foo.py still 2" "2" \
-  "$(_churn_file "/tmp/test/foo.py")"
+_assert_eq "churn: bar.py records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/bar.py")")"
+_assert_eq "churn: foo.py still 2" "2" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/foo.py")")"
 
 # apply_patch payloads can touch multiple files; post-edit should track each.
 _run_hook "$POST_EDIT" "$_apply_patch_json"
-_assert_file_content "churn: apply_patch a.py count is 1" "1" \
-  "$(_churn_file "/tmp/test/a.py")"
-_assert_file_content "churn: apply_patch b.py count is 1" "1" \
-  "$(_churn_file "/tmp/test/b.py")"
-_assert_file_content "churn: apply_patch c.py count is 1" "1" \
-  "$(_churn_file "/tmp/test/c.py")"
+_assert_eq "churn: apply_patch a.py records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/a.py")")"
+_assert_eq "churn: apply_patch b.py records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/b.py")")"
+_assert_eq "churn: apply_patch c.py records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/c.py")")"
 
 echo "=== edit churn: below threshold ==="
 
@@ -203,7 +266,9 @@ _run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/f.py"}}'
 _run_hook "$PRE_EDIT" '{"tool_input":{"file_path":"/tmp/test/f.py"}}'
 _assert_eq "churn 5: exit 0 (warn doesn't block)" "0" "$HOOK_EXIT"
 _assert_contains "churn 5: WARNING in stderr" "WARNING" "$HOOK_STDERR"
-_assert_contains "churn 5: mentions count" "5 times" "$HOOK_STDERR"
+_assert_contains "churn 5: mentions count in the window" \
+  "5 times in the last 30 minutes" "$HOOK_STDERR"
+_assert_not_contains "churn 5: no lifetime claim" "this session" "$HOOK_STDERR"
 _assert_contains "churn 5: shows filename" "f.py" "$HOOK_STDERR"
 _assert_contains "churn 5: shows bypass" "agentguard-churn-bypass on" "$HOOK_STDERR"
 
@@ -217,7 +282,9 @@ done
 _run_hook "$PRE_EDIT" '{"tool_input":{"file_path":"/tmp/test/f.py"}}'
 _assert_eq "churn 10: exit 2 (blocked)" "2" "$HOOK_EXIT"
 _assert_contains "churn 10: BLOCKED in stderr" "BLOCKED" "$HOOK_STDERR"
-_assert_contains "churn 10: mentions count" "10 times" "$HOOK_STDERR"
+_assert_contains "churn 10: mentions count in the window" \
+  "10 times in the last 30 minutes" "$HOOK_STDERR"
+_assert_not_contains "churn 10: no lifetime claim" "this session" "$HOOK_STDERR"
 _assert_contains "churn 10: shows filename" "f.py" "$HOOK_STDERR"
 _assert_contains "churn 10: shows bypass" "agentguard-churn-bypass on" "$HOOK_STDERR"
 
@@ -294,8 +361,8 @@ _assert_not_contains "churn corrupt: no warning" "WARNING" "$HOOK_STDERR"
 _assert_not_contains "churn corrupt: no block" "BLOCKED" "$HOOK_STDERR"
 
 _run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/corrupt.py"}}'
-_assert_file_content "churn corrupt: post-edit resets to 1" "1" \
-  "$(_churn_file "/tmp/test/corrupt.py")"
+_assert_eq "churn corrupt: post-edit rewrites it with one record" "1" \
+  "$(_churn_recorded "$(_churn_file "/tmp/test/corrupt.py")")"
 
 echo "=== edit churn: custom thresholds ==="
 
@@ -339,6 +406,209 @@ rm -f "$out_file" "$err_file"
 _assert_eq "churn custom block=6: exit 2" "2" "$HOOK_EXIT"
 _assert_contains "churn custom block=6: BLOCKED" "BLOCKED" "$HOOK_STDERR"
 
+echo "=== edit churn: rolling window ==="
+
+# Stamps are seeded relative to the real clock with minutes of margin, so a
+# second ticking between seeding and the hook run cannot move any stamp
+# across the window edge. The exact edge is pinned at the helper level in
+# agent-hook-helpers-test, where the clock is an argument.
+
+# Twelve edits, all older than the 30-minute window: a long session that
+# kept coming back to a file is no longer blocked.
+_reset_state
+_churn_seed /tmp/test/spread.py 3600 3500 3400 3300 3200 3100 3000 2900 2800 2700 2600 2500
+_churn_pre_edit /tmp/test/spread.py
+_assert_eq "window: edits spread beyond it don't block" "0" "$HOOK_EXIT"
+_assert_not_contains "window: edits spread beyond it don't warn" "WARNING" "$HOOK_STDERR"
+_run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/spread.py"}}'
+_assert_eq "window: the next record prunes expired stamps" "1" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/spread.py)")"
+
+# Ten edits in the last few minutes: blocked, and the message names the
+# window rather than claiming a session lifetime.
+_reset_state
+_churn_seed /tmp/test/burst.py 600 540 480 420 360 300 240 180 120 60
+_churn_pre_edit /tmp/test/burst.py
+_assert_eq "window: a burst inside it blocks" "2" "$HOOK_EXIT"
+_assert_contains "window: burst block counts the window" \
+  "edited 10 times in the last 30 minutes" "$HOOK_STDERR"
+
+# Old and recent stamps mixed: only the recent ones count (4, under warn).
+_reset_state
+_churn_seed /tmp/test/mixed.py 7200 7100 7000 6900 6800 6700 300 200 100 50
+_churn_pre_edit /tmp/test/mixed.py
+_assert_eq "window: only recent stamps count (exit)" "0" "$HOOK_EXIT"
+_assert_not_contains "window: only recent stamps count (no warning)" "WARNING" "$HOOK_STDERR"
+
+# A shorter window drops stamps a longer one keeps, and the message follows
+# the configured length.
+_reset_state
+_churn_seed /tmp/test/knob.py 400 380 360 340 320 300 280 260 240 220
+_churn_pre_edit /tmp/test/knob.py AGENTGUARD_EDIT_CHURN_WINDOW_MIN=5
+_assert_eq "window knob: stamps outside a 5-minute window don't block" "0" "$HOOK_EXIT"
+_churn_pre_edit /tmp/test/knob.py AGENTGUARD_EDIT_CHURN_WINDOW_MIN=10
+_assert_eq "window knob: the same stamps block in a 10-minute window" "2" "$HOOK_EXIT"
+_assert_contains "window knob: message names the configured window" \
+  "in the last 10 minutes" "$HOOK_STDERR"
+# Ages 9..0 seconds stay inside a one-minute window for 50 more seconds.
+_churn_seed /tmp/test/knob.py 9 8 7 6 5 4 3 2 1 0
+_churn_pre_edit /tmp/test/knob.py AGENTGUARD_EDIT_CHURN_WINDOW_MIN=1
+_assert_contains "window knob: a one-minute window reads naturally" \
+  "in the last minute." "$HOOK_STDERR"
+_churn_pre_edit /tmp/test/knob.py AGENTGUARD_EDIT_CHURN_WINDOW_MIN=bogus
+_assert_contains "window knob: an invalid value falls back to 30 minutes" \
+  "in the last 30 minutes" "$HOOK_STDERR"
+
+# Post-edit prunes with the same knob, so a short window keeps files short.
+_run_hook_env_window() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+    AGENTGUARD_EDIT_CHURN_WINDOW_MIN="$1"
+  )
+  _run_hook_env "$2" "$3"
+}
+_churn_seed /tmp/test/prune.py 900 600 30
+_run_hook_env_window 5 "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/prune.py"}}'
+_assert_eq "window knob: post-edit prunes with the configured window" "2" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/prune.py)")"
+
+# Files are counted independently: a blocked file does not affect another
+# file's edits, in separate calls or in one multi-file payload.
+_reset_state
+_churn_seed /tmp/test/a.py 600 540 480 420 360 300 240 180 120 60
+_churn_seed /tmp/test/b.py 60
+_churn_pre_edit /tmp/test/b.py
+_assert_eq "window: an unchurned file is unaffected by a churned one" "0" "$HOOK_EXIT"
+_assert_not_contains "window: unchurned file gets no warning" "WARNING" "$HOOK_STDERR"
+_run_hook "$PRE_EDIT" "$_apply_patch_json"
+_assert_eq "window: a multi-file edit blocks on the churned file" "2" "$HOOK_EXIT"
+_assert_contains "window: multi-file block names the churned file" "'a.py' has been edited 10 times" "$HOOK_STDERR"
+_assert_not_contains "window: multi-file block spares b.py" "'b.py' has been edited" "$HOOK_STDERR"
+
+# Stamps from the future (a clock stepped back) don't count.
+_reset_state
+_churn_seed /tmp/test/future.py -600 -540 -480 -420 -360 -300 -240 -180 -120 -60
+_churn_pre_edit /tmp/test/future.py
+_assert_eq "window: future stamps don't block" "0" "$HOOK_EXIT"
+
+echo "=== edit churn: invalid threshold knobs ==="
+
+# A non-numeric threshold used to reach `[ -ge ]` and raise a Bash error,
+# which fails the guard hook closed: every edit to a file with a counter was
+# blocked. Invalid values now fall back to the defaults (warn 5, block 10).
+_reset_state
+_churn_seed /tmp/test/knobs.py 300 200 100
+_churn_pre_edit /tmp/test/knobs.py AGENTGUARD_EDIT_CHURN_WARN=five AGENTGUARD_EDIT_CHURN_BLOCK=ten
+_assert_eq "bad thresholds: a few edits still pass" "0" "$HOOK_EXIT"
+_assert_not_contains "bad thresholds: no Bash error" ": line " "$HOOK_STDERR"
+_churn_seed /tmp/test/knobs.py 600 540 480 420 360 300 240 180 120 60
+_churn_pre_edit /tmp/test/knobs.py AGENTGUARD_EDIT_CHURN_BLOCK=ten
+_assert_eq "bad thresholds: block falls back to 10" "2" "$HOOK_EXIT"
+_assert_contains "bad thresholds: the fallback block names the count" \
+  "edited 10 times" "$HOOK_STDERR"
+_churn_seed /tmp/test/knobs.py 300 240 180 120 60
+_churn_pre_edit /tmp/test/knobs.py AGENTGUARD_EDIT_CHURN_WARN=0
+_assert_eq "bad thresholds: zero warn falls back (exit)" "0" "$HOOK_EXIT"
+_assert_contains "bad thresholds: zero warn falls back to 5" "WARNING" "$HOOK_STDERR"
+
+echo "=== edit churn: old counter format ==="
+
+# Before the window, the file held one bare lifetime count. It must read as
+# no recent edits (never as 25 edits, never as a crash), and the next record
+# rewrites it in the new format.
+_reset_state
+mkdir -p "$(dirname "$(_churn_file /tmp/test/legacy.py)")"
+printf '25\n' >"$(_churn_file /tmp/test/legacy.py)"
+_churn_pre_edit /tmp/test/legacy.py
+_assert_eq "old format: a lifetime count doesn't block" "0" "$HOOK_EXIT"
+_assert_not_contains "old format: no warning" "WARNING" "$HOOK_STDERR"
+_assert_not_contains "old format: no Bash error" ": line " "$HOOK_STDERR"
+_run_hook "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/legacy.py"}}'
+_assert_eq "old format: post-edit exits 0" "0" "$HOOK_EXIT"
+_assert_eq "old format: rewritten with one record" "1" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/legacy.py)")"
+
+# A tag-only file (all stamps pruned or an interrupted write) and a file
+# truncated mid-tag both read as zero.
+printf '%s\n' "$CHURN_TAG" >"$(_churn_file /tmp/test/legacy.py)"
+_churn_pre_edit /tmp/test/legacy.py
+_assert_eq "old format: a tag-only file passes" "0" "$HOOK_EXIT"
+printf 'agentguard-edit-ch' >"$(_churn_file /tmp/test/legacy.py)"
+_churn_pre_edit /tmp/test/legacy.py
+_assert_eq "old format: a truncated tag passes" "0" "$HOOK_EXIT"
+
+echo "=== edit churn: compaction and session start reset ==="
+
+COMPACT="$BIN_DIR/agent-hook-compact"
+
+_reset_state
+_churn_seed /tmp/test/reset.py 600 540 480 420 360 300 240 180 120 60
+_churn_pre_edit /tmp/test/reset.py
+_assert_eq "reset: blocked before compaction" "2" "$HOOK_EXIT"
+_run_hook "$COMPACT" '{"hook_event_name":"PreCompact","trigger":"auto"}'
+_assert_eq "reset: compact exits 0" "0" "$HOOK_EXIT"
+_assert_path_missing "reset: compaction clears the counters" \
+  "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID/edit-churn"
+_churn_pre_edit /tmp/test/reset.py
+_assert_eq "reset: allowed after compaction" "0" "$HOOK_EXIT"
+_assert_not_contains "reset: no warning after compaction" "WARNING" "$HOOK_STDERR"
+
+# A memory backend inherits the live parent's session key; its compaction is
+# not the parent's and must leave the parent's counters alone.
+_churn_seed /tmp/test/reset.py 600 540 480 420 360 300 240 180 120 60
+_run_hook_backend_compact() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+    HIVE_MEMORY_HOOK_ACTIVE=1
+  )
+  _run_hook_env "$1" "$2"
+}
+_run_hook_backend_compact "$COMPACT" '{"hook_event_name":"PreCompact"}'
+_assert_eq "reset: a backend compaction keeps the parent's counters" "10" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/reset.py)")"
+_run_hook_backend_compact "$SESSION_START" '{"hook_event_name":"SessionStart"}'
+_assert_eq "reset: a backend session start keeps the parent's counters" "10" \
+  "$(_churn_recorded "$(_churn_file /tmp/test/reset.py)")"
+
+# The compaction payload's own session id picks the state dir, as for every
+# other hook, so the reset reaches the session that compacted.
+_run_hook_payload_sid() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    -u AGENTGUARD_SESSION_ID
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+  )
+  _run_hook_env "$1" "$2"
+}
+_run_hook_payload_sid "$COMPACT" "{\"session_id\":\"$TEST_SID\",\"hook_event_name\":\"PreCompact\"}"
+_assert_path_missing "reset: compaction with a payload session id clears its counters" \
+  "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID/edit-churn"
+
+_churn_seed /tmp/test/reset.py 600 540 480 420 360 300 240 180 120 60
+_run_hook "$SESSION_START" '{"hook_event_name":"SessionStart","source":"compact"}'
+_assert_path_missing "reset: session start clears the counters" \
+  "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID/edit-churn"
+_churn_pre_edit /tmp/test/reset.py
+_assert_eq "reset: allowed after session start" "0" "$HOOK_EXIT"
+
+# agent-hook-compact clears counts only; the bypass marker belongs to the
+# session-start rule (Claude Code fires a start after compaction, which
+# removes it there).
+: >"$(_bypass_file)"
+_run_hook "$COMPACT" '{"hook_event_name":"PreCompact"}'
+_assert_file_exists "reset: compaction keeps the bypass marker" "$(_bypass_file)"
+rm -f "$(_bypass_file)"
+
 echo "=== edit churn: empty file_path ==="
 
 _reset_state
@@ -366,10 +636,10 @@ if [[ "$key_a" != "$key_b" ]]; then
 else
   _fail "churn hash: /a/b_c and /a_b/c collided (key=$key_a)"
 fi
-_assert_file_content "churn hash: /a/b_c count is 1" "1" \
-  "$(_churn_file "/a/b_c")"
-_assert_file_content "churn hash: /a_b/c count is 1" "1" \
-  "$(_churn_file "/a_b/c")"
+_assert_eq "churn hash: /a/b_c records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/a/b_c")")"
+_assert_eq "churn hash: /a_b/c records 1" "1" \
+  "$(_churn_recorded "$(_churn_file "/a_b/c")")"
 
 # Long paths don't exceed NAME_MAX
 long_path="/$(printf '%0.sdir/' {1..60})/file.cpp"
@@ -448,8 +718,8 @@ rm -f "$out_file" "$err_file"
 _assert_eq "post-edit sley delegation: exits 0" "0" "$HOOK_EXIT"
 _assert_contains "post-edit sley delegation: formats through CLI from file repo" \
   "format:claude:$repo:$repo/edited.py" "$(cat "$SLEY_HOOK_LOG" 2>/dev/null)"
-_assert_file_content "post-edit sley delegation: churn still tracked" "1" \
-  "$(_churn_file "$repo/edited.py")"
+_assert_eq "post-edit sley delegation: churn still tracked" "1" \
+  "$(_churn_recorded "$(_churn_file "$repo/edited.py")")"
 
 echo "=== post-edit: missing sley is a broken install ==="
 
@@ -656,7 +926,7 @@ if [ "$(id -u)" -ne 0 ]; then
   for _sr_i in 1 2 3; do
     _run_hook_env "$POST_EDIT" '{"tool_input":{"file_path":"/a/sr.py"}}'
   done
-  _sr_counter=$(cat "$sr_root"/sr-edit/edit-churn/* 2>/dev/null)
+  _sr_counter=$(_churn_recorded "$(printf '%s\n' "$sr_root"/sr-edit/edit-churn/*)")
   _assert_eq "denied runtime tier: churn counts in the state tier" "3" "$_sr_counter"
   _assert_eq "denied runtime tier: state dir is private" "700" \
     "$(stat -c '%a' "$sr_root/sr-edit" 2>/dev/null ||
@@ -666,7 +936,7 @@ if [ "$(id -u)" -ne 0 ]; then
   # end must leave durable state in place for it.
   _run_hook_env "$BIN_DIR/agent-hook-session-end" '{"session_id":"sr-edit"}'
   _assert_eq "session end: durable session state kept for resume" "3" \
-    "$(cat "$sr_root"/sr-edit/edit-churn/* 2>/dev/null)"
+    "$(_churn_recorded "$(printf '%s\n' "$sr_root"/sr-edit/edit-churn/*)")"
 
   # Session start prunes durable-tier dirs nothing has written to for
   # AGENTGUARD_STATE_PRUNE_DAYS. A dir whose own mtime is old but whose
@@ -691,6 +961,8 @@ if [ "$(id -u)" -ne 0 ]; then
     "$(_sr_presence "$sr_root/sr-other")"
   _assert_eq "session start: own stale session dir kept" "present" \
     "$(_sr_presence "$sr_root/sr-edit")"
+  _assert_eq "session start: own churn counters cleared in the durable tier" \
+    "absent" "$(_sr_presence "$sr_root/sr-edit/edit-churn")"
   unset _RUN_HOOK_ENV
   chmod 700 "$sr_run/agentguard/hook-state"
 fi

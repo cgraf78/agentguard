@@ -1,4 +1,4 @@
-.TH AGENTGUARD-CHURN-BYPASS 1 "2026-09-10" "agentguard" "User Commands"
+.TH AGENTGUARD-CHURN-BYPASS 1 "2026-12-10" "agentguard" "User Commands"
 .SH NAME
 agentguard-churn-bypass \- manage the edit-churn guard bypass for this session
 .SH SYNOPSIS
@@ -16,7 +16,9 @@ churn guard, which warns after
 .B AGENTGUARD_EDIT_CHURN_WARN
 edits to one file and blocks after
 .B AGENTGUARD_EDIT_CHURN_BLOCK
-edits.
+edits within the last
+.B AGENTGUARD_EDIT_CHURN_WINDOW_MIN
+minutes (default 30).
 .PP
 Hook processes inherit their environment from the agent process, so an
 .B export AGENTGUARD_EDIT_CHURN_BYPASS=1
@@ -49,8 +51,12 @@ root so the first hook to run finds it.
 Remove this session's bypass marker from every state root.
 .TP
 .B status
-Show whether the bypass is active and current churn totals.
-Exits 0 when bypassed, 1 when not.
+Show whether the bypass is active, how many files were edited within
+the window, and the highest per-file count there. The window comes from
+this shell's
+.BR AGENTGUARD_EDIT_CHURN_WINDOW_MIN ,
+which matches the hooks' only when both see the same value or neither
+sets it. Exits 0 when bypassed, 1 when not.
 .SH EXIT STATUS
 .TP
 .B 0
