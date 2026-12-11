@@ -401,8 +401,11 @@ _run_cli prune --days abc
 _assert_eq "prune: invalid days is a usage error" "2" "$CLI_EXIT"
 
 # SessionStart triggers a background prune with the configured retention.
+# The manual prunes above recorded a due time; clear it so the start forks.
+rm -f "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due"
 touch -t 202001010000 "$old"
-AGENTGUARD_TELEMETRY_RETENTION_DAYS=30 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
+AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 AGENTGUARD_TELEMETRY_RETENTION_DAYS=30 \
+  _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
 _assert_eq "session start: hook returns at once" "0" "$HOOK_EXIT"
 deadline=$((SECONDS + 10))
 while [ -d "$old" ] && [ "$SECONDS" -lt "$deadline" ]; do
@@ -427,10 +430,12 @@ _now_ms() {
     printf '%s000\n' "$(date +%s)"
   fi
 }
+# The pass above recorded its next due time; clear it so this start forks.
+rm -f "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due"
 start=$(_now_ms)
 printf '%s' '{"hook_event_name":"SessionStart","session_id":"s"}' |
   PATH="$slow_bin:$PATH" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent \
-    "$TELEMETRY_HOOK" | cat >/dev/null
+    AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$TELEMETRY_HOOK" | cat >/dev/null
 elapsed=$(($(_now_ms) - start))
 _assert_eq "session start: background prune does not hold the host pipe" "true" \
   "$([ "$elapsed" -lt 2500 ] && echo true || echo "false (${elapsed}ms)")"

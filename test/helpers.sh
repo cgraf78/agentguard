@@ -253,6 +253,11 @@ trap _cleanup EXIT
 # never write into real audit records. Telemetry suites read this path.
 AGENTGUARD_TELEMETRY_DIR="$(_tmpdir)/telemetry"
 export AGENTGUARD_TELEMETRY_DIR
+# Session starts and turn ends start a background maintenance pass, which
+# would race fixtures (age-dated records, planted temp files) and temp-dir
+# cleanup. Suites that test the trigger opt back in.
+AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0
+export AGENTGUARD_TELEMETRY_AUTO_MAINTAIN
 
 # Keep the real provider away from the caller's terminal and state even
 # during tests that construct their own PATH instead of using our stubs.

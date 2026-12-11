@@ -36,8 +36,11 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   in every `agent-hook-*` executable that writes one record per invocation;
   `agentguard-telemetry` sources it to read records. `telemetry-store.sh`
   keeps the store bounded (retention, size cap, keep-free, maintenance lock);
-  only `agentguard-telemetry` and `agent-hook-telemetry`'s SessionStart
-  background job source it, so hooks never parse it on their hot path.
+  only `agentguard-telemetry` and `agent-hook-telemetry`'s background
+  maintenance job source it, so hooks never parse it on their hot path.
+  `telemetry-due.sh` owns the due file that decides when that job runs;
+  `agent-hook-telemetry` sources it only for a session start or turn end,
+  and checks it with builtins before forking.
   `hook-record.sh` is the record writer; the `EXIT` trap sources it only
   when telemetry is enabled. `telemetry-trim.jq` holds the size bounds (field
   trim and payload cap) the writer applies to a large event record, and

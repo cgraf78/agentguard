@@ -1,4 +1,4 @@
-.TH AGENT-HOOK-TELEMETRY 1 "2026-12-10" "agentguard" "User Commands"
+.TH AGENT-HOOK-TELEMETRY 1 "2026-12-11" "agentguard" "User Commands"
 .SH NAME
 agent-hook-telemetry \- record an agent hook event in the audit trail
 .SH SYNOPSIS
@@ -87,8 +87,12 @@ are trimmed to their head and tail before the record is written, and the
 record lists them in
 .BR payload_trimmed .
 .PP
-When the payload looks like a session start, a background maintenance pass
-(at most once an hour, at low priority, under a lock) deletes records older
+When the payload looks like a session start, or (Bash 5 only, judged from
+its first 4 KiB) a turn end
+.RB ( Stop ),
+and the due file says a pass is due, a background maintenance pass (at most
+once an hour, at low priority, under a lock) removes stale temp files and
+deletes records older
 than
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
 days, then the oldest records while the store exceeds
@@ -97,7 +101,8 @@ then records older than a day while its filesystem has less free space than
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 (keep-free stops at half the cap). Records younger than 10 minutes are never
 deleted. The first pass on a store above the cap deletes its oldest records
-until it fits.
+until it fits. The due check uses shell builtins only, so a trigger that is
+not due starts no process.
 .PP
 A
 .B StopFailure
@@ -243,6 +248,10 @@ even inside an active session. 0 keeps records of any age.
 Size cap for the store in MiB of disk use (default 2048); above it the
 oldest records are deleted first. 0 turns the cap off.
 .TP
+.B AGENTGUARD_TELEMETRY_AUTO_MAINTAIN
+Set to 0, false, no, or off to stop hooks from starting background
+maintenance passes (default 1).
+.TP
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 Percentage of the filesystem to keep free, and never less than 1 GiB
 (default 5); while less is free, records older than a day are deleted,
@@ -268,8 +277,8 @@ One JSON record per hook invocation, owner-only. The schema is documented in
 .I docs/telemetry.md
 in the AgentGuard checkout.
 .TP
-.I .../sessions/.maintain.stamp
-Time of the last automatic maintenance pass.
+.I .../sessions/.maintain.due
+Epoch second the next automatic maintenance pass is due.
 .TP
 .I .../sessions/.maintain.lock/
 Present while a maintenance pass runs.

@@ -505,7 +505,7 @@ _telemetry_cmd_prune() {
         continue
         ;;
       4)
-        printf 'agentguard-telemetry: %s: cannot use the maintenance lock or stamp in sessions/ (not a directory or regular file, a symlink, or not writable); skipped\n' "$shown" >&2
+        printf 'agentguard-telemetry: %s: cannot use the maintenance lock or due file in sessions/ (not a directory or regular file, a symlink, or not writable); skipped\n' "$shown" >&2
         status=1
         continue
         ;;

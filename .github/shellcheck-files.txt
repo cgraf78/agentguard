@@ -34,6 +34,7 @@ program	lib/agentguard/hook-helpers.sh
 program	lib/agentguard/hook-hive-memory.sh
 program	lib/agentguard/hook-record.sh
 program	lib/agentguard/hook-timeout.sh
+program	lib/agentguard/telemetry-due.sh
 program	lib/agentguard/telemetry-store.sh
 program	lib/agentguard/telemetry.sh
 program	lib/agentguard/watch-github.sh
