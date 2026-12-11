@@ -37,6 +37,10 @@ unset XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CACHE_HOME
 # where that contract is under test.
 unset AGENTGUARD_EDIT_CHURN_WARN AGENTGUARD_EDIT_CHURN_BLOCK \
   AGENTGUARD_EDIT_CHURN_BYPASS AGENTGUARD_EDIT_CHURN_WINDOW_MIN
+# A host that lists repositories without checks (dotfiles overlays do) would
+# silence the pull-request reminders every suite expects for o/r and the
+# like; the suites that test the list set it themselves.
+unset AGENTGUARD_PR_WATCH_UNCHECKED
 # Edit-churn counter files start with this format tag, then one epoch per
 # edit. Fixtures write it literally rather than reading the library's
 # _HOOK_EDIT_CHURN_TAG so a format change must update the tests (and think

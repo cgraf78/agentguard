@@ -8,7 +8,8 @@ AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &
 . "$AGENTGUARD_TEST_HELPERS"
 
 # Settings a developer's environment may export for real sessions.
-unset AGENTGUARD_WATCH AGENTGUARD_WATCH_BLOCK AGENTGUARD_PR_WATCH_HINT GIT_PR_WATCH_STATE
+unset AGENTGUARD_WATCH AGENTGUARD_WATCH_BLOCK AGENTGUARD_PR_WATCH_HINT \
+  AGENTGUARD_PR_WATCH_UNCHECKED GIT_PR_WATCH_STATE
 _mock_home
 export AGENTGUARD_TELEMETRY=0
 
@@ -61,6 +62,20 @@ _run() {
 WATCH_ENV=()
 
 _session_tool() { printf '%s\n' "$STATE_ROOT/$SID/watch/$TOOL_ID"; }
+
+# Prints "moved" when key $1's epoch is no longer the seeded 1000.
+_epoch_moved() {
+  [ "$(_key_epoch "$1")" = 1000 ] || printf 'moved'
+}
+
+# Prints the session's recorded keys, space-separated in glob order.
+_recorded_keys() {
+  local f out=''
+  for f in "$(_session_tool)"/keys/*; do
+    [ -e "$f" ] && out="$out${out:+ }${f##*/}"
+  done
+  printf '%s' "$out"
+}
 
 _payload() {
   local cmd="$1" out="${2:-}" status="${3:-0}" err="${4:-}"
@@ -341,6 +356,16 @@ _new_sid
 _seed_key o_r_12 1000 o_r
 _run "$EXT_POST" claude "$(_bg_payload "wrap -- git push")"
 _assert_eq "API: a backgrounded wrapped push re-arms all" 1 "$([ "$(_key_epoch o_r_12)" != 1000 ] && echo 1)"
+# A wrapped push to a repository without checks, whose wrapper printed the
+# push summary: the pass marks the reminder handled, so post-bash's
+# output-evidence reminder does not stand in for it.
+_new_sid
+WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED=o/r)
+_run "$EXT_POST" claude "$(_payload "wrap -- git push" $'To github.com:o/r.git\n   1111111..2222222  main -> main')"
+WATCH_ENV=()
+_assert_eq "API: an unchecked wrapped push is handled without a reminder" \
+  "PASS-RC=0 LABELS= REMINDED= ANY=1" "$(_pass_line)"
+_assert_eq "API: and post-bash's output evidence adds none" 0 "$(_gates)"
 
 # Explicit status and background override the payload.
 _new_sid
@@ -536,33 +561,73 @@ for _case in \
   "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash --help|o_r_12 " \
   "gh pr merge 12 -R o/r --squash; gh pr ready 12 -R o/r|o_r_12 " \
   "gh pr ready 12 -R o/r; gh pr ready 13 -R o/r; gh pr merge 12 -R o/r --squash|o_r_13 " \
-  "gh pr ready feature/x; gh pr merge feature/y --squash|o_r_12 o_r_13 x_y_12 "; do
+  "gh pr ready feature/x; gh pr merge feature/y --squash|o_r_12 o_r_13 x_y_12 " \
+  "gh pr ready feat -R o/r; gh pr merge feat -R x/y --squash|o_r_12 o_r_13 x_y_12 " \
+  "gh pr ready feat -R o/r; gh pr merge feat -R O/R --squash|" \
+  "gh pr ready 2>/dev/null; gh pr merge --squash 2>&1|" \
+  "gh pr ready > log; gh pr merge --squash > log|"; do
   _cmd="${_case%%|*}"
   _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_rearmed_by "$_cmd")"
 done
 # The command that armed a block in the field: pipes and `;`, with --repo.
 _assert_eq "ready | tail; merge | tail: re-arms nothing" "" "$(_rearmed_by \
   "cd /tmp && gh pr ready 12 --repo o/r 2>&1 | tail -1; gh pr merge 12 --repo o/r --squash --match-head-commit abc 2>&1 | tail -2")"
-_rearmed_by "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash" >/dev/null
-_assert_not_contains "ready then merge: no checks-started reminder" "started checks" "$(_context)"
-_assert_not_contains "ready then merge: no general reminder either" "PR checks gate" "$(_context)"
+# When the status cannot prove the merge succeeded (a refused merge behind
+# `| tail` still exits 0), the dropped re-arm asks for a one-shot check of
+# the pull request's final state instead of silently leaving fresh checks
+# unwatched. A proven `&&` merge needs nothing: it forgets the key.
+_o_r_12=https://github.com/o/r/pull/12
+_new_sid
+_seed_key o_r_12 1000 o_r "$_o_r_12"
+_run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r 2>&1 | tail -1; gh pr merge 12 -R o/r --squash 2>&1 | tail -2")"
+_assert_eq "unproven merge: the re-arm is dropped" 1000 "$(_key_epoch o_r_12)"
+_assert_contains "unproven merge: says the status does not prove it" \
+  "does not show that its merge or close succeeded" "$(_context)"
+_assert_contains "unproven merge: asks for a one-shot final-state check" \
+  "git pr-watch $_o_r_12" "$(_context)"
+_assert_not_contains "unproven merge: no checks-started reminder" "started checks" "$(_context)"
+_new_sid
+_seed_key o_r_12 1000 o_r "$_o_r_12"
+_run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r; gh pr close 12 -R o/r || true")"
+_assert_contains "unproven close behind || true: asks for the check" "git pr-watch $_o_r_12" "$(_context)"
+_new_sid
+_seed_key o_r_12 1000 o_r "$_o_r_12"
+_run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash")"
+_assert_eq "proven merge: no reminder at all" "" "$(_context)"
+_assert_file_exists "proven merge: the key is forgotten" "$(_session_tool)/forgotten/o_r_12"
 
 # The same for a pull request created and then merged or closed in one
-# command: by its number or URL, or with no argument (the current branch's
-# pull request, the one just created). Another pull request's merge, or an
-# auto-merge that waits for checks, still leaves it recorded.
+# command, but only when the status proves the merge or close succeeded
+# (`&&` only): by its number or URL, or with no argument (the current
+# branch's pull request, taken to be the one created only when the output
+# holds one URL and the create did not use --head). Anything else records
+# as usual: an unproven end, another pull request's merge, an auto-merge
+# that waits for checks, a merge before the create, a create of several.
+_two_urls="$URL"$'\n'"https://github.com/Owner/Repo/pull/13"
 for _case in \
-  "gh pr create --fill && gh pr merge --squash|" \
-  "gh pr create --fill; gh pr merge 12 --squash|" \
-  "gh pr create --fill; gh pr close $URL|" \
-  "gh pr create --fill; gh pr merge 13 --squash|owner_repo_12" \
-  "gh pr create --fill && gh pr merge --squash --auto|owner_repo_12" \
-  "gh pr merge --squash; gh pr create --fill|owner_repo_12"; do
+  "gh pr create --fill && gh pr merge --squash|$URL|" \
+  "gh pr create --fill && gh pr merge 12 --squash|$URL|" \
+  "gh pr create --fill && gh pr close $URL|$URL|" \
+  "gh pr create --fill; gh pr merge 12 --squash|$URL|owner_repo_12" \
+  "gh pr create --fill && gh pr merge 13 --squash|$URL|owner_repo_12" \
+  "gh pr create --fill && gh pr merge --squash --auto|$URL|owner_repo_12" \
+  "gh pr merge --squash && gh pr create --fill|$URL|owner_repo_12" \
+  "gh pr create --fill --head other && gh pr merge --squash|$URL|owner_repo_12" \
+  "gh pr create --fill -H other && gh pr merge --squash|$URL|owner_repo_12" \
+  "git pr-submit && gh pr merge --squash|$_two_urls|owner_repo_12 owner_repo_13" \
+  "git pr-submit && gh pr merge 13 --squash|$_two_urls|owner_repo_12"; do
   _cmd="${_case%%|*}"
+  _rest="${_case#*|}"
   _new_sid
-  _run "$POST_BASH" claude "$(_payload "$_cmd" "$URL")"
-  _assert_eq "'$_cmd' records" "${_case#*|}" "$(ls "$(_session_tool)/keys" 2>/dev/null)"
+  _run "$POST_BASH" claude "$(_payload "$_cmd" "${_rest%|*}")"
+  _assert_eq "'$_cmd' records" "${_rest##*|}" "$(_recorded_keys)"
 done
+_new_sid
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill 2>&1 | tail -1; gh pr merge --squash" "$URL")"
+_assert_eq "create | tail; merge: unproven, records" "owner_repo_12" "$(_recorded_keys)"
+_new_sid
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge --squash" "$URL")"
+_assert_eq "proven create then merge: no reminder" "" "$(_context)"
 
 # A merged or closed pull request is skipped by ALL and scope re-arms; only a
 # per-key re-arm (a URL, or -R plus a number, or a bare number) revives it.
@@ -1548,7 +1613,30 @@ _assert_eq "unchecked push: no reminder" "" "$(_context)"
 _new_sid
 _seed_key z_r_12 1000 z_r
 _unchecked_case "o/r" "git push" "" "$_ff" >/dev/null
-_assert_eq "unchecked push: no fork fallback to a same-named repository" 1000 "$(_key_epoch z_r_12)"
+_assert_eq "unchecked fork push: the checked upstream still re-arms" moved "$(_epoch_moved z_r_12)"
+_assert_contains "unchecked fork push: and reminds for it" "z_r_12" "$(_context)"
+_new_sid
+_seed_key o_r_12 1000 o_r
+_unchecked_case "o/r" "git push" "" $'To github.com:me/r.git\n   1111111..2222222  main -> main' >/dev/null
+_assert_eq "checked fork push: an unchecked upstream is not re-armed" 1000 "$(_key_epoch o_r_12)"
+# Everything-re-arms (a quiet push, `gh pr ready` with no argument) skips
+# an unchecked repository's keys and still re-arms the others.
+_new_sid
+_seed_key o_r_12 1000 o_r
+_seed_key x_y_5 1000 x_y
+_unchecked_case "o/r" "git push -q" "" "" >/dev/null
+_assert_eq "quiet push: the unchecked key stays" 1000 "$(_key_epoch o_r_12)"
+_assert_eq "quiet push: the checked key re-arms" moved "$(_epoch_moved x_y_5)"
+_new_sid
+_seed_key o_r_12 1000 o_r
+_seed_key x_y_5 1000 x_y
+_unchecked_case "o/r" "gh pr ready" "" >/dev/null
+_assert_eq "bare ready: the unchecked key stays" 1000 "$(_key_epoch o_r_12)"
+_assert_eq "bare ready: the checked key re-arms" moved "$(_epoch_moved x_y_5)"
+# A newline-separated list works too.
+_new_sid
+_assert_eq "unchecked: newline-separated entries" "|quiet" \
+  "$(_unchecked_case $'a/b\nowner/repo' "gh pr create --fill" "$URL")"
 _new_sid
 _assert_eq "unchecked push without recorded keys: no reminder" "|quiet" \
   "$(_unchecked_case "o/r" "git push" "" "$_ff")"
