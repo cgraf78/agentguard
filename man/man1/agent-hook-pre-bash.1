@@ -27,24 +27,47 @@ overrides it. Interactive pagers, nonempty
 and unsupported output modes remain blocked.
 .PP
 A recursive
-.B grep
+.BR grep ,
+.BR egrep ,
+or
+.B fgrep
 .RB ( -r ,
 .BR -R ,
-.BR --recursive )
+.BR --recursive ,
+.BR --dereference-recursive ,
+an unambiguous abbreviation of either, or
+.BR "-d recurse" )
+and any
+.B rgrep
 is blocked in favor of
 .BR rg ,
 except where recursion changes nothing: grep names between 1 and 64 operands
 and every one is an existing regular file. A glob may sit only in the last
-path component and must match between 1 and 256 paths, all regular files
-(dot-files included). Only
+path component and must match between 1 and 256 paths, all regular files,
+with dot-files, case-insensitive matches, and
+.B .
+and
+.B ..
+counted. Only
 .I VAR=value
 assignments may precede
 .BR grep ,
 every option must be one whose value handling GNU, BSD, and ugrep agree on
-(or that a grep rejects), and a bare recursive
+(or that a grep rejects), an option, its value, and the pattern must not hold
+an unquoted expansion or glob that could change the word count, and a bare
+recursive
 .B grep
-with no operand stays blocked. Relative operands resolve against the hook's
-working directory (for Codex, the payload's
+with no operand stays blocked, as do paths under
+.B /proc
+or
+.B /dev
+and paths with
+.BR // ,
+.BR . ,
+or
+.B ..
+components. Relative operands resolve against the hook's working directory
+(for Codex, the payload's
 .BR cwd ),
 and count only when no
 .BR cd ,
@@ -53,11 +76,17 @@ and count only when no
 .BR chdir ,
 or
 .B env -C
-appears in the command. A
+.RB ( --chdir )
+appears in the command, and
+.B POSIXLY_CORRECT
+anywhere in the command keeps the block. A
 .B -r
 inside a command or process substitution belongs to the command it runs,
 which is checked on its own; an option word built partly from a substitution
-counts as recursive.
+counts as recursive, and a substitution whose end is in doubt, or that holds
+a
+.BR grep ,
+leaves every word to the outer grep.
 .PP
 It also warns, without blocking, when a command runs a foreground
 .B sleep

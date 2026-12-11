@@ -520,7 +520,7 @@ case "$-" in
           _pre_bash_safe_git_status_command "$text" && return 1
           return 0
           ;;
-        grep | find | git-absorb | sl | sley | \
+        grep | egrep | fgrep | rgrep | find | git-absorb | sl | sley | \
           rm | sudo | doas | kill | pkill | killall | chmod | \
           vim | vi | nvim | view | nano | pico | joe | micro | emacs | \
           man | info | top | htop | btop | atop | gdb | lldb | watch | \
@@ -948,7 +948,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i grep_frag grep_recursive grep_dir grep_dir_set=''
+      local frag cw word i grep_frag grep_rest grep_recursive grep_dir_value grep_moves_shell=''
       local -a words=()
 
       while IFS= read -r frag; do
@@ -992,8 +992,9 @@ case "$-" in
 
         case "$cw" in
           # Block grep -r/grep -R — they don't respect .ignore rules and will
-          # crawl into large repos. Use rg instead.
-          grep | */grep)
+          # crawl into large repos. Use rg instead. egrep and fgrep parse the
+          # same options; rgrep always recurses.
+          grep | */grep | egrep | */egrep | fgrep | */fgrep | rgrep | */rgrep)
             if [ "$_GUARD_GREP_RECURSIVE" -eq 0 ]; then
               # Tokenize quote-aware like the sibling guards: naive
               # word-splitting flags `grep "foo -r" file` (the `"foo` / `-r"`
@@ -1004,56 +1005,80 @@ case "$-" in
               # substitution belong to the command it runs
               # (`grep X <(sl cat -r REV f)`), which is classified as its own
               # fragment, so they are masked out first; the builtin match
-              # keeps every other fragment off the scanner.
+              # keeps every other fragment off the scanner. The payload
+              # extractor stops at two nesting levels, so a grep inside a
+              # substitution keeps the unmasked scan, which still sees its
+              # flags.
               grep_frag="$frag"
               # shellcheck disable=SC2016 # Literal substitution openers.
               case "$frag" in
                 *'$('* | *'<('* | *'>('* | *'`'*)
-                  _mask_substitutions "$frag" grep_frag || grep_frag="$frag"
+                  if _mask_substitutions "$frag" grep_frag; then
+                    word="${frag//grep/}"
+                    grep_rest="${grep_frag//grep/}"
+                    [ $((${#frag} - ${#word})) -eq $((${#grep_frag} - ${#grep_rest})) ] ||
+                      grep_frag="$frag"
+                  else
+                    grep_frag="$frag"
+                  fi
                   ;;
               esac
               grep_recursive=0
+              case "${cw##*/}" in rgrep) grep_recursive=1 ;; esac
+              grep_dir_value=0
               words=()
               _fragment_token_words "$grep_frag" words
               for word in "${words[@]}"; do
+                [ "$grep_recursive" -eq 0 ] || break
+                # `-d recurse` (any unambiguous abbreviation) recurses too.
+                if [ "$grep_dir_value" -eq 1 ]; then
+                  grep_dir_value=0
+                  [[ "${#word}" -ge 3 && "recurse" == "$word"* ]] && grep_recursive=1
+                  continue
+                fi
                 [ "$word" = "--" ] && break
                 [[ "$word" == -* ]] || continue
                 # An option word built partly from a substitution
                 # (`-$(printf r)n`) may spell anything.
                 if [[ "$word" == *"$_MASKED_SUBSTITUTION"* ]]; then
                   grep_recursive=1
-                  break
-                fi
-                if [[ "$word" == --* ]]; then
-                  [ "$word" = "--recursive" ] && {
-                    grep_recursive=1
-                    break
-                  }
-                else
-                  [[ "${word#-}" == *[rR]* ]] && {
-                    grep_recursive=1
-                    break
-                  }
+                elif [[ "$word" == --* ]]; then
+                  # GNU grep accepts any unambiguous abbreviation of a long
+                  # option, so match prefixes of the recursive spellings.
+                  word="${word#--}"
+                  case "$word" in
+                    ???*=*)
+                      [[ "directories" == "${word%%=*}"* && "${word#*=}" == rec* ]] &&
+                        grep_recursive=1
+                      ;;
+                    ???*)
+                      [[ "recursive" == "$word"* || "dereference-recursive" == "$word"* ]] &&
+                        grep_recursive=1
+                      ;;
+                  esac
+                elif [[ "${word#-}" == *[rR]* ]]; then
+                  grep_recursive=1
+                elif [[ "$word" == *d ]]; then
+                  grep_dir_value=1
                 fi
               done
               # Recursion changes nothing when every operand is an existing
-              # regular file. Relative operands resolve against the hook's
-              # directory only when nothing in the command could move the
-              # shell first (`cd`, `pushd`, `popd`, zsh `chdir`, `env -C`),
-              # judged once per command on its text with quotes and
-              # backslashes removed so `c''d` still counts.
+              # regular file. A relative operand counts only when nothing in
+              # the command could move the shell first, judged once per
+              # command and only when needed; POSIXLY_CORRECT anywhere in the
+              # command (options after an operand become operands) keeps the
+              # block.
               if [ "$grep_recursive" -eq 1 ]; then
-                if [ -z "$grep_dir_set" ]; then
-                  grep_dir_set=1
-                  grep_dir="$PWD"
-                  word="${AGENTGUARD_CMD_TRIMMED//[\'\"\\]/}"
-                  if [[ "$word" =~ (^|[^[:alnum:]_.-])(cd|pushd|popd|chdir)($|[^[:alnum:]_.-]) ]] ||
-                    [[ "$word" =~ (--chdir|(^|[^[:alnum:]_.-])env[[:space:]]([^\;\&\|]*[[:space:]])?-C) ]]; then
-                    grep_dir=''
-                  fi
-                fi
-                _grep_recursion_is_inert "$grep_frag" "$grep_dir" ||
+                if [[ "$AGENTGUARD_CMD_TRIMMED" == *POSIXLY_CORRECT* ]] ||
+                  ! _grep_recursion_is_inert "$grep_frag" "$PWD"; then
                   _GUARD_GREP_RECURSIVE=1
+                elif [ "$_GREP_RELATIVE_OPERAND" -eq 1 ]; then
+                  if [ -z "$grep_moves_shell" ]; then
+                    grep_moves_shell=0
+                    _command_may_move_shell && grep_moves_shell=1
+                  fi
+                  [ "$grep_moves_shell" -eq 0 ] || _GUARD_GREP_RECURSIVE=1
+                fi
               fi
             fi
             ;;
