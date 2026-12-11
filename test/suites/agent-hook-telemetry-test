@@ -551,7 +551,8 @@ if [ "$_env_bash_major" -ge 5 ]; then
   fi
 
   # Hive Memory: its own phase and its exit status. The stub fails so the
-  # status is distinguishable from a default.
+  # status is distinguishable from a default. A generous hm timeout: under a
+  # loaded CI host the default 2 s guard once fired first and recorded 124.
   _fresh_root
   hm_home="$(_tmpdir)"
   mkdir -p "$hm_home/bin"
@@ -559,7 +560,7 @@ if [ "$_env_bash_major" -ge 5 ]; then
   printf '#!/bin/sh\nprintf "hm %%s\\n" "$*" >>"%s/calls"\nexit 3\n' "$hm_home" >"$hm_home/bin/hm"
   chmod +x "$hm_home/bin/hm"
   _RUN_HOOK_ENV=(-u XDG_CONFIG_HOME AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR"
-    AGENTGUARD_NAME=agent AGENTGUARD_HIVE_MEMORY_HOOKS=1
+    AGENTGUARD_NAME=agent AGENTGUARD_HIVE_MEMORY_HOOKS=1 AGENTGUARD_HIVE_MEMORY_TIMEOUT=30
     HIVE_MEMORY_CONFIG="$hm_home/config.toml" PATH="$hm_home/bin:$PATH")
   _run_hook_env "$BIN_DIR/agent-hook-post-bash" \
     '{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"x"}}'
