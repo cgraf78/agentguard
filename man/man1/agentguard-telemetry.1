@@ -1,4 +1,4 @@
-.TH AGENTGUARD-TELEMETRY 1 "2026-12-10" "agentguard" "User Commands"
+.TH AGENTGUARD-TELEMETRY 1 "2026-12-11" "agentguard" "User Commands"
 .SH NAME
 agentguard-telemetry \- find, read, and prune AgentGuard audit records
 .SH SYNOPSIS
@@ -68,11 +68,13 @@ then records older than a day while its filesystem has less free space than
 the
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 target (keep-free never shrinks the store below half the cap, or 1 GiB with
-the cap off). Records younger than 10 minutes are never deleted. Reports
-what each phase deleted. Exits 1 when another pass holds the maintenance
-lock, the lock or stamp path is unusable, or the root is refused (not a
+the cap off). Records younger than 10 minutes are never deleted. Temp files
+more than a day old are removed. Reports what each phase deleted. Exits 1 when another pass holds the maintenance
+lock, the lock or due-file path is unusable, or the root is refused (not a
 directory you own, or your home directory). Hooks run the same pass in the
-background at session start, at most once an hour.
+background at session start and at turn ends, at most once an hour; each
+finished pass writes the next due time to
+.IR sessions/.maintain.due .
 .TP
 .B du
 Show each root's disk use per agent and in total, against the size cap,
@@ -118,6 +120,11 @@ variables from hook environments.
 .B AGENTGUARD_TELEMETRY_DIR
 Absolute path of the only root to read and maintain.
 .TP
+.B AGENTGUARD_TELEMETRY_AUTO_MAINTAIN
+Set to 0, false, no, or off to stop hooks from starting background passes;
+.B prune
+still runs one.
+.TP
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
 Default for
 .BR "prune \-\-days" ;
@@ -141,7 +148,7 @@ Success.
 .B 1
 No matching session, an ambiguous prefix, no records, or (for
 .BR prune )
-another maintenance pass is running, the lock or stamp is unusable, or the
+another maintenance pass is running, the lock or due file is unusable, or the
 root is refused.
 .TP
 .B 2

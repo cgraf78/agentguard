@@ -10,7 +10,7 @@ per session, readable with `jq`, `rg`, or the `agentguard-telemetry` command.
 ```text
 ${XDG_STATE_HOME:-~/.local/state}/agentguard/telemetry/
 └── sessions/
-    ├── .maintain.stamp             time of the last automatic maintenance pass
+    ├── .maintain.due               epoch second the next automatic maintenance pass is due
     ├── .maintain.lock/             present while a maintenance pass runs
     └── <agent>/                    claude, codex, gemini, grok, muse, opencode, agent
         └── <session-key>/          the runtime's own session id (see below)
@@ -255,6 +255,7 @@ agentguard-telemetry show all --json |
 | `AGENTGUARD_TELEMETRY_DIR` | XDG state path above | Absolute root override. Hooks ignore a relative value; the CLI rejects it (exit 2) rather than reading or pruning the default root. |
 | `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Records older than this are deleted, one by one, even inside a session that is still active; `0` keeps records of any age. |
 | `AGENTGUARD_TELEMETRY_MAX_MB` | `2048` | Size cap for the store in MiB of disk use; above it, the oldest records are deleted first. `0` turns the cap off. |
+| `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN` | `1` | `0`, `false`, `no`, or `off` stops hooks from starting background maintenance passes; `agentguard-telemetry prune` still runs one on demand. |
 | `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` | `5` | Also delete records older than a day while the filesystem holding the store has less free space than this percentage of its size (and at least 1 GiB), but never below half of `MAX_MB` (1 GiB when the cap is off). `0` turns it off; values above 50 fall back to the default. |
 | `AGENTGUARD_TELEMETRY_MAX_FIELD_KB` | `64` | Tool output, tool input, and prompt strings longer than this many KiB are trimmed when the record is written. The cap counts characters, not bytes (64 means 65536 characters). `0` keeps them whole. |
 | `AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS` | `1048576` | Payloads still longer after trimming keep a prefix and record their length. `0` keeps no payload at all, only its length. |
@@ -313,25 +314,36 @@ and by free space on its filesystem, deleting the oldest records first.
   snapshots deleting files may free nothing. Keep-free is skipped when
   `df` gives no answer or reports a zero-size filesystem.
 
-Retention, the size cap, and keep-free run together as one maintenance
-pass. A session start launches it in the background at low CPU and I/O
-priority (`renice`, plus `ionice -c 3` where available), at most once an
-hour: the stamp file `sessions/.maintain.stamp` is written when an
-automatic pass finishes, so a killed pass is retried at the next session
-start. No hook ever walks the store on its own time. A lock directory,
+Retention, the size cap, keep-free, and the cleanup of stale temp files run
+together as one maintenance pass. A session start or a turn end (a `Stop`
+event; Bash 5 only, and only when the event name appears in the payload's
+first 4096 characters) launches it in the background at low CPU and I/O priority
+(`renice`, plus `ionice -c 3` where available), at most once an hour. The
+hook first reads `sessions/.maintain.due`, the epoch second the next pass is
+due, using shell builtins only, so a trigger that is not due costs no
+process at all. (Bash before 5 has no `EPOCHSECONDS`: there a session start
+always launches the background job, which checks the due file itself, and
+turn ends start nothing.) Every pass that finishes, automatic or manual,
+writes the next due time an hour ahead; a killed pass writes none, so the
+next trigger retries. A due time more than two hours ahead counts as due,
+so a clock stepped back cannot stall maintenance. Gemini ends a turn with
+`AfterAgent`, which does not trigger a pass; its session starts do. No hook
+ever walks the store on its own time. A lock directory,
 `sessions/.maintain.lock`, keeps two passes from running at once; a lock
 whose holder has exited, or that is more than an hour old or dated in the
-future, is taken over (a future-dated stamp likewise counts as due). The
-stamp and lock are only used when the root and `sessions` are real
-directories the user owns, the root is not `$HOME`, and the stamp is a
-regular file. `agentguard-telemetry prune [--days N]` runs a pass on demand
-and says which phase deleted what; it exits 1 if another pass holds the
-lock, the lock or stamp path is unusable, or the root is refused.
-`agentguard-telemetry du` shows disk use per agent against the cap and the
-keep-free target.
+future, is taken over. The due file and lock are only used when the root
+and `sessions` are real directories the user owns, the root is not `$HOME`,
+and the due file is a regular file. Each pass also removes temp files more
+than a day old: those at record depth (`.<stem>.tmp`, left by a hook killed
+before it renamed its record) and the due file's own (`.maintain.due.*.tmp`). `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0`
+stops hooks from starting passes at all. `agentguard-telemetry prune
+[--days N]` runs a pass on demand and says which phase deleted what; it
+exits 1 if another pass holds the lock, the lock or due path is unusable,
+or the root is refused. `agentguard-telemetry du` shows disk use per agent
+against the cap and the keep-free target.
 
-**Upgrading an existing store:** the first session start after upgrading to
-a version with the size cap deletes the oldest records of a store above
+**Upgrading an existing store:** the first maintenance pass (a session start
+or turn end) after upgrading to a version with the size cap deletes the oldest records of a store above
 2 GiB until it fits, even with `AGENTGUARD_TELEMETRY_RETENTION_DAYS=0`.
 Raise `AGENTGUARD_TELEMETRY_MAX_MB` (or set it to `0`, together with
 `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=0`, to keep everything) beforehand, or

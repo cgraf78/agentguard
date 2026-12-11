@@ -6,7 +6,7 @@
 # Every case uses a private telemetry root and HOME; fixtures that need a
 # full filesystem use a df stub, never the real disk.
 
-# shellcheck disable=SC1090,SC1091,SC2030,SC2031 # dynamic helper path; subshell env fixtures.
+# shellcheck disable=SC1090,SC1091,SC2016,SC2030,SC2031 # dynamic helper path; child-shell snippets; subshell env fixtures.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
 . "$AGENTGUARD_TEST_HELPERS"
 
@@ -481,7 +481,7 @@ _old_store() {
   _record "$SESSIONS/agent/s" 1900000000000000 1
   touch -t 202001010000 "$SESSIONS/agent/s/1577836800000000-1-telemetry.json"
   LOCK="$SESSIONS/.maintain.lock"
-  STAMP="$SESSIONS/.maintain.stamp"
+  DUE="$SESSIONS/.maintain.due"
 }
 
 # A live holder (a process this test owns) blocks a second pass.
@@ -604,31 +604,36 @@ done
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== automatic pass is rate limited ==="
+echo "=== automatic pass is gated by the due file ==="
+
+_due_in() { printf '%s\n' $(($(date +%s) + $1)) >"$DUE"; }
 
 _old_store
-: >"$STAMP"
+_due_in 1800
 _maintain 30 auto
-_assert_eq "rate limit: a fresh stamp skips the pass" "2" "$(_stamps | grep -c .)"
-touch -t 202001010000 "$STAMP"
+_assert_eq "due: a due time ahead skips the pass" "2" "$(_stamps | grep -c .)"
+_due_in -60
 _maintain 30 auto
-_assert_eq "rate limit: an old stamp runs the pass" "1900000000000000" "$(_stamps)"
-_assert_eq "rate limit: the pass refreshes the stamp" "" \
-  "$(find "$STAMP" -mmin +1 2>/dev/null)"
+_assert_eq "due: a past due time runs the pass" "1900000000000000" "$(_stamps)"
+due_ahead=$(($(cat "$DUE") - $(date +%s)))
+_assert_eq "due: the pass records the next due time an hour ahead" "true" \
+  "$([ "$due_ahead" -ge 3500 ] && [ "$due_ahead" -le 3700 ] && echo true || echo "false ($due_ahead s)")"
+_assert_eq "due: the due file is owner-only" "600" "$(_mode "$DUE")"
 _old_store
 _maintain 30 auto
-_assert_eq "rate limit: a missing stamp runs the pass" "1900000000000000" "$(_stamps)"
-_assert_eq "rate limit: the stamp is owner-only" "600" "$(_mode "$STAMP")"
-
-# A future-dated stamp counts as due.
+_assert_eq "due: a missing due file runs the pass" "1900000000000000" "$(_stamps)"
 _old_store
-: >"$STAMP"
-touch -t 209901010000 "$STAMP"
+printf 'soon\n' >"$DUE"
 _maintain 30 auto
-_assert_eq "rate limit: a future-dated stamp is due" "1900000000000000" "$(_stamps)"
+_assert_eq "due: a malformed due file runs the pass" "1900000000000000" "$(_stamps)"
+# A clock stepped back (or a copied store) must not stall maintenance.
+_old_store
+_due_in 10800
+_maintain 30 auto
+_assert_eq "due: a due time beyond the slack runs the pass" "1900000000000000" "$(_stamps)"
 
-# The stamp is written only by a pass that ran: one turned away by a held
-# lock leaves no stamp, so the next session start tries again.
+# The due time is written only by a pass that ran: one turned away by a held
+# lock leaves none, so the next trigger tries again.
 _old_store
 mkdir "$LOCK"
 sleep 30 &
@@ -637,23 +642,85 @@ printf '%s\n' "$holder" >"$LOCK/pid"
 _maintain 30 auto
 kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
-_assert_eq "rate limit: no stamp without a finished pass" "false" "$(_exists "$STAMP")"
+_assert_eq "due: no due time without a finished pass" "false" "$(_exists "$DUE")"
 
-# A stamp that is a symlink or a FIFO is refused: never followed, never
+# A manual prune records the next due time too, and retires the old stamp.
+_old_store
+: >"$SESSIONS/.maintain.stamp"
+_run_cli prune --days 30
+_assert_eq "due: a manual prune records the next due time" "true" "$(_exists "$DUE")"
+_assert_eq "due: the old stamp file is removed" "false" "$(_exists "$SESSIONS/.maintain.stamp")"
+
+# A due file that is a symlink or a FIFO is refused: never followed, never
 # blocked on.
 _old_store
-stamp_target=$(_tmpdir)/precious
-printf 'keep\n' >"$stamp_target"
-touch -t 202001010000 "$stamp_target"
-ln -s "$stamp_target" "$STAMP"
+due_target=$(_tmpdir)/precious
+printf 'keep\n' >"$due_target"
+ln -s "$due_target" "$DUE"
 _maintain 30 auto
-_assert_eq "stamp symlink: target untouched" "keep" "$(cat "$stamp_target")"
-_assert_eq "stamp symlink: pass refused" "2" "$(_stamps | grep -c .)"
+_run_cli prune --days 30
+_assert_eq "due symlink: target untouched" "keep" "$(cat "$due_target")"
+_assert_eq "due symlink: pass refused" "2" "$(_stamps | grep -c .)"
+_assert_contains "due symlink: prune reports the due file" "due file" "$CLI_ERR"
 _old_store
-mkfifo "$STAMP"
+mkfifo "$DUE"
 CLI_EXIT=0
 _with_timeout 20 env -u XDG_STATE_HOME "$TELEMETRY_CLI" prune --days 30 >/dev/null 2>&1 || CLI_EXIT=$?
-_assert_eq "stamp FIFO: prune refuses at once (exit 1, not a timeout)" "1" "$CLI_EXIT"
+_assert_eq "due FIFO: prune refuses at once (exit 1, not a timeout)" "1" "$CLI_EXIT"
+
+# The gate the hook calls before forking, run under every shell at hand:
+# Bash 5 answers from EPOCHSECONDS with no fork; Bash 3.2 (macOS /bin/bash)
+# has no fork-free clock, so with nofork it answers "due" and leaves the
+# decision to the background job, even with a stale EPOCHSECONDS exported.
+_gate() {
+  # $1 shell, $2 root. Prints 0 (due) or 1 (not due), and any stderr.
+  # shellcheck disable=SC2016 # expanded by the child shell.
+  "$1" -c 'source "$1"; source "$2"; _agentguard_telemetry_due "$3" nofork; echo $?' _ \
+    "$TELEMETRY_LIB" "$AGENTGUARD_ROOT/lib/agentguard/telemetry-due.sh" "$2" 2>&1
+}
+_gate_shells=(bash)
+_bash3="${AGENTGUARD_TEST_BASH3:-}"
+if [ -z "$_bash3" ] && [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" = 3 ]; then
+  _bash3=/bin/bash
+fi
+[ -z "$_bash3" ] || _gate_shells+=("$_bash3")
+for _shell in "${_gate_shells[@]}"; do
+  _major=$("$_shell" -c 'echo ${BASH_VERSINFO[0]}')
+  _old_store
+  _assert_eq "gate ($_major): missing due file is due" "0" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  _due_in 1800
+  ahead=1
+  [ "$_major" -ge 5 ] || ahead=0
+  _assert_eq "gate ($_major): a due time ahead is not due (Bash 3: unknown, so due)" "$ahead" \
+    "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  _assert_eq "gate ($_major): an exported stale EPOCHSECONDS is not trusted" "$ahead" \
+    "$(EPOCHSECONDS=1000000000 _gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  _due_in -1
+  _assert_eq "gate ($_major): a past due time is due" "0" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  printf '1234567890123\n' >"$DUE"
+  _assert_eq "gate ($_major): more than 12 digits is due" "0" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  # Shell arithmetic would read a leading zero as octal and abort on 8/9.
+  printf '017999999999\n' >"$DUE"
+  _assert_eq "gate ($_major): a leading zero is malformed, so due, silently" "0" \
+    "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  rm -f "$DUE"
+  mkfifo "$DUE"
+  _assert_eq "gate ($_major): a FIFO is never read and not due" "1" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  _fresh_root
+  _assert_eq "gate ($_major): no sessions directory is not due" "1" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  mkdir -p "$AGENTGUARD_TELEMETRY_DIR"
+  ln -s "$(_tmpdir)" "$SESSIONS"
+  _assert_eq "gate ($_major): a symlinked sessions directory is not due" "1" \
+    "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+done
+# An unreadable due file is due and prints nothing (root reads it anyway).
+if [ "$(id -u)" != 0 ]; then
+  _old_store
+  _due_in 1800
+  chmod 000 "$DUE"
+  _assert_eq "gate: an unreadable due file is due, silently" "0" "$(_gate bash "$AGENTGUARD_TELEMETRY_DIR")"
+  chmod 600 "$DUE"
+fi
 
 # The automatic pass lowers its own priority.
 _old_store
@@ -667,7 +734,8 @@ _assert_contains "priority: the automatic pass renices itself" "-n 10 -p" "$(cat
 # environment.
 _fresh_root
 for i in $(seq 10 33); do _record "$SESSIONS/agent/s" "17000000${i}000000"; done
-AGENTGUARD_TELEMETRY_MAX_MB=1 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
+AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 AGENTGUARD_TELEMETRY_MAX_MB=1 \
+  _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
 deadline=$((SECONDS + 20))
 while [ "$(_stamps | grep -c . || true)" -ge 24 ] && [ "$SECONDS" -lt "$deadline" ]; do
   sleep 0.1
@@ -675,6 +743,93 @@ done
 # The hook's own SessionStart record lands in the store too.
 _assert_eq "session start: background pass applied the cap" "true" \
   "$([ "$(_stamps | grep -c . || true)" -lt 24 ] && echo true || echo "false (still $(_stamps | grep -c .) records)")"
+
+# Wait for a background pass to record its due time, or time out.
+_wait_due() {
+  local deadline=$((SECONDS + ${1:-20}))
+  while [ ! -e "$SESSIONS/.maintain.due" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.1
+  done
+  [ -e "$SESSIONS/.maintain.due" ]
+}
+
+# Run the telemetry hook on payload $1 with xtrace (env operands after it),
+# and print what its foreground did: "gate" when it loaded the due library,
+# "asked" when it consulted the due file, "off" when the kill switch stopped
+# it. Foreground-only, so the answer never depends on a background job's
+# timing.
+_trigger_trace() {
+  local payload="$1" trace
+  shift
+  trace=$(_tmpdir)/trace
+  printf '%s' "$payload" |
+    env AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      AGENTGUARD_HOOK_SELF="$TELEMETRY_HOOK" "$@" \
+      bash -c 'exec 9>"$1"; BASH_XTRACEFD=9; set -x; . "$2"' _ "$trace" "$TELEMETRY_HOOK" \
+      >/dev/null 2>&1
+  {
+    ! grep -q 'telemetry-due\.sh' "$trace" || echo gate
+    ! grep -q '_agentguard_telemetry_due ' "$trace" || echo asked
+    ! grep -q '_agentguard_telemetry_auto_maintain' "$trace" || {
+      grep -q '_agentguard_telemetry_due ' "$trace" || echo off
+    }
+  } | paste -sd ' ' -
+}
+
+# A turn end (Stop) starts the pass too, on Bash 5. Older Bash would need a
+# fork to tell whether a pass is due, so there a turn end starts nothing.
+path_bash=$(bash -c 'echo ${BASH_VERSINFO[0]}')
+if [ "$path_bash" -ge 5 ]; then
+  _old_store
+  AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"Stop","session_id":"s"}'
+  _assert_eq "stop trigger: a turn end starts a due pass" "true" "$(_wait_due && echo true || echo false)"
+  _assert_eq "stop trigger: the pass ran" "false" \
+    "$(_exists "$SESSIONS/agent/s/1577836800000000-1-telemetry.json")"
+  # Grok spells the event in lower case.
+  _old_store
+  AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hookEventName":"stop","sessionId":"s"}'
+  _assert_eq "stop trigger: a lower-case stop matches" "true" "$(_wait_due && echo true || echo false)"
+  # The match looks only at the first 4096 characters: the same "Stop"
+  # value counts before that point and not after it.
+  _old_store
+  _assert_eq "stop trigger: a Stop value early in the payload counts" "gate asked" \
+    "$(_trigger_trace "$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:("x" * 100)}, z:"Stop"}')" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+  _assert_eq "stop trigger: the same value past 4096 characters does not" "" \
+    "$(_trigger_trace "$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:("x" * 5000)}, z:"Stop"}')" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+  # A subagent's stop is not a turn end of the session.
+  _assert_eq "stop trigger: SubagentStop does not count" "" \
+    "$(_trigger_trace '{"hook_event_name":"SubagentStop","session_id":"s"}' AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+else
+  _assert_eq "stop trigger: Bash $path_bash starts nothing at a turn end" "" \
+    "$(_trigger_trace '{"hook_event_name":"Stop","session_id":"s"}' AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+fi
+# The kill switch stops a session start before it even asks.
+_old_store
+_assert_eq "auto maintain off: a session start does not ask the due file" "gate off" \
+  "$(_trigger_trace '{"hook_event_name":"SessionStart","session_id":"s"}' AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0)"
+
+echo ""
+echo "=== stale temp files ==="
+
+# A writer killed between creating its temp file and renaming it leaves an
+# (often empty) `.<stem>.tmp`; maintenance removes those older than a day.
+_old_store
+: >"$SESSIONS/agent/s/.1577836800000000-9-pre-bash.tmp"
+touch -t 202001010000 "$SESSIONS/agent/s/.1577836800000000-9-pre-bash.tmp"
+: >"$SESSIONS/agent/s/.1900000000000000-9-pre-bash.tmp"
+: >"$SESSIONS/.maintain.due.4242.tmp"
+touch -t 202001010000 "$SESSIONS/.maintain.due.4242.tmp"
+_run_cli prune --days 0
+_assert_eq "stale temp: a day-old writer temp file is removed" "false" \
+  "$(_exists "$SESSIONS/agent/s/.1577836800000000-9-pre-bash.tmp")"
+_assert_eq "stale temp: a fresh temp file is kept" "true" \
+  "$(_exists "$SESSIONS/agent/s/.1900000000000000-9-pre-bash.tmp")"
+_assert_eq "stale temp: a day-old due temp file is removed" "false" \
+  "$(_exists "$SESSIONS/.maintain.due.4242.tmp")"
+_assert_eq "stale temp: records of any age are untouched (retention 0)" "1577836800000000" \
+  "$(_stamps | head -n 1)"
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -692,24 +847,26 @@ env -u XDG_STATE_HOME HOME="$iso_home" AGENTGUARD_TELEMETRY_MAX_MB=1 \
   "$TELEMETRY_CLI" prune --days 1 >/dev/null 2>&1
 _assert_eq "override: CLI prune leaves the state home alone" "24" \
   "$(find "$home_store" -name '*.json' | wc -l | tr -d ' ')"
+# The manual prune above recorded a due time; clear it so the start forks.
+rm -f "$SESSIONS/.maintain.due"
 (
   export HOME="$iso_home"
-  AGENTGUARD_TELEMETRY_MAX_MB=1 AGENTGUARD_TELEMETRY_RETENTION_DAYS=1 \
+  AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 AGENTGUARD_TELEMETRY_MAX_MB=1 AGENTGUARD_TELEMETRY_RETENTION_DAYS=1 \
     _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
 )
 deadline=$((SECONDS + 20))
-while [ ! -e "$SESSIONS/.maintain.stamp" ] && [ "$SECONDS" -lt "$deadline" ]; do
+while [ ! -e "$SESSIONS/.maintain.due" ] && [ "$SECONDS" -lt "$deadline" ]; do
   sleep 0.1
 done
 while [ -e "$SESSIONS/.maintain.lock" ] && [ "$SECONDS" -lt "$deadline" ]; do
   sleep 0.1
 done
 _assert_eq "override: SessionStart pass ran on the override root" "true" \
-  "$(_exists "$SESSIONS/.maintain.stamp")"
+  "$(_exists "$SESSIONS/.maintain.due")"
 _assert_eq "override: SessionStart pass leaves the state home alone" "24" \
   "$(find "$home_store" -name '*.json' | wc -l | tr -d ' ')"
-_assert_eq "override: no stamp written in the state home" "false" \
-  "$(_exists "$iso_home/.local/state/agentguard/telemetry/sessions/.maintain.stamp")"
+_assert_eq "override: no due file written in the state home" "false" \
+  "$(_exists "$iso_home/.local/state/agentguard/telemetry/sessions/.maintain.due")"
 
 # A symlinked sessions directory is never maintained through.
 _fresh_root

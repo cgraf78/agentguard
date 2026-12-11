@@ -401,8 +401,11 @@ _run_cli prune --days abc
 _assert_eq "prune: invalid days is a usage error" "2" "$CLI_EXIT"
 
 # SessionStart triggers a background prune with the configured retention.
+# The manual prunes above recorded a due time; clear it so the start forks.
+rm -f "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due"
 touch -t 202001010000 "$old"
-AGENTGUARD_TELEMETRY_RETENTION_DAYS=30 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
+AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 AGENTGUARD_TELEMETRY_RETENTION_DAYS=30 \
+  _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
 _assert_eq "session start: hook returns at once" "0" "$HOOK_EXIT"
 deadline=$((SECONDS + 10))
 while [ -d "$old" ] && [ "$SECONDS" -lt "$deadline" ]; do
@@ -427,10 +430,18 @@ _now_ms() {
     printf '%s000\n' "$(date +%s)"
   fi
 }
+# The pass above records its next due time as its last step; wait for it
+# (and for its lock to go), then clear it so this start forks a pass.
+deadline=$((SECONDS + 10))
+while { [ ! -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] ||
+  [ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.lock" ]; } && [ "$SECONDS" -lt "$deadline" ]; do
+  sleep 0.1
+done
+rm -f "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due"
 start=$(_now_ms)
 printf '%s' '{"hook_event_name":"SessionStart","session_id":"s"}' |
   PATH="$slow_bin:$PATH" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent \
-    "$TELEMETRY_HOOK" | cat >/dev/null
+    AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$TELEMETRY_HOOK" | cat >/dev/null
 elapsed=$(($(_now_ms) - start))
 _assert_eq "session start: background prune does not hold the host pipe" "true" \
   "$([ "$elapsed" -lt 2500 ] && echo true || echo "false (${elapsed}ms)")"
@@ -645,6 +656,28 @@ if [ -n "$_bash3" ]; then
   rec=$(_records)
   _assert_eq "phases unavailable (bash 3): flagged" "true" "$(jq -r .phases_unavailable <<<"$rec")"
   _assert_eq "phases unavailable (bash 3): no phases object" "false" "$(jq 'has("phases")' <<<"$rec")"
+  # The maintenance trigger under Bash 3: a session start still starts a
+  # pass (the background job checks the due file), a turn end starts none,
+  # and neither prints anything or changes the response.
+  _fresh_root
+  mkdir -p "$AGENTGUARD_TELEMETRY_DIR/sessions"
+  b3_out=$(printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$_bash3" "$TELEMETRY_HOOK" 2>&1)
+  _assert_eq "maintain trigger (bash 3): a turn end responds normally" "{}" "$b3_out"
+  sleep 1
+  _assert_eq "maintain trigger (bash 3): a turn end starts no pass" "false" \
+    "$([ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && echo true || echo false)"
+  b3_out=$(printf '%s' '{"hook_event_name":"SessionStart","session_id":"s"}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$_bash3" "$TELEMETRY_HOOK" 2>&1)
+  _assert_eq "maintain trigger (bash 3): a session start responds normally" "{}" "$b3_out"
+  deadline=$((SECONDS + 20))
+  while [ ! -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.1
+  done
+  _assert_eq "maintain trigger (bash 3): a session start runs a pass" "true" \
+    "$([ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && echo true || echo false)"
 fi
 
 # Every literal phase name in the code is documented in the schema doc's

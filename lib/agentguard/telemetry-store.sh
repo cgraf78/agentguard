@@ -6,10 +6,15 @@
 # target (AGENTGUARD_TELEMETRY_KEEP_FREE_PCT of the filesystem, at least
 # 1 GiB). See docs/telemetry.md.
 #
-# Only the read-side CLI and agent-hook-telemetry's SessionStart background
+# Only the read-side CLI and agent-hook-telemetry's background maintenance
 # job source this file. It is kept apart from telemetry.sh because every hook
 # sources that one on its hot path, and bash parses a whole file on source.
-# Requires telemetry.sh. Sourcing defines functions and constants only.
+# Requires telemetry.sh; brings in telemetry-due.sh (the due file shared with
+# the hook's trigger). Sourcing defines functions and constants only.
+
+# shellcheck source=telemetry-due.sh
+# shellcheck disable=SC1091 # Resolved next to this file.
+source "${BASH_SOURCE[0]%/*}/telemetry-due.sh" || return 1
 
 # Retention window in days; 0 turns age pruning off (the size cap still
 # applies). Invalid values fall back to the default rather than disabling
@@ -20,11 +25,12 @@ _agentguard_telemetry_retention_days() {
   printf '%s\n' "$days"
 }
 
-# Store maintenance (age prune plus size cap) runs at most this often from the
-# SessionStart background job, and a maintenance lock older than this is
-# stale even if its pid is alive (pids recycle). A pass over a large store
-# takes minutes at most.
+# A maintenance lock older than this is stale even if its pid is alive (pids
+# recycle). A pass over a large store takes minutes at most.
 _AGENTGUARD_TELEMETRY_MAINTAIN_MIN=60
+# Temp files at record depth (a writer's `.<stem>.tmp`) and the due file's
+# temp files older than this many minutes were left by a killed process.
+_AGENTGUARD_TELEMETRY_STALE_TMP_MIN=1440
 # Keep-free never asks for less than this much free space (1 GiB, in KiB):
 # 5% of a small filesystem is too little headroom to matter.
 _AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB=1048576
@@ -240,6 +246,15 @@ _agentguard_telemetry_cap() {
 # goes on a later pass.
 _agentguard_telemetry_sweep() {
   local min=$((_AGENTGUARD_TELEMETRY_SPOOL_AGE_S / 60))
+  # Temp files a killed writer (or due-file update) left behind. A writer
+  # renames its temp file within seconds, so a day-old one is abandoned; the
+  # per-record age prune would only reach it after the whole retention
+  # window. Runs before the directory sweep so a session holding only an
+  # abandoned temp file can go too, on a later pass.
+  find "$1/sessions" -mindepth 3 -maxdepth 3 -type f -name '.*.tmp' \
+    -mmin "+$_AGENTGUARD_TELEMETRY_STALE_TMP_MIN" -exec rm -f {} + 2>/dev/null
+  find "$1/sessions" -mindepth 1 -maxdepth 1 -type f -name '.maintain.due.*.tmp' \
+    -mmin "+$_AGENTGUARD_TELEMETRY_STALE_TMP_MIN" -exec rm -f {} + 2>/dev/null
   find "$1/sessions" -mindepth 2 -maxdepth 2 -type d -empty -mmin "+$min" \
     -exec rmdir {} + 2>/dev/null
   find "$1/sessions" -mindepth 1 -maxdepth 1 -type d -empty ! -name '.*' -mmin "+$min" \
@@ -293,22 +308,17 @@ _agentguard_telemetry_unlock() {
   rm -rf -- "$1" 2>/dev/null
 }
 
-# Whether the automatic maintenance pass recorded in stamp file $1 is due.
-_agentguard_telemetry_maintain_due() {
-  _agentguard_telemetry_expired "$1"
-}
-
 # Apply retention ($2 days, 0 = no age pruning) and then the size cap and
-# keep-free to root $1 under the maintenance lock. With $3 = auto (the
-# SessionStart background job), run only if the last automatic pass is older
-# than the interval, at low CPU and I/O priority, and record the pass only
-# once it finishes, so a killed pass is retried at the next session start.
-# Prints the cap's line. Returns 3 when another pass holds the lock, 4 when
-# the lock or stamp path is unusable, 5 when the root is refused. The body
-# is a subshell so its EXIT trap, umask, priority, and working directory
-# never reach the caller.
+# keep-free to root $1 under the maintenance lock. With $3 = auto (the hook's
+# background job), run only if the due file says a pass is due, at low CPU
+# and I/O priority. Every pass that runs, automatic or manual, then records
+# the next due time; it does so only once it finishes, so a killed pass is
+# retried at the next trigger. Prints the cap's line. Returns 3 when another
+# pass holds the lock, 4 when the lock or due path is unusable, 5 when the
+# root is refused. The body is a subshell so its EXIT trap, umask, priority,
+# and working directory never reach the caller.
 #
-# The stamp and lock live inside the sessions directory, which
+# The due file and lock live inside the sessions directory, which
 # _agentguard_telemetry_store_ok has verified is a real directory this user
 # owns: the root itself may sit on a shared path (an override under /tmp)
 # where another user could plant a symlink at a fixed name.
@@ -316,17 +326,17 @@ _agentguard_telemetry_maintain() (
   root="$1"
   days="$2"
   lock="$1/sessions/.maintain.lock"
-  stamp="$1/sessions/.maintain.stamp"
+  due="$1/sessions/.maintain.due"
   _agentguard_telemetry_store_ok "$root" || exit 5
   # Every path below is absolute; a stray relative one must not resolve
   # against the hook's project directory.
   cd / || exit 5
-  # Only a regular file is ever touched as the stamp (never a symlink or a
-  # FIFO, which a plain redirection would follow or block on).
-  if [ -e "$stamp" ] || [ -L "$stamp" ]; then
-    [ -f "$stamp" ] && [ ! -L "$stamp" ] || exit 4
+  # Only a regular file is ever replaced as the due file (never a symlink,
+  # or a FIFO the hook's read would block on).
+  if [ -e "$due" ] || [ -L "$due" ]; then
+    [ -f "$due" ] && [ ! -L "$due" ] || exit 4
   fi
-  if [ "${3:-}" = auto ] && ! _agentguard_telemetry_maintain_due "$stamp"; then
+  if [ "${3:-}" = auto ] && ! _agentguard_telemetry_due "$root"; then
     exit 0
   fi
   umask 077
@@ -343,17 +353,25 @@ _agentguard_telemetry_maintain() (
   fi
   _agentguard_telemetry_lock "$lock" "$pid"
   status=$?
+  if [ "$status" -eq 4 ]; then
+    # An unusable lock would make every trigger fork a pass that fails the
+    # same way; push the next try out by an interval instead.
+    _agentguard_telemetry_due_write "$root" "$_AGENTGUARD_TELEMETRY_DUE_INTERVAL" "$pid"
+  fi
   [ "$status" -eq 0 ] || exit "$status"
   # Release only a lock that is still ours: a pass that outlived the
   # interval may have been taken over, and the successor holds it now.
   trap '_agentguard_telemetry_unlock "$lock" "$pid"' EXIT
   if [ "${3:-}" = auto ]; then
     # Re-check under the lock: a pass may have finished since the first look.
-    _agentguard_telemetry_maintain_due "$stamp" || exit 0
+    _agentguard_telemetry_due "$root" || exit 0
   fi
   _agentguard_telemetry_prune "$root" "$days"
   _agentguard_telemetry_cap "$root" || exit 5
   _agentguard_telemetry_sweep "$root"
-  [ "${3:-}" != auto ] || touch -- "$stamp" 2>/dev/null
+  # The hourly stamp file of earlier versions; the due file replaces it.
+  [ ! -f "$1/sessions/.maintain.stamp" ] || [ -L "$1/sessions/.maintain.stamp" ] ||
+    rm -f -- "$1/sessions/.maintain.stamp"
+  _agentguard_telemetry_due_write "$root" "$_AGENTGUARD_TELEMETRY_DUE_INTERVAL" "$pid"
   exit 0
 )
