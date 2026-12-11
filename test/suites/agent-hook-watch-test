@@ -566,6 +566,7 @@ _ended_by() {
   done
 }
 _all='o_r_12 o_r_13 x_y_12 '
+URL_O_R_12=https://github.com/o/r/pull/12
 for _case in \
   "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash|forgot-o_r_12 " \
   "gh pr ready && gh pr merge --rebase|" \
@@ -601,6 +602,24 @@ _assert_eq "field shape: ready | tail; merge | tail re-arms nothing" "" "$(_ende
 _ended_by "$_field_cmd" >/dev/null
 _assert_contains "field shape: asks for a one-shot check" \
   "git pr-watch https://github.com/o/r/pull/12" "$(_context)"
+# A proven merge that only likely matches (a bare number against a URL or
+# -R target) does not drop silently: a re-arm it can resolve gets the
+# one-shot check, an ambiguous one stays.
+_assert_eq "proven likely match, ambiguous number: the re-arm stays" "o_r_12 forgot-x_y_12 " \
+  "$(_ended_by "gh pr ready 12 && gh pr merge 12 -R x/y --squash")"
+_assert_eq "proven likely match, resolvable URL: dropped" "" \
+  "$(_ended_by "gh pr ready https://github.com/x/y/pull/12 && gh pr merge 12 --squash")"
+_ended_by "gh pr ready https://github.com/x/y/pull/12 && gh pr merge 12 --squash" >/dev/null
+_assert_contains "proven likely match, resolvable URL: one-shot check" \
+  "git pr-watch https://github.com/x/y/pull/12" "$(_context)"
+# A reopen behind an unproven merge always gets its check: the producer's
+# closed record predates the reopen.
+_new_sid
+_seed_key o_r_12 1000 o_r "$URL_O_R_12"
+printf 'abc closed 2000\n' >"$PRODUCER/done/o_r_12"
+_run "$POST_BASH" claude "$(_payload "gh pr reopen $URL_O_R_12 2>&1 | tail -1; gh pr merge $URL_O_R_12 --squash 2>&1 | tail -2")"
+_assert_contains "stale closed record: the reopen still gets its check" "git pr-watch $URL_O_R_12" "$(_context)"
+_producer_reset
 # GH_REPO lowers a bare number to unresolvable, so the re-arm stays.
 _assert_eq "GH_REPO: a bare-number re-arm stays" "o_r_13 " "$(_ended_by "GH_REPO=o/r gh pr ready 13; gh pr merge 13 --squash")"
 # Another command that started checks keeps its reminder, and the dropped
@@ -1678,6 +1697,13 @@ _seed_key x_y_5 1000 x_y
 _unchecked_case "o/r" "gh pr ready" "" >/dev/null
 _assert_eq "bare ready: the unchecked key stays" 1000 "$(_key_epoch o_r_12)"
 _assert_eq "bare ready: the checked key re-arms" moved "$(_epoch_moved x_y_5)"
+# A background call still judges its create: a create in a checked
+# repository keeps the general reminder.
+_new_sid
+WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED=z/u)
+_run "$POST_BASH" claude "$(_bg_payload "gh pr create --fill && gh pr ready 3 -R z/u")"
+WATCH_ENV=()
+_assert_contains "background create beside an unchecked re-arm: reminds" "PR checks gate" "$(_context)"
 # A re-arm dropped behind an unproven merge in an unchecked repository gets
 # no one-shot check either: there is nothing to confirm.
 _new_sid
