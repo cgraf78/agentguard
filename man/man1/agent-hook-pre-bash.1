@@ -42,73 +42,24 @@ or
 and any
 .B rgrep
 is blocked in favor of
-.BR rg ,
-except where recursion changes nothing: the first non-option word is the
-pattern, followed by 1 to 64 operands that are all existing regular files.
-That exception takes only a narrow shape. Only
-.I VAR=value
-assignments may precede
-.BR grep .
-Options must be ones whose value handling GNU, BSD, and ugrep agree on (or
-that a grep rejects), with any value glued into the option word
-.RB ( -A3 ,
-.BR --include=*.py );
-.BR -e ,
-.BR -f ,
-.BR --regexp ,
-and
-.B --file
-are not accepted. The pattern and option words must not hold an unquoted
-expansion or glob that could change the word count (only an
-.BR --include ,
-.BR --exclude ,
-or
-.B --exclude-dir
-value may hold a glob). Redirections must be glued output ones such as
-.BR 2>/dev/null .
-A quoted operand is tested as written. An unquoted glob may sit only in the
-last path component; its default matches must be non-empty, and its widest
-matches (dot-files, case-insensitive,
-.B .*
-matching
-.B .
-and
-.BR .. )
-must be between 1 and 256 regular files. Paths under
-.B /proc
-or
-.B /dev
-and paths with
-.BR // ,
-.BR . ,
-or
-.B ..
-components (beyond a leading
-.BR ./ )
-stay blocked. Relative operands resolve against the hook's working directory
-(for Codex, the payload's
-.BR cwd ),
-and count only when no
-.BR cd ,
-.BR pushd ,
-.BR popd ,
-.BR chdir ,
-.BR eval ,
-.BR source ,
-.BR . ,
-or
-.B env -C
-.RB ( --chdir )
-appears in the command;
-.B POSIXLY_CORRECT
-anywhere in the command keeps the block. A
+.BR rg .
+A
 .B -r
-inside a command or process substitution belongs to the command it runs,
-which is checked on its own; an option word built partly from a substitution
-counts as recursive, and a substitution whose end is in doubt, or that holds
-a
+inside a command or process substitution
+.RB ( $(...) ,
+.BR <(...) ,
+.BR >(...) ,
+backticks) belongs to the command it runs, which is checked on its own, so
+.B grep -n PAT <(sl cat -r REV file)
+is allowed. An option name built partly from a substitution counts as
+recursive, as does a substitution in a
+.B -d
+value. A substitution whose end is in doubt (unclosed, or holding a comment,
+heredoc, quoted nested substitution, or a quote inside
+.BR ${...} ),
+or one that holds a
 .BR grep ,
-leaves every word to the outer grep.
+leaves every word to the outer grep, as before.
 .PP
 It also warns, without blocking, when a command runs a foreground
 .B sleep

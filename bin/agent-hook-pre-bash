@@ -948,8 +948,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i grep_frag grep_rest grep_masked grep_recursive grep_dir_value
-      local grep_moves_shell=''
+      local frag cw word i grep_frag grep_rest grep_recursive grep_dir_value
       local -a words=()
 
       while IFS= read -r frag; do
@@ -1011,7 +1010,6 @@ case "$-" in
               # substitution keeps the unmasked scan, which still sees its
               # flags.
               grep_frag="$frag"
-              grep_masked=1
               # shellcheck disable=SC2016 # Literal substitution openers.
               case "$frag" in
                 *'$('* | *'<('* | *'>('* | *'`'*)
@@ -1023,13 +1021,9 @@ case "$-" in
                     i=$((${#word} - ${#grep_rest}))
                     word="${word//grep/}"
                     grep_rest="${grep_rest//grep/}"
-                    [ $((${#word} - ${#grep_rest})) -eq "$i" ] || {
-                      grep_frag="$frag"
-                      grep_masked=0
-                    }
+                    [ $((${#word} - ${#grep_rest})) -eq "$i" ] || grep_frag="$frag"
                   else
                     grep_frag="$frag"
-                    grep_masked=0
                   fi
                   ;;
               esac
@@ -1059,9 +1053,18 @@ case "$-" in
                 fi
                 [ "$word" = "--" ] && break
                 [[ "$word" == -* ]] || continue
-                # An option word built partly from a substitution
-                # (`-$(printf r)n`) may spell anything.
-                if [[ "$word" == *"$_MASKED_SUBSTITUTION"* ]]; then
+                # An option name built partly from a substitution
+                # (`-$(printf r)n`) may spell anything. Only the name part
+                # counts: before `=`, or before a short option that takes the
+                # rest of the word as its value (`-m$(wc -l <f)`); a
+                # substitution in a `-d` value may spell `recurse`.
+                if [[ "$word" == --* ]]; then
+                  grep_rest="${word%%=*}"
+                else
+                  grep_rest="${word%%[ABCDdefm]*}"
+                  [[ "${word#"$grep_rest"}" == d*"$_MASKED_SUBSTITUTION"* ]] && grep_rest="$word"
+                fi
+                if [[ "$grep_rest" == *"$_MASKED_SUBSTITUTION"* ]]; then
                   grep_recursive=1
                 elif [[ "$word" == --* ]]; then
                   # GNU grep accepts any unambiguous abbreviation of a long
@@ -1071,7 +1074,7 @@ case "$-" in
                     di*=*)
                       [[ "directories" == "${word%%=*}"* ]] &&
                         case "${word#*=}" in
-                          rec* | dereference-r*) grep_recursive=1 ;;
+                          rec* | dereference-r* | *"$_MASKED_SUBSTITUTION"*) grep_recursive=1 ;;
                         esac
                       ;;
                     di*)
@@ -1088,26 +1091,7 @@ case "$-" in
                   grep_dir_value=1
                 fi
               done
-              # Recursion changes nothing when every operand is an existing
-              # regular file, judged only on fully masked text (an unmasked
-              # fallback would read a substitution's words as grep's
-              # operands). A relative operand counts only when nothing in the
-              # command could move the shell first, judged once per command
-              # and only when needed; POSIXLY_CORRECT anywhere in the command
-              # (options after an operand become operands) keeps the block.
-              if [ "$grep_recursive" -eq 1 ]; then
-                if [ "$grep_masked" -eq 0 ] ||
-                  [[ "$AGENTGUARD_CMD_TRIMMED" == *POSIXLY_CORRECT* ]] ||
-                  ! _grep_recursion_is_inert "$grep_frag" "$PWD"; then
-                  _GUARD_GREP_RECURSIVE=1
-                elif [ "$_GREP_RELATIVE_OPERAND" -eq 1 ]; then
-                  if [ -z "$grep_moves_shell" ]; then
-                    grep_moves_shell=0
-                    _command_may_move_shell && grep_moves_shell=1
-                  fi
-                  [ "$grep_moves_shell" -eq 0 ] || _GUARD_GREP_RECURSIVE=1
-                fi
-              fi
+              [ "$grep_recursive" -eq 0 ] || _GUARD_GREP_RECURSIVE=1
             fi
             ;;
 
