@@ -88,7 +88,7 @@ record lists them in
 .BR payload_trimmed .
 .PP
 When the payload looks like a session start, or (Bash 5 only, judged from
-its first 4 KiB) a turn end
+its first 4096 characters) a turn end
 .RB ( Stop ),
 and the due file says a pass is due, a background maintenance pass (at most
 once an hour, at low priority, under a lock) removes stale temp files and

@@ -356,7 +356,7 @@ _agentguard_telemetry_maintain() (
   if [ "$status" -eq 4 ]; then
     # An unusable lock would make every trigger fork a pass that fails the
     # same way; push the next try out by an interval instead.
-    _agentguard_telemetry_due_write "$root" "$_AGENTGUARD_TELEMETRY_DUE_INTERVAL"
+    _agentguard_telemetry_due_write "$root" "$_AGENTGUARD_TELEMETRY_DUE_INTERVAL" "$pid"
   fi
   [ "$status" -eq 0 ] || exit "$status"
   # Release only a lock that is still ours: a pass that outlived the
@@ -372,6 +372,6 @@ _agentguard_telemetry_maintain() (
   # The hourly stamp file of earlier versions; the due file replaces it.
   [ ! -f "$1/sessions/.maintain.stamp" ] || [ -L "$1/sessions/.maintain.stamp" ] ||
     rm -f -- "$1/sessions/.maintain.stamp"
-  _agentguard_telemetry_due_write "$root" "$_AGENTGUARD_TELEMETRY_DUE_INTERVAL"
+  _agentguard_telemetry_due_write "$root" "$_AGENTGUARD_TELEMETRY_DUE_INTERVAL" "$pid"
   exit 0
 )

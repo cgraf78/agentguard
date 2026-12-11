@@ -699,6 +699,10 @@ for _shell in "${_gate_shells[@]}"; do
   _assert_eq "gate ($_major): a past due time is due" "0" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
   printf '1234567890123\n' >"$DUE"
   _assert_eq "gate ($_major): more than 12 digits is due" "0" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
+  # Shell arithmetic would read a leading zero as octal and abort on 8/9.
+  printf '017999999999\n' >"$DUE"
+  _assert_eq "gate ($_major): a leading zero is malformed, so due, silently" "0" \
+    "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
   rm -f "$DUE"
   mkfifo "$DUE"
   _assert_eq "gate ($_major): a FIFO is never read and not due" "1" "$(_gate "$_shell" "$AGENTGUARD_TELEMETRY_DIR")"
@@ -749,29 +753,62 @@ _wait_due() {
   [ -e "$SESSIONS/.maintain.due" ]
 }
 
-# A turn end (Stop) starts the pass too, on Bash 5.
+# Run the telemetry hook on payload $1 with xtrace (env operands after it),
+# and print what its foreground did: "gate" when it loaded the due library,
+# "asked" when it consulted the due file, "off" when the kill switch stopped
+# it. Foreground-only, so the answer never depends on a background job's
+# timing.
+_trigger_trace() {
+  local payload="$1" trace
+  shift
+  trace=$(_tmpdir)/trace
+  printf '%s' "$payload" |
+    env AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      AGENTGUARD_HOOK_SELF="$TELEMETRY_HOOK" "$@" \
+      bash -c 'exec 9>"$1"; BASH_XTRACEFD=9; set -x; . "$2"' _ "$trace" "$TELEMETRY_HOOK" \
+      >/dev/null 2>&1
+  {
+    ! grep -q 'telemetry-due\.sh' "$trace" || echo gate
+    ! grep -q '_agentguard_telemetry_due ' "$trace" || echo asked
+    ! grep -q '_agentguard_telemetry_auto_maintain' "$trace" || {
+      grep -q '_agentguard_telemetry_due ' "$trace" || echo off
+    }
+  } | paste -sd ' ' -
+}
+
+# A turn end (Stop) starts the pass too, on Bash 5. Older Bash would need a
+# fork to tell whether a pass is due, so there a turn end starts nothing.
+path_bash=$(bash -c 'echo ${BASH_VERSINFO[0]}')
+if [ "$path_bash" -ge 5 ]; then
+  _old_store
+  AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"Stop","session_id":"s"}'
+  _assert_eq "stop trigger: a turn end starts a due pass" "true" "$(_wait_due && echo true || echo false)"
+  _assert_eq "stop trigger: the pass ran" "false" \
+    "$(_exists "$SESSIONS/agent/s/1577836800000000-1-telemetry.json")"
+  # Grok spells the event in lower case.
+  _old_store
+  AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hookEventName":"stop","sessionId":"s"}'
+  _assert_eq "stop trigger: a lower-case stop matches" "true" "$(_wait_due && echo true || echo false)"
+  # The match looks only at the first 4096 characters: the same "Stop"
+  # value counts before that point and not after it.
+  _old_store
+  _assert_eq "stop trigger: a Stop value early in the payload counts" "gate asked" \
+    "$(_trigger_trace "$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:("x" * 100)}, z:"Stop"}')" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+  _assert_eq "stop trigger: the same value past 4096 characters does not" "" \
+    "$(_trigger_trace "$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:("x" * 5000)}, z:"Stop"}')" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+  # A subagent's stop is not a turn end of the session.
+  _assert_eq "stop trigger: SubagentStop does not count" "" \
+    "$(_trigger_trace '{"hook_event_name":"SubagentStop","session_id":"s"}' AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+else
+  _assert_eq "stop trigger: Bash $path_bash starts nothing at a turn end" "" \
+    "$(_trigger_trace '{"hook_event_name":"Stop","session_id":"s"}' AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1)"
+fi
+# The kill switch stops a session start before it even asks.
 _old_store
-AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"Stop","session_id":"s"}'
-_assert_eq "stop trigger: a turn end starts a due pass" "true" "$(_wait_due && echo true || echo false)"
-_assert_eq "stop trigger: the pass ran" "false" \
-  "$(_exists "$SESSIONS/agent/s/1577836800000000-1-telemetry.json")"
-# Grok spells the event in lower case.
-_old_store
-AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hookEventName":"stop","sessionId":"s"}'
-_assert_eq "stop trigger: a lower-case stop matches" "true" "$(_wait_due && echo true || echo false)"
-# The scan covers only the first 4 KiB, so a large output that mentions
-# "Stop" further on starts nothing; nor does the kill switch's off value.
-_old_store
-far_stop=$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:(("x" * 5000) + "\"Stop\"")}}')
-AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" "$far_stop"
-_assert_eq "stop trigger: a match past 4 KiB starts nothing" "false" "$(_wait_due 2 && echo true || echo false)"
-_old_store
-AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"Stop","session_id":"s"}'
-_assert_eq "auto maintain off: no pass" "false" "$(_wait_due 2 && echo true || echo false)"
-# A subagent's stop is not a turn end of the session.
-_old_store
-AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SubagentStop","session_id":"s"}'
-_assert_eq "stop trigger: SubagentStop starts nothing" "false" "$(_wait_due 2 && echo true || echo false)"
+_assert_eq "auto maintain off: a session start does not ask the due file" "gate off" \
+  "$(_trigger_trace '{"hook_event_name":"SessionStart","session_id":"s"}' AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0)"
 
 echo ""
 echo "=== stale temp files ==="

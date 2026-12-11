@@ -192,33 +192,19 @@ _agentguard_telemetry_enabled || {
   exit 0
 }
 
-# Store maintenance (retention and the size cap) runs in the background,
-# started around a session start or a turn end: a full-tree scan must never
-# delay the host, and no other hook ever walks the tree. The substring
-# prefilters avoid a jq parse on every tool call. A matching payload then
-# asks the due file (telemetry-due.sh) whether a pass is due; on Bash 5 that
-# answer costs a few builtins and no fork, so a false positive (a command
-# that merely mentions SessionStart) or a turn end within the hour costs
-# almost nothing. A lock keeps concurrent triggers from running two passes.
-#
-# The turn-end arm is Bash 5 only (older shells would fork on every turn
-# end to find out) and scans only the payload's first 4 KiB, where the event
-# name sits: a large tool output then never pays for the scan, and a missed
-# match only delays a pass. Session starts alone would leave a store
-# unmaintained while one long session runs for days without another start.
-# Gemini ends a turn with AfterAgent, which this does not match.
-#
-# The redirections apply to the whole background job, not just an inner
-# subshell: hosts read hook stdout until EOF, so any background process still
-# holding the hook's stdout or stderr would stall the hook for the length of
-# the scan.
+# Background store maintenance, started at a session start or (Bash 5 only)
+# a turn end, and only when the due file says a pass is due: on Bash 5 that
+# check is builtins only, so a trigger that is not due starts no process
+# (see telemetry-due.sh, which this sources only for a matching payload).
+# The turn-end match looks at the first 4096 characters, where the event
+# name sits; `[ -v ]` avoids copying the payload just to test it. The
+# redirections cover the whole background job: hosts read hook stdout until
+# EOF, so a job holding it would stall the hook.
 _telemetry_trigger=''
 case "${_HOOK_INPUT:-}" in
   *SessionStart* | *sessionStart* | *session_start*) _telemetry_trigger=1 ;;
 esac
-# `+set` rather than `:-`: a substring of an unset variable fails under
-# `set -u`, and expanding the whole payload just to test it would copy it.
-if [ -z "$_telemetry_trigger" ] && [ "${_HOOK_INPUT+set}" = set ] && ((BASH_VERSINFO[0] >= 5)); then
+if [ -z "$_telemetry_trigger" ] && ((BASH_VERSINFO[0] >= 5)) && [ -v _HOOK_INPUT ]; then
   case "${_HOOK_INPUT:0:4096}" in
     *'"'[Ss]top'"'*) _telemetry_trigger=1 ;;
   esac
@@ -227,12 +213,10 @@ if [ -n "$_telemetry_trigger" ]; then
   _telemetry_root=''
   # shellcheck source=../lib/agentguard/telemetry-due.sh
   # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
-  if source "$_HOOK_BIN_DIR/../lib/agentguard/telemetry-due.sh" &&
+  if source "$_HOOK_BIN_DIR/../lib/agentguard/telemetry-due.sh" 2>/dev/null &&
     _agentguard_telemetry_auto_maintain &&
     _agentguard_telemetry_root _telemetry_root 2>/dev/null &&
     _agentguard_telemetry_due "$_telemetry_root" nofork; then
-    # The store library is parsed only here, inside the background job, so
-    # no hook pays for it on its hot path.
     (
       # shellcheck source=../lib/agentguard/telemetry-store.sh
       # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.

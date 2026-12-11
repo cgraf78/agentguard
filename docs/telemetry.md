@@ -317,11 +317,11 @@ and by free space on its filesystem, deleting the oldest records first.
 Retention, the size cap, keep-free, and the cleanup of stale temp files run
 together as one maintenance pass. A session start or a turn end (a `Stop`
 event; Bash 5 only, and only when the event name appears in the payload's
-first 4 KiB) launches it in the background at low CPU and I/O priority
+first 4096 characters) launches it in the background at low CPU and I/O priority
 (`renice`, plus `ionice -c 3` where available), at most once an hour. The
 hook first reads `sessions/.maintain.due`, the epoch second the next pass is
 due, using shell builtins only, so a trigger that is not due costs no
-process at all. (Older Bash has no fork-free clock: there a session start
+process at all. (Bash before 5 has no `EPOCHSECONDS`: there a session start
 always launches the background job, which checks the due file itself, and
 turn ends start nothing.) Every pass that finishes, automatic or manual,
 writes the next due time an hour ahead; a killed pass writes none, so the
@@ -333,17 +333,17 @@ ever walks the store on its own time. A lock directory,
 whose holder has exited, or that is more than an hour old or dated in the
 future, is taken over. The due file and lock are only used when the root
 and `sessions` are real directories the user owns, the root is not `$HOME`,
-and the due file is a regular file. Each pass also removes temp files at
-record depth (`.<stem>.tmp`, left by a hook killed before it renamed its
-record) that are more than a day old. `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0`
+and the due file is a regular file. Each pass also removes temp files more
+than a day old: those at record depth (`.<stem>.tmp`, left by a hook killed
+before it renamed its record) and the due file's own (`.maintain.due.*.tmp`). `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0`
 stops hooks from starting passes at all. `agentguard-telemetry prune
 [--days N]` runs a pass on demand and says which phase deleted what; it
 exits 1 if another pass holds the lock, the lock or due path is unusable,
 or the root is refused. `agentguard-telemetry du` shows disk use per agent
 against the cap and the keep-free target.
 
-**Upgrading an existing store:** the first session start after upgrading to
-a version with the size cap deletes the oldest records of a store above
+**Upgrading an existing store:** the first maintenance pass (a session start
+or turn end) after upgrading to a version with the size cap deletes the oldest records of a store above
 2 GiB until it fits, even with `AGENTGUARD_TELEMETRY_RETENTION_DAYS=0`.
 Raise `AGENTGUARD_TELEMETRY_MAX_MB` (or set it to `0`, together with
 `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=0`, to keep everything) beforehand, or

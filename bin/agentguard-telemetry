@@ -78,7 +78,8 @@ Commands:
                           (default 5, at least 1 GiB) free; keep-free only
                           takes records older than a day and stops at half
                           the cap (1 GiB with the cap off). Records younger
-                          than 10 minutes are never deleted.
+                          than 10 minutes are never deleted; temp files
+                          older than a day are removed.
 
 SESSION may be:
   (omitted) | latest      the most recently active session
