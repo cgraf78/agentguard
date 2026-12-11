@@ -799,7 +799,12 @@ cat >"$config_home/.local/bin/sley" <<'MOCK'
 [ "$1" = hook ] || exit 2
 case "$2 ${3:-}" in
   "format --stdin")
-    cat >/dev/null
+    files=$(cat)
+    # A formatter that takes a while, to show a host signal is not held up.
+    if grep -q FMTSLOW $files 2>/dev/null; then
+      : >"$SLEY_HOOK_LOG.formatting"
+      sleep 5
+    fi
     ;;
   "lint --stdin")
     files=$(cat)
@@ -815,6 +820,33 @@ case "$2 ${3:-}" in
       elif grep -q PASSTHRU "$file"; then
         printf 'fatal: bad config line 1 in file %s\n' "$file"
         exit 128
+      elif grep -q SLOW "$file"; then
+        # A linter that holds a lock and runs a helper, and cleans up on
+        # TERM. `wait` (not a foreground sleep) lets the trap run at once.
+        : >"$SLEY_HOOK_LOG.lock"
+        trap 'rm -f "$SLEY_HOOK_LOG.lock"; exit 143' TERM
+        sleep 30 &
+        printf '%s\n' "$!" >>"$SLEY_HOOK_LOG.helpers"
+        wait
+      elif grep -q STUBBORN "$file"; then
+        # A linter that ignores TERM (its helper inherits that), so only
+        # the KILL after the grace stops it.
+        trap '' TERM
+        sleep 30 &
+        printf '%s\n' "$!" >>"$SLEY_HOOK_LOG.helpers"
+        wait
+      elif grep -q ORPHAN "$file"; then
+        # sley itself exits on TERM, but a helper that ignores TERM keeps
+        # the lint output open: GNU timeout alone would never KILL it.
+        (
+          trap '' TERM
+          exec sleep 30
+        ) &
+        printf '%s\n' "$!" >>"$SLEY_HOOK_LOG.helpers"
+        trap 'exit 143' TERM
+        wait
+      elif grep -q PARENT "$file"; then
+        tr '\0' ' ' <"/proc/$PPID/cmdline" 2>/dev/null >"$SLEY_HOOK_LOG.parent"
       elif grep -q MANY "$file"; then
         for line in $(seq 1 60); do printf '%s:%s:1: finding %s\n' "$file" "$line" "$line"; done
         status=1
@@ -939,6 +971,226 @@ _post_edit_config "$config_patch"
 _assert_eq "post-edit config: multi-file edit lints every file in one batch" \
   "lint:claude:$config_dir/code.py,$config_dir/valid.json,$config_dir/invalid.toml" \
   "$(cat "$config_log")"
+
+echo "=== post-edit: lint time budget ==="
+
+# Succeeds while pid $1 runs. A killed helper is reparented, and until its
+# new parent reaps it (a container's PID 1 may never) it is a zombie, which
+# `kill -0` still finds, so zombies count as gone.
+_lint_pid_running() {
+  local stat state
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/stat" ]; then
+    { read -r stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+    state=${stat##*) }
+    state=${state%% *}
+  else
+    state=$(ps -o stat= -p "$1" 2>/dev/null)
+  fi
+  case "$state" in
+    Z*) return 1 ;;
+  esac
+  return 0
+}
+# Prints "alive" for each recorded linter helper pid still running after a
+# short settle (a KILL is delivered asynchronously), so an empty result means
+# no linter process outlived the budget.
+_lint_helpers_alive() {
+  local pid deadline=$((SECONDS + 3))
+  [ -f "$config_log.helpers" ] || return 0
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    while _lint_pid_running "$pid" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    _lint_pid_running "$pid" && echo "alive $pid"
+  done <"$config_log.helpers"
+}
+# The post-edit audit record of the last _post_edit_config call: each call
+# below that reads one first clears the session's records with _lint_fresh,
+# so no ordering of record file names is relied on.
+_lint_fresh() {
+  rm -rf "${AGENTGUARD_TELEMETRY_DIR:?}/sessions/claude/$TEST_SID"
+}
+_lint_record() {
+  local files=("$AGENTGUARD_TELEMETRY_DIR"/sessions/claude/"$TEST_SID"/*-post-edit.json)
+  [ "${#files[@]}" -eq 1 ] && [ -e "${files[0]}" ] && cat "${files[0]}"
+}
+_now_ms() {
+  local now="${EPOCHREALTIME:-}"
+  if [[ "$now" =~ ^([0-9]+)[.,]([0-9]{3}) ]]; then
+    printf '%s%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
+}
+
+# A lint that outlives its budget is stopped with its whole process group,
+# gets TERM first so it can drop its lock, and is reported as skipped.
+printf 'SLOW\n' >"$config_dir/slow.py"
+rm -f "$config_log.helpers"
+_lint_fresh
+lint_start=$(_now_ms)
+AGENTGUARD_POST_EDIT_LINT_TIMEOUT=1 \
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/slow.py\"}}"
+lint_elapsed=$(($(_now_ms) - lint_start))
+_assert_eq "lint budget: hook still exits 0" "0" "$HOOK_EXIT"
+_assert_eq "lint budget: returns soon after the budget" "true" \
+  "$([ "$lint_elapsed" -lt 8000 ] && echo true || echo "false (${lint_elapsed}ms)")"
+_assert_contains "lint budget: the agent is told lint was stopped" \
+  "Lint stopped after 1 s" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+_assert_contains "lint budget: and that the commit gate still lints" \
+  "commit gate still lints" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+_assert_path_missing "lint budget: TERM let the linter remove its lock" "$config_log.lock"
+_assert_eq "lint budget: no linter helper outlives the budget" "" "$(_lint_helpers_alive)"
+lint_rec=$(_lint_record)
+_assert_eq "lint budget: record outcome stays ok" "ok" "$(jq -r .outcome <<<"$lint_rec")"
+_assert_eq "lint budget: record names the budget that ran out" '["lint"]' \
+  "$(jq -c .timeouts <<<"$lint_rec")"
+if jq -e '.phases' <<<"$lint_rec" >/dev/null 2>&1; then
+  _assert_eq "lint budget: time charged to lint_timeout, not lint" "true false" \
+    "$(jq -r '[(.phases | has("lint_timeout")), (.phases | has("lint"))] | join(" ")' <<<"$lint_rec")"
+fi
+
+# sley exits on TERM but leaves a helper that ignores it, still holding the
+# lint output: the helper is killed after the grace, so the hook returns.
+printf 'ORPHAN\n' >"$config_dir/orphan.py"
+rm -f "$config_log.helpers"
+lint_start=$(_now_ms)
+AGENTGUARD_POST_EDIT_LINT_TIMEOUT=1 \
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/orphan.py\"}}"
+lint_elapsed=$(($(_now_ms) - lint_start))
+_assert_eq "lint budget: a helper that outlives sley does not hold the hook" "true" \
+  "$([ "$lint_elapsed" -lt 10000 ] && echo true || echo "false (${lint_elapsed}ms)")"
+_assert_eq "lint budget: that helper is killed after the grace" "" "$(_lint_helpers_alive)"
+
+# A linter that ignores TERM is killed after the grace, helpers included.
+printf 'STUBBORN\n' >"$config_dir/stubborn.py"
+rm -f "$config_log.helpers"
+lint_start=$(_now_ms)
+AGENTGUARD_POST_EDIT_LINT_TIMEOUT=1 \
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/stubborn.py\"}}"
+lint_elapsed=$(($(_now_ms) - lint_start))
+_assert_eq "lint budget: a TERM-ignoring linter is still stopped" "true" \
+  "$([ "$lint_elapsed" -lt 10000 ] && echo true || echo "false (${lint_elapsed}ms)")"
+_assert_eq "lint budget: its helpers are killed too" "" "$(_lint_helpers_alive)"
+_assert_contains "lint budget: and lint is reported as stopped" \
+  "Lint stopped" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+
+# Hosts without a GNU-compatible timeout (stock macOS, BusyBox) use the
+# portable guard; a BusyBox-looking `timeout` selects it here. It must keep
+# the same contract: group stopped, TERM first, KILL after the grace.
+busybox_bin=$(_tmpdir)
+real_timeout=$(command -v timeout || true)
+# shellcheck disable=SC2016 # The stub expands its own arguments.
+printf '#!/usr/bin/env bash\nif [ "${1:-}" = "--help" ]; then echo "BusyBox v1.36 timeout"; exit 0; fi\nexec %s "$@"\n' \
+  "${real_timeout:-false}" >"$busybox_bin/timeout"
+chmod +x "$busybox_bin/timeout"
+for lint_kind in SLOW STUBBORN ORPHAN; do
+  printf '%s\n' "$lint_kind" >"$config_dir/portable.py"
+  rm -f "$config_log.helpers" "$config_log.lock"
+  PATH="$busybox_bin:$PATH" AGENTGUARD_POST_EDIT_LINT_TIMEOUT=1 \
+    _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/portable.py\"}}"
+  _assert_contains "lint budget (portable guard, $lint_kind): reported as stopped" \
+    "Lint stopped" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+  _assert_eq "lint budget (portable guard, $lint_kind): no helper outlives it" "" "$(_lint_helpers_alive)"
+  _assert_path_missing "lint budget (portable guard, $lint_kind): no lock left" "$config_log.lock"
+done
+
+# One budget per edit, shared by every directory: once it is spent, later
+# directories are skipped without starting a linter, with a single note.
+slow_dir_a=$(_tmpdir)
+slow_dir_b=$(_tmpdir)
+printf 'SLOW\n' >"$slow_dir_a/a.py"
+printf 'SLOW\n' >"$slow_dir_b/b.py"
+rm -f "$config_log.helpers"
+slow_patch=$(jq -n --arg patch "$(printf '%s\n' \
+  "*** Begin Patch" \
+  "*** Update File: $slow_dir_a/a.py" "@@" "-old" "+new" \
+  "*** Update File: $slow_dir_b/b.py" "@@" "-old" "+new" \
+  "*** End Patch")" '{"tool_input":$patch}')
+AGENTGUARD_POST_EDIT_LINT_TIMEOUT=1 _post_edit_config "$slow_patch"
+_assert_eq "lint budget: a spent budget starts no further linter" "1" \
+  "$(grep -c '^lint:' "$config_log")"
+_assert_eq "lint budget: one note for the whole edit" "1" \
+  "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT" | grep -c 'Lint stopped')"
+
+# A lint that finishes in time is unaffected, and its findings still arrive.
+_lint_fresh
+_post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/invalid.toml\"}}"
+_assert_contains "lint budget: a lint in time still reports findings" \
+  "value is not valid" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+_assert_eq "lint budget: no timeout recorded when lint is in time" "null" \
+  "$(_lint_record | jq -c .timeouts)"
+
+# Invalid values keep the 20 s default; 0 turns the budget off, so sley is
+# exec'd directly with no guard process between it and the hook.
+for value in abc -5 1.5 ''; do
+  AGENTGUARD_POST_EDIT_LINT_TIMEOUT=$value \
+    _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/invalid.toml\"}}"
+  _assert_contains "lint budget: '$value' keeps lint running" \
+    "value is not valid" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+done
+if [ -d /proc/self ]; then
+  printf 'PARENT\n' >"$config_dir/parent.py"
+  AGENTGUARD_POST_EDIT_LINT_TIMEOUT=0 \
+    _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/parent.py\"}}"
+  # The parent's command line, not its comm: Termux runs every binary
+  # through its dynamic linker, so comm reads `linker64` there.
+  lint_parent=$(cat "$config_log.parent" 2>/dev/null)
+  case "$lint_parent" in
+    '' | *timeout*) _fail "lint budget: 0 should run sley right under the hook, parent was '$lint_parent'" ;;
+    *agent-hook-post-edit*) _pass "lint budget: 0 runs sley right under the hook" ;;
+    *) _fail "lint budget: 0 should run sley right under the hook, parent was '$lint_parent'" ;;
+  esac
+fi
+
+# A signal to the hook's whole process group during lint reaches the lint
+# subshell but not the linter, which the guard keeps in its own group: the
+# subshell forwards it and still reaps, so a TERM-ignoring helper cannot keep
+# the hook alive. setsid gives the hook a group of its own to signal.
+if command -v setsid >/dev/null 2>&1; then
+  printf 'ORPHAN\n' >"$config_dir/grouped.py"
+  rm -f "$config_log.helpers"
+  printf '%s' "{\"tool_input\":{\"file_path\":\"$config_dir/grouped.py\"}}" >"$config_dir/grouped.in"
+  HOME="$config_home" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=claude \
+    TMPDIR="$TEST_TMPDIR" CODEX_THREAD_ID="" SLEY_HOOK_LOG="$config_log" \
+    AGENTGUARD_POST_EDIT_LINT_TIMEOUT=20 \
+    setsid "$config_home/.local/bin/agent-hook-post-edit" <"$config_dir/grouped.in" >/dev/null 2>&1 &
+  group_pid=$!
+  group_deadline=$((SECONDS + 20))
+  while ! [ -s "$config_log.helpers" ] && [ "$SECONDS" -lt "$group_deadline" ]; do sleep 0.05; done
+  group_start=$(_now_ms)
+  # setsid without a fork keeps the pid, so the hook leads its own group.
+  kill -TERM -- "-$group_pid" 2>/dev/null
+  wait "$group_pid" 2>/dev/null || true
+  group_elapsed=$(($(_now_ms) - group_start))
+  _assert_eq "group signal: the hook does not wait for a surviving helper" "true" \
+    "$([ "$group_elapsed" -lt 8000 ] && echo true || echo "false (${group_elapsed}ms)")"
+  _assert_eq "group signal: the helper is killed" "" "$(_lint_helpers_alive)"
+fi
+
+# A host signal (the 60 s hook timeout) reaches the hook while it waits on a
+# slow formatter: the hook exits at once instead of after the formatter, and
+# the record says it was killed.
+printf 'FMTSLOW\n' >"$config_dir/fmtslow.py"
+rm -f "$config_log.formatting"
+_lint_fresh
+printf '%s' "{\"tool_input\":{\"file_path\":\"$config_dir/fmtslow.py\"}}" >"$config_dir/fmtslow.in"
+HOME="$config_home" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=claude \
+  TMPDIR="$TEST_TMPDIR" CODEX_THREAD_ID="" SLEY_HOOK_LOG="$config_log" \
+  "$config_home/.local/bin/agent-hook-post-edit" <"$config_dir/fmtslow.in" >/dev/null 2>&1 &
+fmt_pid=$!
+fmt_deadline=$((SECONDS + 20))
+while [ ! -e "$config_log.formatting" ] && [ "$SECONDS" -lt "$fmt_deadline" ]; do sleep 0.05; done
+fmt_start=$(_now_ms)
+kill -TERM "$fmt_pid" 2>/dev/null
+fmt_status=0
+wait "$fmt_pid" || fmt_status=$?
+fmt_elapsed=$(($(_now_ms) - fmt_start))
+_assert_eq "host signal: post-edit exits with the TERM status" "143" "$fmt_status"
+_assert_eq "host signal: without waiting for the formatter" "true" \
+  "$([ "$fmt_elapsed" -lt 3000 ] && echo true || echo "false (${fmt_elapsed}ms)")"
+_assert_eq "host signal: recorded as killed by TERM" "killed TERM" \
+  "$(_lint_record | jq -r '"\(.outcome) \(.signal)"')"
 
 echo "=== state root: sandbox-denied runtime tier ==="
 

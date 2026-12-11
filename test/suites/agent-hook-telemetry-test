@@ -650,7 +650,7 @@ fi
 # phase table and in agent-hook-telemetry(1), so neither can drift.
 _phase_names=$(cd "$AGENTGUARD_ROOT" &&
   cat bin/agent-hook-* lib/agentguard/*.sh |
-  sed -nE '/^[[:space:]]*#/d; s/.*_hook_(phase|timed) ([a-z][a-z_-]*).*/\2/p' | sort -u)
+  sed -nE '/^[[:space:]]*#/d; s/.*_hook_(phase|timed|phase_rename) ([a-z][a-z_-]*).*/\2/p' | sort -u)
 _assert_contains "phase drift: code names phases" "classify" "$_phase_names"
 # First cell of each phase-table row, one backticked name per line.
 _phase_doc_names=$(sed -n '/^### Phase timings/,/^```/p' "$AGENTGUARD_ROOT/docs/telemetry.md" |
@@ -838,6 +838,56 @@ else
   echo "  SKIP: error_tail: pre-bash's Bash cannot capture hook stderr (needs Bash 4.1+)"
 fi
 unset _RUN_HOOK_ENV
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== hook records: killed by a signal ==="
+
+# A host stops a hook that outlives its hook timeout with a signal (TERM from
+# Claude Code). Without a trap Bash's EXIT trap sees the stale `$?` and the
+# record said `ok`; post-edit, whose 60 s timeout matters, opts in with
+# _hook_trap_signals and records the signal. The extension holds the hook in
+# a foreground child after signalling readiness.
+# Runs post-edit from a fixture with a slow extension, sends signal $1 once
+# the extension started, and sets SIG_EXIT.
+_signal_post_edit() {
+  local sig="$1" home ready pid deadline
+  home="$(_tmpdir)"
+  _install_hook_fixture "$home" agent-hook-post-edit
+  ready="$home/bin/agent-hook-post-edit-work.ready"
+  printf '%s\n' ': >"${BASH_SOURCE[0]}.ready"' 'sleep 1' >"$home/bin/agent-hook-post-edit-work"
+  printf '%s' '{"hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{},"session_id":"s"}' >"$home/in"
+  AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+    "$home/bin/agent-hook-post-edit" <"$home/in" >/dev/null 2>&1 &
+  pid=$!
+  deadline=$((SECONDS + 20))
+  while [ ! -e "$ready" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+  kill "-$sig" "$pid" 2>/dev/null
+  SIG_EXIT=0
+  wait "$pid" || SIG_EXIT=$?
+}
+
+_fresh_root
+_signal_post_edit TERM
+rec=$(_records)
+_assert_eq "signal: TERM exit status" "143" "$SIG_EXIT"
+_assert_eq "signal: recorded as killed" "killed TERM 143" \
+  "$(jq -r '"\(.outcome) \(.signal) \(.exit_status)"' <<<"$rec")"
+
+# HUP rather than INT: a test shell starts background jobs with INT ignored,
+# and a signal ignored at startup cannot be trapped.
+_fresh_root
+_signal_post_edit HUP
+_assert_eq "signal: HUP exit status" "129" "$SIG_EXIT"
+_assert_eq "signal: HUP recorded as killed" "killed HUP" \
+  "$(_records | jq -r '"\(.outcome) \(.signal)"')"
+
+# Without a signal nothing changes, and hooks that did not opt in record no
+# signal field.
+_fresh_root
+_run_hook "$BIN_DIR/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+_assert_eq "signal: a normal exit has no signal field" "ok false" \
+  "$(_records | jq -r '"\(.outcome) \(has("signal"))"')"
 
 # ---------------------------------------------------------------------------
 echo ""

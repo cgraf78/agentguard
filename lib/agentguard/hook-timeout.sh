@@ -3,16 +3,18 @@
 #
 # hook-helpers.sh sources this file on first use through _hook_load_timeout
 # (its _hook_timeout_prefix is a stub that loads it and calls again). Only
-# rare paths need a timeout (a Hive Memory call, the Claude session-end
-# namer), and Bash parses a whole file on source, so other hook calls skip it.
+# some paths need a timeout (a Hive Memory call, post-edit's lint budget, the
+# Claude session-end namer), and Bash parses a whole file on source, so other
+# hook calls skip it.
 # Requires hook-helpers.sh. Sourcing defines functions and constants only.
 
 # Inline `bash -c` script backing _hook_timeout_prefix's fallback when
 # neither a GNU-compatible `timeout` nor `gtimeout` is on PATH. That includes
 # stock macOS (no coreutils) and BusyBox: BusyBox reports a timed-out child as
 # status 143 instead of GNU's 124, so callers cannot distinguish the timeout
-# from an independently SIGTERM-terminated command. Takes the budget in
-# seconds as $1 and the guarded command as the rest. A one-shot sleep measures
+# from an independently SIGTERM-terminated command. Takes an optional
+# `-k GRACE` (seconds from TERM to KILL, default 0.1), then the budget in
+# seconds, then the guarded command. A one-shot sleep measures
 # wall time independently of scheduler delays; its watchdog signals this
 # wrapper, which TERMs then KILLs the child and exits 124 to match GNU timeout's
 # convention. Both child processes are reaped on every exit path so a completed
@@ -24,6 +26,12 @@
 # no new dependency.
 # shellcheck disable=SC2016 # single-quoted on purpose: expands later, inside the bash -c it's passed to.
 _HOOK_PORTABLE_TIMEOUT_SCRIPT='
+  # Optional `-k GRACE`, as GNU timeout: seconds between TERM and KILL.
+  grace=0.1
+  if [ "$1" = -k ]; then
+    grace="$2"
+    shift 2
+  fi
   seconds="$1"; shift
   target_pid=""
   target_pgid=""
@@ -43,7 +51,9 @@ _HOOK_PORTABLE_TIMEOUT_SCRIPT='
     [ -n "$target_pgid" ] || return 0
     kill -TERM -- "-$target_pgid" 2>/dev/null || return 0
     # The PATH sleep may be the failing timer backend; this grace is advisory.
-    sleep 0.1 || true
+    # Unlike GNU timeout -k, the full grace elapses even when the group has
+    # already exited; only the timeout path pays it.
+    sleep "$grace" || true
     kill -KILL -- "-$target_pgid" 2>/dev/null || true
   }
 
@@ -144,24 +154,52 @@ _HOOK_PORTABLE_TIMEOUT_SCRIPT='
   exit "$target_status"
 '
 
+# Adopt the session's cached timeout backend (written by _hook_timeout_prefix
+# after a probe) when it was probed under the current PATH. Builtins only. A
+# missing, foreign, or half-written file is ignored and the caller probes.
+_hook_timeout_cached_backend() {
+  local file="${_HOOK_STATE_DIR:-}/timeout-backend" backend='' cached_path=''
+  [ -n "${_HOOK_STATE_DIR:-}" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  { IFS= read -r backend && IFS= read -r cached_path; } <"$file" 2>/dev/null || return 0
+  [ "$cached_path" = "${PATH:-}" ] || return 0
+  case "$backend" in
+    gnu | gtimeout | portable)
+      _HOOK_TIMEOUT_BACKEND="$backend"
+      _HOOK_TIMEOUT_BACKEND_PATH="$cached_path"
+      ;;
+  esac
+}
+
 # Best-effort external timeout guard for a slow subprocess, general-purpose
 # (not Hive Memory-specific). Sets the _HOOK_TIMEOUT_PREFIX array to prepend
 # to the guarded command, preferring a GNU-compatible `timeout`/`gtimeout`
 # binary and falling back to the portable bash implementation above so every
-# platform exposes the same status-124 timeout contract.
+# platform exposes the same status-124 timeout contract (137 from GNU timeout
+# when a grace's KILL was needed). An optional second
+# argument is a grace in seconds between TERM and KILL (GNU `-k`), for
+# commands such as linters that should get to clean up (lock files, temp
+# state) before they are killed; without it GNU timeout only sends TERM and
+# the portable script waits 0.1 s before KILL.
 _hook_timeout_prefix() {
-  local seconds="$1" timeout_help=''
+  local seconds="$1" grace="${2:-}" timeout_help=''
+  local duration_re='^([0-9]+([.][0-9]*)?|[.][0-9]+)$'
+  local -a kill_after=()
 
   # Own the duration grammar before selecting a backend so GNU extensions do
   # not behave differently from stock macOS or BusyBox. The status-only prefix
   # ignores every appended target argument and therefore cannot execute it.
-  if [[ ! "$seconds" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+  if [[ ! "$seconds" =~ $duration_re ]] || { [ -n "$grace" ] && [[ ! "$grace" =~ $duration_re ]]; }; then
     _HOOK_TIMEOUT_PREFIX=(bash -c 'exit 125' _)
     return 0
   fi
+  [ -z "$grace" ] || kill_after=(-k "$grace")
 
   # Backend probing shells out (`timeout --help`); the answer depends only on
-  # PATH, so cache it per process and re-probe only when PATH changes.
+  # PATH, so cache it per process and re-probe only when PATH changes. Hook
+  # processes are short-lived and post-edit's lint budget asks on every edit,
+  # so the answer is also kept per session in the hook state dir, read with
+  # builtins: only a session's first ask (or a new PATH) pays the probe.
+  [ "${_HOOK_TIMEOUT_BACKEND_PATH:-}" = "${PATH:-}" ] || _hook_timeout_cached_backend
   if [ "${_HOOK_TIMEOUT_BACKEND_PATH:-}" != "${PATH:-}" ]; then
     _HOOK_TIMEOUT_BACKEND_PATH="${PATH:-}"
     if command -v timeout >/dev/null 2>&1; then
@@ -176,12 +214,16 @@ _hook_timeout_prefix() {
     else
       _HOOK_TIMEOUT_BACKEND=portable
     fi
+    # The session dir may not exist yet this early in a session's first hook.
+    if [ -n "${_HOOK_STATE_DIR:-}" ] && { [ -d "$_HOOK_STATE_DIR" ] || _hook_mkstate "$_HOOK_STATE_DIR"; }; then
+      _hook_write_atomic "$_HOOK_STATE_DIR/timeout-backend" "$_HOOK_TIMEOUT_BACKEND"$'\n'"${PATH:-}" || true
+    fi
   fi
 
   case "$_HOOK_TIMEOUT_BACKEND" in
-    gnu) _HOOK_TIMEOUT_PREFIX=(timeout "$seconds") ;;
-    gtimeout) _HOOK_TIMEOUT_PREFIX=(gtimeout "$seconds") ;;
-    *) _HOOK_TIMEOUT_PREFIX=(bash -c "$_HOOK_PORTABLE_TIMEOUT_SCRIPT" _ "$seconds") ;;
+    gnu) _HOOK_TIMEOUT_PREFIX=(timeout ${kill_after[@]+"${kill_after[@]}"} "$seconds") ;;
+    gtimeout) _HOOK_TIMEOUT_PREFIX=(gtimeout ${kill_after[@]+"${kill_after[@]}"} "$seconds") ;;
+    *) _HOOK_TIMEOUT_PREFIX=(bash -c "$_HOOK_PORTABLE_TIMEOUT_SCRIPT" _ ${kill_after[@]+"${kill_after[@]}"} "$seconds") ;;
   esac
 }
 

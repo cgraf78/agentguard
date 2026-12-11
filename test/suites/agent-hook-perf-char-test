@@ -334,6 +334,43 @@ case "$redetect" in
   *) _fail "timeout: backend should follow PATH, got $redetect" ;;
 esac
 
+# A grace becomes GNU's -k, and the portable script's leading -k.
+_grace_prefix() {
+  env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u AGENT \
+    AGENTGUARD_PROCESS_DETECT=0 PATH="$2" \
+    bash -c 'source "$1"; _hook_timeout_prefix 5 "$2"; printf "<%s>" "${_HOOK_TIMEOUT_PREFIX[@]}"' _ "$HELPERS" "$1"
+}
+_assert_eq "timeout: grace becomes GNU -k" "<timeout><-k><2><5>" "$(_grace_prefix 2 "$_gnu_bin:/usr/bin:/bin")"
+case "$(_grace_prefix 2 "$_busybox_bin:$PATH")" in
+  "<bash><-c>"*"<_><-k><2><5>") _pass "timeout: grace reaches the portable script as -k" ;;
+  *) _fail "timeout: portable grace form, got $(_grace_prefix 2 "$_busybox_bin:$PATH")" ;;
+esac
+_assert_eq "timeout: an invalid grace degrades to exit-125" "<bash><-c><exit 125><_>" \
+  "$(_grace_prefix abc "$_gnu_bin:/usr/bin:/bin")"
+
+# The backend probe forks, so its answer is kept per session and PATH in the
+# hook state dir: a later hook process in the session reads it with builtins.
+_probe_bin=$(_tmpdir)
+_probe_state=$(_tmpdir)
+printf '#!/usr/bin/env bash\nif [ "${1:-}" = "--help" ]; then echo probe >>"%s/probes"; echo "GNU coreutils"; fi\n' \
+  "$_probe_bin" >"$_probe_bin/timeout"
+chmod +x "$_probe_bin/timeout"
+_probe_once() {
+  env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u AGENT \
+    AGENTGUARD_PROCESS_DETECT=0 PATH="$1" \
+    bash -c 'source "$1"; _HOOK_STATE_DIR="$2"; _hook_timeout_prefix 3; printf "<%s>" "${_HOOK_TIMEOUT_PREFIX[@]}"' \
+    _ "$HELPERS" "$_probe_state"
+}
+_probe_once "$_probe_bin:/usr/bin:/bin" >/dev/null
+_assert_eq "timeout cache: a later process reuses the session's probe" "<timeout><3>" \
+  "$(_probe_once "$_probe_bin:/usr/bin:/bin")"
+_assert_eq "timeout cache: the probe ran once" "1" "$(grep -c probe "$_probe_bin/probes")"
+_probe_once "$_probe_bin:/bin:/usr/bin" >/dev/null
+_assert_eq "timeout cache: a different PATH probes again" "2" "$(grep -c probe "$_probe_bin/probes")"
+printf 'bogus\n%s\n' "$_probe_bin:/usr/bin:/bin" >"$_probe_state/timeout-backend"
+_probe_once "$_probe_bin:/usr/bin:/bin" >/dev/null
+_assert_eq "timeout cache: an unknown cached backend is ignored" "3" "$(grep -c probe "$_probe_bin/probes")"
+
 echo "=== perf-char: post-edit formatting ==="
 
 # Stub sley records each invocation (argv, cwd, caller) and marks every file

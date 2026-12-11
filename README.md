@@ -37,7 +37,7 @@ is opinionated, so read it before you install.
 | **Block (opinionated)** | `grep -r` (use `rg`), tree-walking `find` (use `fd`), and raw `git absorb` (use [`git absorb-and-rebase`](https://github.com/cgraf78/git-tools)) |
 | **Warn** | other `rm -rf`, `kill -9`, `killall`, `pkill`, world-writable `chmod`, a foreground `sleep` of 60 seconds or more (suggests `wait-until`, which ships with AgentGuard), credentials in command output, and repeated edits to one file (blocked after 10) |
 | **Remind** | review the diff before committing; commit-message format and public-repo leak checks on `git commit`; after a push or `gh pr create`, the pull request is not done until its checks pass (suggests [`git pr-watch`](https://github.com/cgraf78/git-tools) when it is installed) |
-| **After edits** | format and lint edited files with sley and return findings to the agent (`AGENTGUARD_POST_EDIT_LINT=0` turns lint off) |
+| **After edits** | format and lint edited files with sley and return findings to the agent (`AGENTGUARD_POST_EDIT_LINT=0` turns lint off; `AGENTGUARD_POST_EDIT_LINT_TIMEOUT`, default 20 s, caps lint per edit) |
 | **Record** | every hook event in the [audit log](#audit-telemetry) (`AGENTGUARD_TELEMETRY=0` turns it off) |
 | **Approve (opt-in)** | Claude Code's Bash and Monitor permission prompts in a `bypassPermissions` session, such as one for an `rm` whose target Claude cannot rule out (`AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` turns it on) |
 
@@ -351,7 +351,10 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   batch CLI (falling back to `sley hook format-file` per file on older
   sley installs without the batch entry), then `sley hook lint --stdin` on
   every edited file, the same checks the commit gate runs, and returns findings
-  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off).
+  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
+  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
+  which the linter's process group is stopped and the agent is told lint was
+  stopped).
   Commit readiness belongs in native VCS hooks so human and agent workflows
   share one path; edit-time lint only reports earlier, and also covers files
   that no commit checks.
@@ -744,8 +747,12 @@ To add a new managed agent runtime:
   (about 0.2 s per batch, more for large shell scripts, where shellcheck
   dominates); set `AGENTGUARD_POST_EDIT_LINT=0` in the
   hook/launcher environment to turn it off for all file types. Formatting still
-  runs, and the commit gate still lints. Like the churn knobs, an `export` in
-  an agent tool shell cannot reach hook processes.
+  runs, and the commit gate still lints. Lint past
+  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` seconds per edit (default 20, `0` for
+  no limit) is stopped, TERM then KILL to the linter's process group, so lint
+  cannot run the hook into the host's 60 s hook timeout (formatting has no
+  budget). Like the churn knobs, an `export` in an agent tool shell cannot
+  reach hook processes.
 
 - `agent-hook-pre-mcp` guards MCP calls: it blocks a server after three
   consecutive failures, warns on exact `search_files` leaf-tool calls without
