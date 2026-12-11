@@ -4288,6 +4288,13 @@ _hook_telemetry_field() {
   printf -v "$1" '%s' "$value"
 }
 
+# Store the length of $2 in bytes into the variable named by $1, whatever the
+# caller's locale (${#var} counts characters in a UTF-8 locale).
+_hook_telemetry_bytes() {
+  local LC_ALL=C
+  printf -v "$1" '%s' "${#2}"
+}
+
 # jq program that turns the unit-separated field stream written by
 # _hook_telemetry_exit into one schema v1 record. The payload is the last
 # field and is re-joined, so a stray separator inside it cannot shift columns.
@@ -4489,6 +4496,7 @@ _hook_telemetry_exit() {
   local stem tmp event='' raw='' truncated='' max ctx cmd files server
   local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
   local -a tail_args=()
+  local field_kb bound rawlen rawbytes limit trim_def
   _agentguard_telemetry_enabled || return 0
   _agentguard_telemetry_root root 2>/dev/null || return 0
   # Lifecycle hooks may never read stdin (their Hive Memory path skips the
@@ -4548,22 +4556,50 @@ _hook_telemetry_exit() {
   fi
 
   raw="${_HOOK_INPUT:-}"
-  max="${AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS:-8388608}"
-  case "$max" in
-    # More than 15 digits would overflow `[ -gt ]` on some shells.
-    '' | *[!0-9]* | ????????????????*) max=8388608 ;;
-  esac
-  # Force base 10: a leading zero would otherwise be octal to `${raw:0:max}`
-  # (and `08` an error) while `[ -gt ]` reads it as decimal.
-  max=$((10#$max))
-  if [ "${#raw}" -gt "$max" ]; then
+  _agentguard_telemetry_knob max AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS 1048576
+  _agentguard_telemetry_knob field_kb AGENTGUARD_TELEMETRY_MAX_FIELD_KB 64
+  # The jq program trims oversized tool output fields and then applies the
+  # payload cap to what remains, so it must see the whole payload to keep it
+  # parseable. The shell only cuts input past a hard bound that limits jq's
+  # work: 8 MiB, or the payload cap when that is larger.
+  bound=8388608
+  [ "$max" -le "$bound" ] || bound=$max
+  rawlen="${#raw}"
+  if [ "$rawlen" -gt "$bound" ]; then
     # Keep a bounded prefix instead of nothing: the record still shows what
     # the call was, and the original length documents the truncation. Hook
-    # records only read identity fields from the payload, so the same cap
-    # bounds their jq work; a truncated payload no longer parses, which
-    # leaves those fields to the event record.
-    truncated="${#raw}"
+    # records only read identity fields from the payload; a truncated payload
+    # no longer parses, which leaves those fields to the event record.
+    truncated="$rawlen"
     raw="${raw:0:max}"
+  elif [ "$kind" = event ]; then
+    # Only an event payload longer than the smaller of the two caps can need
+    # the size bounds. Decide on bytes: a locale's character count can be
+    # lower than the characters jq sees (jq turns each invalid byte into
+    # U+FFFD), but bytes never are. No locale encodes a character in more
+    # than 6 bytes, so a payload under a sixth of the cap in characters (most
+    # records) skips the byte count.
+    limit=$max
+    [ "$field_kb" -eq 0 ] || [ $((field_kb * 1024)) -ge "$limit" ] || limit=$((field_kb * 1024))
+    if [ $((rawlen * 6)) -gt "$limit" ]; then
+      _hook_telemetry_bytes rawbytes "$raw"
+      if [ "$rawbytes" -gt "$limit" ]; then
+        # Wrap the record program, unchanged, in the bounds stage, read from
+        # its own file only here so no other hook parses it (see the file's
+        # header). The raw payload is re-joined from the same field stream
+        # the record program reads. Should the file be unreadable, the record
+        # is still written, untrimmed. Only event records get here, and the
+        # error-tail step above only extends hook records, so the two
+        # wrappers never stack.
+        trim_def=''
+        IFS= read -r -d '' trim_def <"$_AGENTGUARD_LIB_DIR/telemetry-trim.jq" 2>/dev/null
+        if [ -n "$trim_def" ]; then
+          # shellcheck disable=SC2016 # jq variables, not shell expansions.
+          program="$trim_def"'(split("\u001f")[7:] | join("\u001f")) as $raw
+            | ('"$program"') | trim_record($raw)'
+        fi
+      fi
+    fi
   fi
 
   # Exiting anyway, so neither the restrictive umask nor noclobber can leak
@@ -4621,6 +4657,8 @@ _hook_telemetry_exit() {
         --arg status "$status" \
         --arg duration "$duration" \
         --arg truncated "$truncated" \
+        --arg max "$max" \
+        --arg field_max "$((field_kb * 1024))" \
         --arg decision "$_HOOK_TELEMETRY_DECISION" \
         --argjson phases "$phases" \
         --argjson phases_off "$phases_off" \

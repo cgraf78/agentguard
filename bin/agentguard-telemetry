@@ -4,7 +4,8 @@
 # Hooks write one JSON record per invocation under
 # <root>/sessions/<agent>/<session-key>/ (see lib/agentguard/telemetry.sh and
 # docs/telemetry.md). This command is the read side: it lists sessions,
-# renders a session timeline, prints raw JSONL for jq, and applies retention.
+# renders a session timeline, prints raw JSONL for jq, reports disk use, and
+# applies retention and the size cap (lib/agentguard/telemetry-store.sh).
 #
 # It is not a hook and needs no session resolution, so it uses the resolver-only
 # `classifier` bootstrap and sources just the telemetry library.
@@ -48,6 +49,9 @@ _TELEMETRY_BIN_DIR=$(_agentguard_script_dir "${BASH_SOURCE[0]}") || {
 # shellcheck source=../lib/agentguard/telemetry.sh
 # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
 source "$_TELEMETRY_BIN_DIR/../lib/agentguard/telemetry.sh"
+# shellcheck source=../lib/agentguard/telemetry-store.sh
+# shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
+source "$_TELEMETRY_BIN_DIR/../lib/agentguard/telemetry-store.sh"
 
 _telemetry_usage() {
   cat <<'EOF'
@@ -65,8 +69,16 @@ Commands:
                           raw records as JSONL (one record per line) for jq.
                           SESSION `all` covers every session.
   path [SESSION]          Print a session's record directory.
-  prune [--days N]        Delete sessions idle for more than N days
-                          (default: AGENTGUARD_TELEMETRY_RETENTION_DAYS or 90).
+  du                      Show on-disk usage per agent against the size cap.
+  prune [--days N]        Delete records older than N days (default:
+                          AGENTGUARD_TELEMETRY_RETENTION_DAYS or 90), then
+                          the oldest records until the store fits
+                          AGENTGUARD_TELEMETRY_MAX_MB (default 2048) and
+                          the filesystem keeps AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
+                          (default 5, at least 1 GiB) free; keep-free only
+                          takes records older than a day and stops at half
+                          the cap (1 GiB with the cap off). Records younger
+                          than 10 minutes are never deleted.
 
 SESSION may be:
   (omitted) | latest      the most recently active session
@@ -110,6 +122,66 @@ _telemetry_session_rows() {
 # Fixed-width microsecond stamps sort correctly as text.
 _telemetry_sorted_rows() {
   _telemetry_session_rows | sort -r
+}
+
+# Rows (as above, newest first) for the $1 most recently active sessions
+# (0 = all), only from agent $2 when given. Globbing every record of every
+# session is what made listing slow on a large store, so directories are
+# visited newest mtime first and the walk stops once no remaining directory
+# can enter the top N. That bound holds because a record's stamp is taken
+# before the record is renamed into its directory, so a directory's mtime is
+# never older than its newest record; deleting records only moves it later.
+# A minute of slack covers coarse mtime granularity and a network
+# filesystem whose server clock trails the writer's.
+_telemetry_recent_rows() {
+  local limit="$1" agent_filter="${2:-}" root dir agent key last mtime
+  local i placed
+  local -a dirs=() records top=() next
+  while IFS= read -r root; do
+    [ -d "$root/sessions" ] || continue
+    for dir in "$root"/sessions/*/*/; do
+      [ -d "$dir" ] && dirs+=("${dir%/}")
+    done
+  done < <(_agentguard_telemetry_roots)
+  [ "${#dirs[@]}" -gt 0 ] || return 0
+  while IFS=$'\t' read -r mtime dir; do
+    case "$mtime" in '' | *[!0-9]*) continue ;; esac
+    if [ "$limit" -gt 0 ] && [ "${#top[@]}" -ge "$limit" ] &&
+      [ $(((mtime + 60) * 1000000)) -le "${top[limit - 1]}" ]; then
+      break
+    fi
+    key="${dir##*/}"
+    agent="${dir%/*}"
+    agent="${agent##*/}"
+    [ -z "$agent_filter" ] || [ "$agent" = "$agent_filter" ] || continue
+    records=("$dir"/*.json)
+    [ -e "${records[0]}" ] || continue
+    last="${records[${#records[@]} - 1]##*/}"
+    last="${last%%-*}"
+    printf '%s\t%s\t%s\t%s\n' "$last" "$agent" "$key" "$dir"
+    [ "$limit" -gt 0 ] || continue
+    # Keep the best `limit` stamps, descending; fixed width compares as text.
+    next=()
+    placed=''
+    for i in ${top[@]+"${top[@]}"}; do
+      if [ -z "$placed" ] && [[ "$last" > "$i" ]]; then
+        next+=("$last")
+        placed=1
+      fi
+      next+=("$i")
+    done
+    [ -n "$placed" ] || next+=("$last")
+    top=("${next[@]:0:limit}")
+  done < <(printf '%s\0' "${dirs[@]}" | _agentguard_telemetry_stat mtime 2>/dev/null | sort -t $'\t' -k1,1nr)
+}
+
+# Like _telemetry_recent_rows, but sorted by last activity and cut to $1.
+_telemetry_recent_sorted() {
+  if [ "$1" -gt 0 ]; then
+    _telemetry_recent_rows "$@" | sort -r | head -n "$1"
+  else
+    _telemetry_recent_rows "$@" | sort -r
+  fi
 }
 
 # Session keys the calling agent shell can see, best first. The hook runtime
@@ -189,11 +261,15 @@ _telemetry_resolve() {
     printf '%s\n' "${want%/}"
     return 0
   fi
-  rows=$(_telemetry_sorted_rows)
+  if [ "$want" = latest ]; then
+    rows=$(_telemetry_recent_sorted 1)
+  else
+    rows=$(_telemetry_sorted_rows)
+  fi
   [ -n "$rows" ] || _telemetry_die "no telemetry sessions found under: $(_agentguard_telemetry_roots | paste -sd ' ' -)"
   case "$want" in
     latest)
-      printf '%s\n' "$rows" | head -n 1 | cut -f4
+      printf '%s\n' "$rows" | cut -f4
       return 0
       ;;
     current)
@@ -243,12 +319,8 @@ _telemetry_cmd_sessions() {
       *) _telemetry_die "unknown sessions option: $1" 2 ;;
     esac
   done
-  rows=$(_telemetry_sorted_rows)
-  if [ -n "$agent_filter" ]; then
-    rows=$(printf '%s\n' "$rows" | awk -F '\t' -v a="$agent_filter" '$2 == a')
-  fi
+  rows=$(_telemetry_recent_sorted "$limit" "$agent_filter")
   [ -n "$rows" ] || return 0
-  [ "$limit" -eq 0 ] || rows=$(printf '%s\n' "$rows" | head -n "$limit")
 
   # One jq per session reads only its first record (start time and cwd) and
   # the first prompt-bearing record, so listing stays cheap even for sessions
@@ -407,21 +479,101 @@ _telemetry_cmd_prune() {
     case "$1" in
       --days)
         [ $# -ge 2 ] || _telemetry_die "--days needs a value" 2
-        case "$2" in '' | *[!0-9]*) _telemetry_die "--days must be a number" 2 ;; esac
-        days="$2"
+        # More than 15 digits would overflow shell arithmetic.
+        case "$2" in '' | *[!0-9]* | ????????????????*) _telemetry_die "--days must be a number of at most 15 digits" 2 ;; esac
+        # Base 10 even with a leading zero, as the environment knob is read.
+        days=$((10#$2))
         shift 2
         ;;
       *) _telemetry_die "unknown prune option: $1" 2 ;;
     esac
   done
-  if [ "$days" -eq 0 ]; then
-    echo "retention is 0 (keep forever); nothing pruned"
-    return 0
-  fi
+  # The size cap still applies: "keep forever" needs MAX_MB=0 as well.
+  [ "$days" -ne 0 ] || echo "retention is 0; no records pruned by age"
+  local status=0 rc summary cap_n cap_kb kf_n kf_kb before found='' shown
   while IFS= read -r root; do
-    _agentguard_telemetry_prune "$root" "$days"
+    [ -d "$root/sessions" ] || [ -L "$root/sessions" ] || continue
+    found=1
+    shown="${root//[[:cntrl:]]/?}"
+    rc=0
+    summary=$(_agentguard_telemetry_maintain "$root" "$days") || rc=$?
+    case "$rc" in
+      0) ;;
+      3)
+        printf 'agentguard-telemetry: %s: another prune is running; skipped\n' "$shown" >&2
+        status=1
+        continue
+        ;;
+      4)
+        printf 'agentguard-telemetry: %s: cannot use the maintenance lock or stamp in sessions/ (not a directory or regular file, a symlink, or not writable); skipped\n' "$shown" >&2
+        status=1
+        continue
+        ;;
+      *)
+        printf 'agentguard-telemetry: %s: refusing to prune: the root and its sessions directory must be real directories you own, and not your home directory; skipped\n' "$shown" >&2
+        status=1
+        continue
+        ;;
+    esac
+    read -r cap_n cap_kb kf_n kf_kb before <<<"$summary"
+    [ "$days" -eq 0 ] || printf '%s: pruned records older than %s days\n' "$shown" "$days"
+    if [ "${cap_n:-0}" -gt 0 ]; then
+      printf '%s: size cap deleted the %s oldest records (%s of %s)\n' \
+        "$shown" "$cap_n" "$(_telemetry_human_kb "$cap_kb")" "$(_telemetry_human_kb "$before")"
+    fi
+    if [ "${kf_n:-0}" -gt 0 ]; then
+      printf '%s: keep-free deleted %s more records older than a day (%s) for disk space\n' \
+        "$shown" "$kf_n" "$(_telemetry_human_kb "$kf_kb")"
+    fi
   done < <(_agentguard_telemetry_roots)
-  printf 'pruned sessions idle for more than %s days\n' "$days"
+  [ -n "$found" ] || printf 'no telemetry store under: %s; nothing to prune\n' \
+    "$(_agentguard_telemetry_roots | paste -sd ' ' -)"
+  return "$status"
+}
+
+# Print KiB count $1 as a short human size.
+_telemetry_human_kb() {
+  awk -v kb="${1:-0}" 'BEGIN {
+    if (kb >= 1048576) printf "%.1f GiB\n", kb / 1048576
+    else printf "%.1f MiB\n", kb / 1024
+  }'
+}
+
+# On-disk usage per agent and in total for each root, against the size cap
+# and the filesystem's keep-free target. Sizes are allocated blocks (du), the
+# same measure the cap enforces.
+_telemetry_cmd_du() {
+  [ $# -eq 0 ] || _telemetry_die "du takes no arguments" 2
+  local root max_mb found='' total avail kb dir sum cap keep need
+  local -a agents
+  _agentguard_telemetry_knob max_mb AGENTGUARD_TELEMETRY_MAX_MB 2048
+  cap='no size cap'
+  [ "$max_mb" -eq 0 ] || cap="cap $(_telemetry_human_kb $((max_mb * 1024)))"
+  while IFS= read -r root; do
+    [ -d "$root/sessions" ] || continue
+    found=1
+    printf '%s\n' "${root//[[:cntrl:]]/?}"
+    sum=0
+    # Real agent directories only: a trailing-slash glob (or du on a
+    # symlink) would count whatever a symlinked entry points at.
+    agents=()
+    for dir in "$root"/sessions/*; do
+      [ -d "$dir" ] && [ ! -L "$dir" ] && agents+=("$dir")
+    done
+    while IFS=$'\t' read -r kb dir; do
+      case "$kb" in '' | *[!0-9]*) continue ;; esac
+      dir="${dir##*/}"
+      printf '  %12s  %s\n' "$(_telemetry_human_kb "$kb")" "${dir//[[:cntrl:]]/?}"
+      sum=$((sum + kb))
+    done < <([ "${#agents[@]}" -eq 0 ] || du -sk -- "${agents[@]}" 2>/dev/null)
+    printf '  %12s  total (%s)\n' "$(_telemetry_human_kb "$sum")" "$cap"
+    _agentguard_telemetry_space "$root/sessions" total avail need || continue
+    keep='keep-free off'
+    [ "$need" -eq 0 ] || keep="keeps $(_telemetry_human_kb "$need") free"
+    printf '  filesystem: %s free of %s (%s)\n' \
+      "$(_telemetry_human_kb "$avail")" "$(_telemetry_human_kb "$total")" "$keep"
+  done < <(_agentguard_telemetry_roots)
+  [ -n "$found" ] || printf 'no telemetry store under: %s\n' "$(_agentguard_telemetry_roots | paste -sd ' ' -)"
 }
 
 _telemetry_main() {
@@ -446,6 +598,7 @@ _telemetry_main() {
     show) _telemetry_cmd_show "$@" ;;
     path) _telemetry_cmd_path "$@" ;;
     prune) _telemetry_cmd_prune "$@" ;;
+    du) _telemetry_cmd_du "$@" ;;
     -h | --help | help) _telemetry_usage ;;
     '')
       _telemetry_usage >&2

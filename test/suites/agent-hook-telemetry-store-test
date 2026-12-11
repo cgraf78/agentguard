@@ -1,0 +1,799 @@
+#!/usr/bin/env bash
+# agent-hook-telemetry-store-test — bounded telemetry store: write-time field
+# trimming, per-record aging, the size cap and keep-free target, the
+# maintenance lock and rate limit, `du`, and top-N session listing.
+#
+# Every case uses a private telemetry root and HOME; fixtures that need a
+# full filesystem use a df stub, never the real disk.
+
+# shellcheck disable=SC1090,SC1091,SC2030,SC2031 # dynamic helper path; subshell env fixtures.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+TELEMETRY_HOOK="$BIN_DIR/agent-hook-telemetry"
+TELEMETRY_CLI="$BIN_DIR/agentguard-telemetry"
+TELEMETRY_LIB="$AGENTGUARD_ROOT/lib/agentguard/telemetry.sh"
+TELEMETRY_STORE_LIB="$AGENTGUARD_ROOT/lib/agentguard/telemetry-store.sh"
+
+# Readers and prune also consider ~/.local/state; keep that empty.
+_mock_home
+unset AGENTGUARD_TELEMETRY_MAX_MB AGENTGUARD_TELEMETRY_KEEP_FREE_PCT \
+  AGENTGUARD_TELEMETRY_MAX_FIELD_KB AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS \
+  AGENTGUARD_TELEMETRY_RETENTION_DAYS
+
+# Fresh root per case. Keep-free is off by default so a nearly full test
+# machine cannot delete fixture records; cases that test it turn it on.
+_fresh_root() {
+  AGENTGUARD_TELEMETRY_DIR="$(_tmpdir)/telemetry"
+  export AGENTGUARD_TELEMETRY_DIR
+  SESSIONS="$AGENTGUARD_TELEMETRY_DIR/sessions"
+  SESSION_DIR="$SESSIONS/agent/$TEST_SID"
+  export AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=0
+}
+
+_run_cli() {
+  CLI_EXIT=0
+  CLI_OUT=$(env -u XDG_STATE_HOME "$TELEMETRY_CLI" "$@" 2>"$TEST_TMPDIR/cli.err") || CLI_EXIT=$?
+  CLI_ERR=$(cat "$TEST_TMPDIR/cli.err")
+}
+
+_record() {
+  # $1 session dir, $2 16-digit stamp, $3 KiB (default 64). Random bytes:
+  # compressing filesystems (btrfs, ZFS) would shrink a repeated byte to
+  # almost no blocks, and the cap counts blocks.
+  mkdir -p "$1"
+  head -c $((${3:-64} * 1024)) /dev/urandom >"$1/$2-1-telemetry.json"
+}
+
+# A minimal valid record, for cases that list sessions: $1 dir, $2 stamp.
+_json_record() {
+  mkdir -p "$1"
+  printf '{"schema":"agentguard.telemetry.v1","kind":"event","ts":"2023-11-14T22:13:20.000000Z"}\n' \
+    >"$1/$2-1-telemetry.json"
+}
+
+# Sorted stamps of every record left under $SESSIONS.
+_stamps() {
+  local f
+  for f in "$SESSIONS"/*/*/*.json; do
+    [ -e "$f" ] || continue
+    f="${f##*/}"
+    printf '%s\n' "${f%%-*}"
+  done | sort
+}
+
+_exists() { [ -e "$1" ] && echo true || echo false; }
+
+_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+
+# A df stub reporting a filesystem of DF_TOTAL KiB with DF_AVAIL KiB free.
+DF_BIN=$(_tmpdir)
+cat >"$DF_BIN/df" <<'SCRIPT'
+#!/bin/sh
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'stubfs %s 0 %s 1%% /\n' "$DF_TOTAL" "$DF_AVAIL"
+SCRIPT
+chmod +x "$DF_BIN/df"
+
+# Run maintenance for the current root in-process, as the background job
+# does: _agentguard_telemetry_maintain ROOT DAYS [auto].
+_maintain() {
+  # shellcheck disable=SC2016 # expanded by the child bash.
+  bash -c 'source "$1"; source "$2"; shift 2; _agentguard_telemetry_maintain "$@"' _ \
+    "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$AGENTGUARD_TELEMETRY_DIR" "$@" >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== write-time trim of oversized tool output ==="
+
+# Head (3/4 of the cap) and tail (1/4) survive; the middle goes.
+_fresh_root
+trim_payload=$(jq -cn '{session_id:"s", hook_event_name:"PostToolUse", tool_name:"Bash",
+  tool_input:{command:("i" * 70000)}, cwd:("w" * 70000),
+  tool_response:{stdout:(("A" * 50000) + ("B" * 30000) + ("C" * 20000)), stderr:"short"}}')
+_run_hook "$TELEMETRY_HOOK" "$trim_payload"
+rec=$(cat "$SESSION_DIR"/*.json)
+_assert_eq "trim: record lists each trimmed path and its original length" \
+  '[{"path":["tool_response","stdout"],"chars":100000},{"path":["tool_input","command"],"chars":70000}]' \
+  "$(jq -c .payload_trimmed <<<"$rec")"
+_assert_eq "trim: field cut to 64 KiB" "65536" "$(jq -r '.payload.tool_response.stdout | length' <<<"$rec")"
+_assert_eq "trim: first 48 KiB kept" "true" \
+  "$(jq -r '.payload.tool_response.stdout[:49152] == ("A" * 49152)' <<<"$rec")"
+_assert_eq "trim: last 16 KiB kept" "true" \
+  "$(jq -r '.payload.tool_response.stdout[-16384:] == ("C" * 16384)' <<<"$rec")"
+_assert_eq "trim: short sibling field untouched" "short" "$(jq -r .payload.tool_response.stderr <<<"$rec")"
+_assert_eq "trim: tool input is trimmed too" "65536" "$(jq -r '.payload.tool_input.command | length' <<<"$rec")"
+_assert_eq "trim: other payload keys are never trimmed" "70000" "$(jq -r '.payload.cwd | length' <<<"$rec")"
+_assert_eq "trim: record stays parseable, not truncated" "null" "$(jq -c .payload_truncated_chars <<<"$rec")"
+_assert_eq "trim: payload stays the last key" "payload" "$(jq -r 'keys_unsorted[-1]' <<<"$rec")"
+
+# Prompts and the other runtimes' key names (snake and camel case) are
+# covered as well.
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$(jq -cn '{hook_event_name:"UserPromptSubmit", prompt:("p" * 70000),
+  userPrompt:("u" * 70000), tool_result:("r" * 70000), toolOutput:{text:("o" * 70000)}}')"
+prompt_rec=$(cat "$SESSION_DIR"/*.json)
+_assert_eq "trim: prompt, userPrompt, tool_result, and toolOutput" \
+  '[["tool_result"],["toolOutput","text"],["prompt"],["userPrompt"]]' \
+  "$(jq -c '[.payload_trimmed[].path]' <<<"$prompt_rec")"
+_assert_eq "trim: prompt record stays parseable, not truncated" "null 65536" \
+  "$(jq -r '"\(.payload_truncated_chars) \(.payload.userPrompt | length)"' <<<"$prompt_rec")"
+
+# Nested strings and camelCase payloads (Grok) are trimmed too.
+_fresh_root
+nested=$(jq -cn '{hook_event_name:"post_tool_use", toolResponse:{items:[{text:("n" * 70000)}]}}')
+_run_hook "$TELEMETRY_HOOK" "$nested"
+_assert_eq "trim: nested camelCase output path" '[["toolResponse","items",0,"text"]]' \
+  "$(jq -c '[.payload_trimmed[].path]' "$SESSION_DIR"/*.json)"
+
+# A string exactly at the cap is complete; one character more is trimmed.
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$(jq -cn '{tool_response:{stdout:("e" * 65536)}}')"
+_assert_eq "trim: a string exactly at the cap is kept whole" "65536 false" \
+  "$(jq -r '"\(.payload.tool_response.stdout | length) \(has("payload_trimmed"))"' "$SESSION_DIR"/*.json)"
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$(jq -cn '{tool_response:{stdout:("e" * 65537)}}')"
+_assert_eq "trim: one character over the cap is trimmed" "65536 65537" \
+  "$(jq -r '"\(.payload.tool_response.stdout | length) \(.payload_trimmed[0].chars)"' "$SESSION_DIR"/*.json)"
+
+# The cap counts characters, not bytes, and never splits one. (Kept under
+# 4 KiB: jq -R mangles multibyte text across its 4 KiB read chunks.)
+_fresh_root
+AGENTGUARD_TELEMETRY_MAX_FIELD_KB=1 _run_hook "$TELEMETRY_HOOK" \
+  "$(jq -cn '{tool_response:{stdout:("é" * 1500)}}')"
+_assert_eq "trim: multibyte text trimmed by character" "true" \
+  "$(jq -r '.payload.tool_response.stdout == ("é" * 1024)' "$SESSION_DIR"/*.json)"
+
+# The trim program is chosen on byte length, so a UTF-8 locale whose
+# character count sits at the cap cannot skip a string jq counts as longer.
+utf8_locale=''
+for candidate in C.UTF-8 en_US.UTF-8 C.utf8 en_US.utf8; do
+  if [ "$(LC_ALL=$candidate bash -c 'x="é"; printf %s "${#x}"' 2>/dev/null)" = 1 ]; then
+    utf8_locale=$candidate
+    break
+  fi
+done
+if [ -n "$utf8_locale" ]; then
+  _fresh_root
+  # The whole payload is exactly 65536 characters for bash in UTF-8, so a
+  # character test would pick the plain program; jq can count the output
+  # string as longer (its chunked raw read turns split characters into
+  # several U+FFFD). Either way the stored string must fit the cap.
+  emoji_payload=$(jq -cn '{tool_response:{stdout:("😀" * 65505)}}')
+  _assert_eq "trim fixture: payload is exactly 65536 characters in UTF-8" "65536" \
+    "$(printf '%s' "$emoji_payload" | LC_ALL=$utf8_locale bash -c 'x=$(cat); printf %s "${#x}"')"
+  LC_ALL=$utf8_locale _run_hook "$TELEMETRY_HOOK" "$emoji_payload"
+  _assert_eq "trim: UTF-8 locale still keeps output within the cap" "true" \
+    "$(jq -r '.payload.tool_response.stdout | length <= 65536' "$SESSION_DIR"/*.json)"
+else
+  _pass "trim: UTF-8 locale selection (SKIP: no UTF-8 locale available)"
+fi
+
+# The bounds stage is read from its own file; without it the record is still
+# written, just untrimmed.
+_fresh_root
+trimless=$(_tmpdir)
+_install_hook_fixture "$trimless" agent-hook-telemetry
+rm -f "$trimless/lib/agentguard/telemetry-trim.jq"
+_run_hook "$trimless/bin/agent-hook-telemetry" "$(jq -cn '{tool_response:{stdout:("m" * 70000)}}')"
+_assert_eq "trim file missing: record still written, untrimmed" "70000" \
+  "$(jq -r '.payload.tool_response.stdout | length' "$SESSION_DIR"/*.json 2>/dev/null)"
+
+# Small records carry no marker.
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"PostToolUse","tool_response":{"stdout":"ok"}}'
+_assert_eq "trim: small record has no payload_trimmed" "false" \
+  "$(jq 'has("payload_trimmed")' "$SESSION_DIR"/*.json)"
+
+# The knob sets the cap in KiB; 0 turns trimming off; junk keeps the default.
+_fresh_root
+AGENTGUARD_TELEMETRY_MAX_FIELD_KB=1 _run_hook "$TELEMETRY_HOOK" \
+  "$(jq -cn '{tool_response:{stdout:("x" * 5000)}}')"
+_assert_eq "trim knob: 1 KiB cap" "1024" "$(jq -r '.payload.tool_response.stdout | length' "$SESSION_DIR"/*.json)"
+_fresh_root
+AGENTGUARD_TELEMETRY_MAX_FIELD_KB=0 _run_hook "$TELEMETRY_HOOK" "$trim_payload"
+_assert_eq "trim knob: 0 keeps the whole field" "100000" \
+  "$(jq -r '.payload.tool_response.stdout | length' "$SESSION_DIR"/*.json)"
+_fresh_root
+AGENTGUARD_TELEMETRY_MAX_FIELD_KB=lots _run_hook "$TELEMETRY_HOOK" "$trim_payload"
+_assert_eq "trim knob: invalid value keeps the 64 KiB default" "65536" \
+  "$(jq -r '.payload.tool_response.stdout | length' "$SESSION_DIR"/*.json)"
+
+# Guard hooks never store the payload, so nothing is marked on them.
+_fresh_root
+_run_hook "$BIN_DIR/agent-hook-post-bash" "$trim_payload"
+_assert_eq "trim: hook records carry no marker" "false" \
+  "$(jq 'has("payload_trimmed") or has("payload")' "$SESSION_DIR"/*.json)"
+
+echo ""
+echo "=== payload cap is a backstop after trimming ==="
+
+# A 2 MB output used to blow the payload cap and become an unparsed prefix;
+# trimmed first, it stays a parseable record far below the 1 MiB default.
+_fresh_root
+huge=$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:("h" * 2000000)}}')
+_run_hook "$TELEMETRY_HOOK" "$huge"
+rec=$(cat "$SESSION_DIR"/*.json)
+_assert_eq "backstop: trimmed output stays parseable" "65536" "$(jq -r '.payload.tool_response.stdout | length' <<<"$rec")"
+_assert_eq "backstop: no truncation needed" "null" "$(jq -c .payload_truncated_chars <<<"$rec")"
+
+# What remains after trimming can still exceed the cap (here a key that is
+# never trimmed).
+_fresh_root
+both=$(jq -cn '{session_id:"s", hook_event_name:"PostToolUse", extra:("c" * 150000),
+  tool_response:{stdout:("o" * 100000)}}')
+AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS=100000 _run_hook "$TELEMETRY_HOOK" "$both"
+rec=$(cat "$SESSION_DIR"/*.json)
+_assert_eq "backstop: payload cut to the cap" "100000" "$(jq -r '.payload.unparsed | length' <<<"$rec")"
+_assert_eq "backstop: original length recorded" "${#both}" "$(jq -r .payload_truncated_chars <<<"$rec")"
+_assert_eq "backstop: kept prefix is the trimmed JSON text" '{"session_id":"s",' \
+  "$(jq -r '.payload.unparsed[:18]' <<<"$rec")"
+_assert_eq "backstop: trimmed field still reported" '["tool_response","stdout"]' \
+  "$(jq -c '.payload_trimmed[0].path' <<<"$rec")"
+
+# Past the 8 MiB input bound, the shell keeps only a cap-sized prefix so jq
+# never parses an unbounded payload.
+_fresh_root
+over=$(jq -cn '{hook_event_name:"PostToolUse", tool_response:{stdout:("v" * 8500000)}}')
+_run_hook "$TELEMETRY_HOOK" "$over"
+rec=$(cat "$SESSION_DIR"/*.json)
+_assert_eq "input bound: prefix of the payload cap kept" "1048576" "$(jq -r '.payload.unparsed | length' <<<"$rec")"
+_assert_eq "input bound: original length recorded" "${#over}" "$(jq -r .payload_truncated_chars <<<"$rec")"
+
+# A payload cap of 0 keeps no payload at all, as before trimming existed.
+_fresh_root
+AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS=0 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"PostToolUse"}'
+_assert_eq "payload cap 0: payload is null, length recorded" "null 33" \
+  "$(jq -r '"\(.payload | tojson) \(.payload_truncated_chars)"' "$SESSION_DIR"/*.json)"
+
+echo ""
+echo "=== record files are owner-only ==="
+
+_fresh_root
+(
+  umask 022
+  _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"PostToolUse","tool_response":{"stdout":"x"}}'
+  _run_hook "$BIN_DIR/agent-hook-post-bash" '{"hook_event_name":"PostToolUse","tool_input":{"command":"ls"}}'
+)
+modes=$(for f in "$SESSION_DIR"/*.json; do _mode "$f"; done | sort -u | paste -sd ' ' -)
+_assert_eq "0600: event and hook records under a permissive umask" "600" "$modes"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== per-record aging inside a long session ==="
+
+# A session that never goes idle keeps a fresh directory mtime; its old
+# records must still age out one by one.
+_fresh_root
+long="$SESSIONS/claude/long-session"
+_record "$long" 1577836800000000 1
+_record "$long" 1577836801000000 1
+_record "$long" 1900000000000000 1
+touch -t 202001010000 "$long/1577836800000000-1-telemetry.json" "$long/1577836801000000-1-telemetry.json"
+: >"$long/.1577836802000000-9-telemetry.tmp"
+touch -t 202001010000 "$long/.1577836802000000-9-telemetry.tmp"
+: >"$long/.1900000000000001-9-telemetry.tmp"
+_run_cli prune --days 30
+_assert_eq "aging: prune exits 0" "0" "$CLI_EXIT"
+_assert_eq "aging: old records in an active session deleted" "1900000000000000" "$(_stamps | paste -sd ' ' -)"
+_assert_eq "aging: active session directory kept" "true" "$(_exists "$long")"
+_assert_eq "aging: abandoned temp file deleted" "false" "$(_exists "$long/.1577836802000000-9-telemetry.tmp")"
+_assert_eq "aging: in-flight temp file kept" "true" "$(_exists "$long/.1900000000000001-9-telemetry.tmp")"
+_assert_contains "aging: prune reports the window" "older than 30 days" "$CLI_OUT"
+
+# Retention 0 keeps records of any age.
+_fresh_root
+long="$SESSIONS/claude/long-session"
+_record "$long" 1577836800000000 1
+touch -t 202001010000 "$long"/*.json
+_run_cli prune --days 0
+_assert_eq "aging: retention 0 keeps old records" "1577836800000000" "$(_stamps)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== size cap deletes the oldest records first ==="
+
+# 24 x 64 KiB = 1.5 MiB across three interleaved sessions, capped at 1 MiB.
+# File mtimes run opposite to record time, so passing proves the order comes
+# from the record stamp in each filename.
+_fresh_root
+stamps_all=''
+for i in $(seq 10 33); do
+  stamp="17000000${i}000000"
+  case $((i % 3)) in
+    0) dir="$SESSIONS/claude/a" ;;
+    1) dir="$SESSIONS/codex/b" ;;
+    *) dir="$SESSIONS/claude/c" ;;
+  esac
+  _record "$dir" "$stamp"
+  touch -t "20260101$(printf '12%02d' $((69 - i)))" "$dir/$stamp-1-telemetry.json"
+  stamps_all="$stamps_all$stamp"$'\n'
+done
+: >"$SESSIONS/claude/a/.1600000000000000-9-telemetry.tmp"
+AGENTGUARD_TELEMETRY_MAX_MB=1 _run_cli prune --days 0
+_assert_eq "cap: prune exits 0" "0" "$CLI_EXIT"
+left=$(_stamps)
+left_count=$(printf '%s\n' "$left" | grep -c . || true)
+expected=$(printf '%s' "$stamps_all" | sort | tail -n "$left_count")
+_assert_eq "cap: survivors are exactly the newest records" "$expected" "$left"
+if [ "$left_count" -ge 1 ] && [ "$left_count" -lt 24 ]; then
+  _pass "cap: deleted some records but not all ($left_count of 24 left)"
+else
+  _fail "cap: expected a partial deletion, $left_count of 24 left"
+fi
+usage=$(du -sk "$SESSIONS" | cut -f1)
+_assert_eq "cap: store fits the cap" "true" "$([ "$usage" -le 1024 ] && echo true || echo "false (${usage} KiB)")"
+_assert_eq "cap: in-flight temp files are never cap candidates" "true" \
+  "$(_exists "$SESSIONS/claude/a/.1600000000000000-9-telemetry.tmp")"
+_assert_contains "cap: prune reports the deletion" "size cap deleted the" "$CLI_OUT"
+
+# Under the cap nothing is deleted; 0 turns the cap off.
+_fresh_root
+for i in 1 2 3; do _record "$SESSIONS/agent/s" "170000000${i}000000"; done
+AGENTGUARD_TELEMETRY_MAX_MB=1 _run_cli prune --days 0
+_assert_eq "cap: store under the cap untouched" "3" "$(_stamps | grep -c .)"
+for i in $(seq 4 20); do _record "$SESSIONS/agent/s" "17000000$(printf '%02d' "$i")000000"; done
+AGENTGUARD_TELEMETRY_MAX_MB=0 _run_cli prune --days 0
+_assert_eq "cap: MAX_MB=0 disables the cap" "20" "$(_stamps | grep -c .)"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== keep-free target, its 1 GiB minimum, and the store floor ==="
+
+# 24 x 64 KiB (1.5 MiB) under a 2 MiB cap, so only keep-free can delete;
+# keep-free never takes the store below half the cap (1 MiB here). Runs
+# prune against a df stub reporting $1 KiB total and $2 KiB available, with
+# KEEP_FREE_PCT=$3.
+_keep_free_run() {
+  _fresh_root
+  local i
+  KF_ALL=''
+  for i in $(seq 10 33); do
+    _record "$SESSIONS/agent/s" "17000000${i}000000"
+    KF_ALL="${KF_ALL}17000000${i}000000"$'\n'
+  done
+  CLI_EXIT=0
+  CLI_OUT=$(env -u XDG_STATE_HOME PATH="$DF_BIN:$PATH" DF_TOTAL="$1" DF_AVAIL="$2" \
+    AGENTGUARD_TELEMETRY_MAX_MB=2 AGENTGUARD_TELEMETRY_KEEP_FREE_PCT="$3" \
+    "$TELEMETRY_CLI" prune --days 0 2>&1) || CLI_EXIT=$?
+  KF_LEFT=$(_stamps | grep -c . || true)
+}
+
+# Survivors are exactly the newest records, and $1 says how many went.
+_assert_kept_newest() {
+  local expected
+  expected=$(printf '%s' "$KF_ALL" | sort | tail -n "$KF_LEFT")
+  _assert_eq "$1: survivors are the newest records" "$expected" "$(_stamps)"
+}
+
+# 100 GiB filesystem: 5% (5 GiB) is above the 1 GiB minimum.
+_keep_free_run 104857600 5242880 5
+_assert_eq "keep-free: 5% free, nothing deleted" "24" "$KF_LEFT"
+# 128 KiB short: at least the two oldest go (block rounding may take one
+# more), and nowhere near all of them.
+_keep_free_run 104857600 $((5242880 - 128)) 5
+_assert_eq "keep-free: 128 KiB short of 5% deletes a few" "true" \
+  "$([ "$KF_LEFT" -le 22 ] && [ "$KF_LEFT" -ge 20 ] && echo true || echo "false ($KF_LEFT left)")"
+_assert_kept_newest "keep-free short"
+# 10 GiB filesystem: 5% is 512 MiB, so the 1 GiB minimum applies.
+_keep_free_run 10485760 1048576 5
+_assert_eq "keep-free minimum: 1 GiB free satisfies a small filesystem" "24" "$KF_LEFT"
+_keep_free_run 10485760 $((1048576 - 128)) 5
+_assert_eq "keep-free minimum: short of 1 GiB deletes though 5% is met" "true" \
+  "$([ "$KF_LEFT" -le 22 ] && [ "$KF_LEFT" -ge 20 ] && echo true || echo "false ($KF_LEFT left)")"
+# A disk filled by something else: the shortfall dwarfs the store, which
+# keep-free shrinks only to half the cap instead of deleting everything.
+_keep_free_run 104857600 0 5
+usage=$(du -sk "$SESSIONS" | cut -f1)
+_assert_eq "store floor: keep-free stops at half the cap" "true" \
+  "$([ "$KF_LEFT" -lt 24 ] && [ "$usage" -ge $((1024 - 64)) ] && echo true || echo "false ($KF_LEFT left, ${usage} KiB)")"
+_assert_kept_newest "store floor"
+_assert_contains "keep-free: prune names the keep-free phase" "keep-free deleted" "$CLI_OUT"
+_assert_not_contains "keep-free: no size-cap deletion claimed" "size cap deleted" "$CLI_OUT"
+_keep_free_run 104857600 0 0
+_assert_eq "keep-free: 0 turns it off" "24" "$KF_LEFT"
+_keep_free_run 104857600 $((5242880 - 128)) 500
+_assert_eq "keep-free: a value over 100 falls back to 5%" "true" \
+  "$([ "$KF_LEFT" -le 22 ] && [ "$KF_LEFT" -ge 20 ] && echo true || echo "false ($KF_LEFT left)")"
+# 51% of a 100 GiB disk would want 51 GiB free; read as 5%, 5 GiB is met.
+_keep_free_run 104857600 5242880 51
+_assert_eq "keep-free: a value over 50 falls back to 5%" "24" "$KF_LEFT"
+# A filesystem reporting no size gives no keep-free target at all.
+_keep_free_run 0 0 5
+_assert_eq "keep-free: a zero-size df answer turns it off" "24" "$KF_LEFT"
+
+# Ages measured from now, in record-stamp form.
+NOW_S=$(date +%s)
+_stamp_ago() { printf '%s%06d\n' $((NOW_S - $1)) "$2"; }
+
+# Keep-free only takes records older than a day: with the disk full, 4 old
+# records go and 20 records from an hour ago stay, though the store floor
+# would allow more.
+_fresh_root
+for i in 1 2 3 4; do _record "$SESSIONS/agent/old" "17000000${i}0000000"; done
+for i in $(seq 10 29); do _record "$SESSIONS/agent/recent" "$(_stamp_ago 3600 "$i")"; done
+env -u XDG_STATE_HOME PATH="$DF_BIN:$PATH" DF_TOTAL=104857600 DF_AVAIL=0 \
+  AGENTGUARD_TELEMETRY_MAX_MB=2 AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=5 \
+  "$TELEMETRY_CLI" prune --days 0 >/dev/null 2>&1
+_assert_eq "keep-free: records younger than a day are spared" "0 20" \
+  "$(find "$SESSIONS/agent/old" -name '*.json' 2>/dev/null | wc -l | tr -d ' ') $(find "$SESSIONS/agent/recent" -name '*.json' | wc -l | tr -d ' ')"
+# The directory the pass emptied is fresh, and a resuming writer may be
+# about to use it, so it stays this pass and goes once older than 10 min.
+_assert_eq "sweep: a just-emptied session directory is kept" "true" "$(_exists "$SESSIONS/agent/old")"
+mkdir -p "$SESSIONS/agent/fresh"
+touch -t 202001010000 "$SESSIONS/agent/old"
+_run_cli prune --days 0
+_assert_eq "sweep: an empty session directory idle 10 min goes" "false" "$(_exists "$SESSIONS/agent/old")"
+_assert_eq "sweep: a fresh empty session directory stays" "true" "$(_exists "$SESSIONS/agent/fresh")"
+
+# A stale lock taken over by another pass between this pass's rm and mkdir
+# means that pass holds it now (3), not an unusable lock (4). An rm stub
+# that removes nothing reproduces losing the race.
+_fresh_root
+mkdir -p "$SESSIONS/.maintain.lock"
+printf '%s\n' 999999999 >"$SESSIONS/.maintain.lock/pid"
+norm_bin=$(_tmpdir)
+printf '#!/bin/sh\nexit 0\n' >"$norm_bin/rm"
+chmod +x "$norm_bin/rm"
+lose_rc=0
+PATH="$norm_bin:$PATH" bash -c 'source "$1"; source "$2"; _agentguard_telemetry_lock "$3" 4242' _ \
+  "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$SESSIONS/.maintain.lock" || lose_rc=$?
+_assert_eq "lock: losing a simultaneous takeover reports a held lock" "3" "$lose_rc"
+
+# The size cap may take records from an hour ago, never from the last ten
+# minutes: 12 hour-old and 12 one-minute-old 128 KiB records (3 MiB) over a
+# 1 MiB cap, so every hour-old record goes and the store still cannot fit.
+_fresh_root
+for i in $(seq 10 21); do _record "$SESSIONS/agent/s" "$(_stamp_ago 3600 "$i")" 128; done
+for i in $(seq 10 21); do _record "$SESSIONS/agent/s" "$(_stamp_ago 60 "$i")" 128; done
+AGENTGUARD_TELEMETRY_MAX_MB=1 _run_cli prune --days 0
+_assert_eq "cap: hour-old records go, the last ten minutes stay" "0 12" \
+  "$(_stamps | awk -v cut="$(_stamp_ago 600 0)" '$1 <= cut { o++ } $1 > cut { n++ } END { print o + 0, n + 0 }')"
+_assert_eq "cap: the walk ends when nothing deletable is left" "0" "$CLI_EXIT"
+
+# A crafted record name with a newline cannot split into a path the pass
+# deletes: such names are skipped, and the pass runs from /.
+_fresh_root
+canary_dir=$(_tmpdir)
+: >"$canary_dir/b.json"
+for i in $(seq 10 33); do _record "$SESSIONS/agent/s" "17000000${i}000000"; done
+: >"$SESSIONS/agent/s/1600000000000000-1-a"$'\n'"b.json"
+(cd "$canary_dir" && AGENTGUARD_TELEMETRY_MAX_MB=1 env -u XDG_STATE_HOME "$TELEMETRY_CLI" prune --days 0 >/dev/null 2>&1)
+_assert_eq "crafted name: nothing outside the store is deleted" "true" "$(_exists "$canary_dir/b.json")"
+_assert_eq "crafted name: the crafted file is skipped" "true" \
+  "$(_exists "$SESSIONS/agent/s/1600000000000000-1-a"$'\n'"b.json")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== maintenance lock ==="
+
+_old_store() {
+  _fresh_root
+  _record "$SESSIONS/agent/s" 1577836800000000 1
+  _record "$SESSIONS/agent/s" 1900000000000000 1
+  touch -t 202001010000 "$SESSIONS/agent/s/1577836800000000-1-telemetry.json"
+  LOCK="$SESSIONS/.maintain.lock"
+  STAMP="$SESSIONS/.maintain.stamp"
+}
+
+# A live holder (a process this test owns) blocks a second pass.
+_old_store
+mkdir "$LOCK"
+sleep 30 &
+holder=$!
+printf '%s\n' "$holder" >"$LOCK/pid"
+_run_cli prune --days 30
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+_assert_eq "lock: contention exits 1" "1" "$CLI_EXIT"
+_assert_contains "lock: contention is reported" "another prune is running" "$CLI_ERR"
+_assert_eq "lock: nothing deleted while held" "2" "$(_stamps | grep -c .)"
+_assert_eq "lock: a held lock is left alone" "true" "$(_exists "$LOCK/pid")"
+
+# A dead holder's lock is stale: the pass runs and releases the lock.
+_old_store
+mkdir "$LOCK"
+sh -c 'exit 0' &
+dead=$!
+wait "$dead"
+printf '%s\n' "$dead" >"$LOCK/pid"
+_run_cli prune --days 30
+_assert_eq "stale lock: dead holder, pass runs" "1900000000000000" "$(_stamps)"
+_assert_eq "stale lock: released afterwards" "false" "$(_exists "$LOCK")"
+
+# A lock without a pid is only being created; old, it was abandoned.
+_old_store
+mkdir "$LOCK"
+_run_cli prune --days 30
+_assert_eq "young lock without pid: treated as held" "1" "$CLI_EXIT"
+touch -t 202001010000 "$LOCK"
+_run_cli prune --days 30
+_assert_eq "old lock without pid: stale, pass runs" "1900000000000000" "$(_stamps)"
+
+# A live pid on a lock older than the interval is a recycled pid.
+_old_store
+mkdir "$LOCK"
+sleep 30 &
+holder=$!
+printf '%s\n' "$holder" >"$LOCK/pid"
+touch -t 202001010000 "$LOCK"
+_run_cli prune --days 30
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+_assert_eq "old lock with a live pid: stale, pass runs" "1900000000000000" "$(_stamps)"
+
+# The lock is released after a normal pass too.
+_old_store
+_maintain 30
+_assert_eq "lock: released after a pass" "false" "$(_exists "$LOCK")"
+
+# A pass only releases its own lock: one that outlived the interval and was
+# taken over must leave its successor's lock in place.
+_old_store
+mkdir "$LOCK"
+printf '%s\n' 4242 >"$LOCK/pid"
+bash -c 'source "$1"; source "$2"; _agentguard_telemetry_unlock "$3" 4141' _ \
+  "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$LOCK"
+_assert_eq "unlock: another holder's lock is kept" "true" "$(_exists "$LOCK/pid")"
+bash -c 'source "$1"; source "$2"; _agentguard_telemetry_unlock "$3" 4242' _ \
+  "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$LOCK"
+_assert_eq "unlock: the holder's own lock is removed" "false" "$(_exists "$LOCK")"
+
+# End to end: a successor takes the lock over mid-pass (a du stub rewrites
+# the pid while the pass measures the store); the pass must not remove it.
+_old_store
+takeover_bin=$(_tmpdir)
+cat >"$takeover_bin/du" <<SCRIPT
+#!/bin/sh
+printf '%s\n' 4242 >"\$TAKEOVER_LOCK/pid"
+exec $(command -v du) "\$@"
+SCRIPT
+chmod +x "$takeover_bin/du"
+PATH="$takeover_bin:$PATH" TAKEOVER_LOCK="$LOCK" _maintain 30
+_assert_eq "unlock: a pass leaves a successor's lock in place" "4242" \
+  "$(cat "$LOCK/pid" 2>/dev/null)"
+
+# A lock dated in the future is stale even with a live holder: a clock that
+# stepped back must not stop maintenance until it catches up.
+_old_store
+mkdir "$LOCK"
+sleep 30 &
+holder=$!
+printf '%s\n' "$holder" >"$LOCK/pid"
+touch -t 209901010000 "$LOCK"
+_run_cli prune --days 30
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+_assert_eq "future-dated lock: stale, pass runs" "1900000000000000" "$(_stamps)"
+
+# A lock path that is a file is reported as such, not as a running pass.
+_old_store
+: >"$LOCK"
+_run_cli prune --days 30
+_assert_eq "lock is a file: prune exits 1" "1" "$CLI_EXIT"
+_assert_contains "lock is a file: reported accurately" "cannot use the maintenance lock" "$CLI_ERR"
+_assert_eq "lock is a file: nothing deleted" "2" "$(_stamps | grep -c .)"
+
+# The store root may not be the home directory itself.
+home_root=$(_tmpdir)
+_record "$home_root/sessions/agent/s" 1577836800000000 1
+touch -t 202001010000 "$home_root/sessions/agent/s"/*.json
+CLI_EXIT=0
+CLI_ERR=$(env -u XDG_STATE_HOME HOME="$home_root" AGENTGUARD_TELEMETRY_DIR="$home_root" \
+  "$TELEMETRY_CLI" prune --days 1 2>&1 >/dev/null) || CLI_EXIT=$?
+_assert_eq "root is HOME: prune refuses" "1" "$CLI_EXIT"
+_assert_contains "root is HOME: reported" "refusing to prune" "$CLI_ERR"
+_assert_eq "root is HOME: nothing deleted" "true" \
+  "$(_exists "$home_root/sessions/agent/s/1577836800000000-1-telemetry.json")"
+# Other spellings of the same directory are refused too.
+for home_alias in "$home_root/." "$home_root///"; do
+  CLI_EXIT=0
+  env -u XDG_STATE_HOME HOME="$home_root" AGENTGUARD_TELEMETRY_DIR="$home_alias" \
+    "$TELEMETRY_CLI" prune --days 1 >/dev/null 2>&1 || CLI_EXIT=$?
+  _assert_eq "root is HOME ($home_alias): refused, nothing deleted" "1 true" \
+    "$CLI_EXIT $(_exists "$home_root/sessions/agent/s/1577836800000000-1-telemetry.json")"
+done
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== automatic pass is rate limited ==="
+
+_old_store
+: >"$STAMP"
+_maintain 30 auto
+_assert_eq "rate limit: a fresh stamp skips the pass" "2" "$(_stamps | grep -c .)"
+touch -t 202001010000 "$STAMP"
+_maintain 30 auto
+_assert_eq "rate limit: an old stamp runs the pass" "1900000000000000" "$(_stamps)"
+_assert_eq "rate limit: the pass refreshes the stamp" "" \
+  "$(find "$STAMP" -mmin +1 2>/dev/null)"
+_old_store
+_maintain 30 auto
+_assert_eq "rate limit: a missing stamp runs the pass" "1900000000000000" "$(_stamps)"
+_assert_eq "rate limit: the stamp is owner-only" "600" "$(_mode "$STAMP")"
+
+# A future-dated stamp counts as due.
+_old_store
+: >"$STAMP"
+touch -t 209901010000 "$STAMP"
+_maintain 30 auto
+_assert_eq "rate limit: a future-dated stamp is due" "1900000000000000" "$(_stamps)"
+
+# The stamp is written only by a pass that ran: one turned away by a held
+# lock leaves no stamp, so the next session start tries again.
+_old_store
+mkdir "$LOCK"
+sleep 30 &
+holder=$!
+printf '%s\n' "$holder" >"$LOCK/pid"
+_maintain 30 auto
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+_assert_eq "rate limit: no stamp without a finished pass" "false" "$(_exists "$STAMP")"
+
+# A stamp that is a symlink or a FIFO is refused: never followed, never
+# blocked on.
+_old_store
+stamp_target=$(_tmpdir)/precious
+printf 'keep\n' >"$stamp_target"
+touch -t 202001010000 "$stamp_target"
+ln -s "$stamp_target" "$STAMP"
+_maintain 30 auto
+_assert_eq "stamp symlink: target untouched" "keep" "$(cat "$stamp_target")"
+_assert_eq "stamp symlink: pass refused" "2" "$(_stamps | grep -c .)"
+_old_store
+mkfifo "$STAMP"
+CLI_EXIT=0
+_with_timeout 20 env -u XDG_STATE_HOME "$TELEMETRY_CLI" prune --days 30 >/dev/null 2>&1 || CLI_EXIT=$?
+_assert_eq "stamp FIFO: prune refuses at once (exit 1, not a timeout)" "1" "$CLI_EXIT"
+
+# The automatic pass lowers its own priority.
+_old_store
+renice_bin=$(_tmpdir)
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/log"\n' "$renice_bin" >"$renice_bin/renice"
+chmod +x "$renice_bin/renice"
+PATH="$renice_bin:$PATH" _maintain 30 auto
+_assert_contains "priority: the automatic pass renices itself" "-n 10 -p" "$(cat "$renice_bin/log" 2>/dev/null)"
+
+# SessionStart runs the pass in the background with the cap from the hook's
+# environment.
+_fresh_root
+for i in $(seq 10 33); do _record "$SESSIONS/agent/s" "17000000${i}000000"; done
+AGENTGUARD_TELEMETRY_MAX_MB=1 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
+deadline=$((SECONDS + 20))
+while [ "$(_stamps | grep -c . || true)" -ge 24 ] && [ "$SECONDS" -lt "$deadline" ]; do
+  sleep 0.1
+done
+# The hook's own SessionStart record lands in the store too.
+_assert_eq "session start: background pass applied the cap" "true" \
+  "$([ "$(_stamps | grep -c . || true)" -lt 24 ] && echo true || echo "false (still $(_stamps | grep -c .) records)")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== an explicit root isolates maintenance ==="
+
+# Over the cap and full of old records in the state home: neither the CLI
+# nor the SessionStart pass may touch it while an override is set.
+_fresh_root
+iso_home=$(_tmpdir)
+home_store="$iso_home/.local/state/agentguard/telemetry/sessions/claude/home"
+for i in $(seq 10 33); do _record "$home_store" "17000000${i}000000"; done
+touch -t 202001010000 "$home_store"/*.json
+mkdir -p "$SESSIONS"
+env -u XDG_STATE_HOME HOME="$iso_home" AGENTGUARD_TELEMETRY_MAX_MB=1 \
+  "$TELEMETRY_CLI" prune --days 1 >/dev/null 2>&1
+_assert_eq "override: CLI prune leaves the state home alone" "24" \
+  "$(find "$home_store" -name '*.json' | wc -l | tr -d ' ')"
+(
+  export HOME="$iso_home"
+  AGENTGUARD_TELEMETRY_MAX_MB=1 AGENTGUARD_TELEMETRY_RETENTION_DAYS=1 \
+    _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
+)
+deadline=$((SECONDS + 20))
+while [ ! -e "$SESSIONS/.maintain.stamp" ] && [ "$SECONDS" -lt "$deadline" ]; do
+  sleep 0.1
+done
+while [ -e "$SESSIONS/.maintain.lock" ] && [ "$SECONDS" -lt "$deadline" ]; do
+  sleep 0.1
+done
+_assert_eq "override: SessionStart pass ran on the override root" "true" \
+  "$(_exists "$SESSIONS/.maintain.stamp")"
+_assert_eq "override: SessionStart pass leaves the state home alone" "24" \
+  "$(find "$home_store" -name '*.json' | wc -l | tr -d ' ')"
+_assert_eq "override: no stamp written in the state home" "false" \
+  "$(_exists "$iso_home/.local/state/agentguard/telemetry/sessions/.maintain.stamp")"
+
+# A symlinked sessions directory is never maintained through.
+_fresh_root
+link_target=$(_tmpdir)
+_record "$link_target/agent/s" 1577836800000000 1
+touch -t 202001010000 "$link_target/agent/s"/*.json
+mkdir -p "$AGENTGUARD_TELEMETRY_DIR"
+ln -s "$link_target" "$SESSIONS"
+_run_cli prune --days 1
+_assert_eq "symlinked sessions: nothing deleted through the link" "true" \
+  "$(_exists "$link_target/agent/s/1577836800000000-1-telemetry.json")"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== du ==="
+
+_fresh_root
+_record "$SESSIONS/claude/x" 1700000001000000 128
+_record "$SESSIONS/codex/y" 1700000002000000 64
+CLI_EXIT=0
+CLI_OUT=$(env -u XDG_STATE_HOME PATH="$DF_BIN:$PATH" DF_TOTAL=104857600 DF_AVAIL=52428800 \
+  AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=5 "$TELEMETRY_CLI" du 2>&1) || CLI_EXIT=$?
+_assert_eq "du: exit 0" "0" "$CLI_EXIT"
+_assert_contains "du: names the root" "$AGENTGUARD_TELEMETRY_DIR" "$CLI_OUT"
+_assert_contains "du: per-agent row" "claude" "$CLI_OUT"
+_assert_contains "du: per-agent row (codex)" "codex" "$CLI_OUT"
+_assert_contains "du: total against the default cap" "total (cap 2.0 GiB)" "$CLI_OUT"
+_assert_contains "du: filesystem and keep-free target" "filesystem: 50.0 GiB free of 100.0 GiB (keeps 5.0 GiB free)" "$CLI_OUT"
+AGENTGUARD_TELEMETRY_MAX_MB=0 _run_cli du
+_assert_contains "du: cap off" "no size cap" "$CLI_OUT"
+_run_cli du extra
+_assert_eq "du: arguments are a usage error" "2" "$CLI_EXIT"
+# A symlinked entry is not followed or counted.
+du_elsewhere=$(_tmpdir)
+_record "$du_elsewhere/s" 1700000003000000 64
+ln -s "$du_elsewhere" "$SESSIONS/linked"
+_run_cli du
+_assert_not_contains "du: symlinked entries are not followed" "linked" "$CLI_OUT"
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== sessions picks the newest sessions before reading records ==="
+
+# Five sessions; the oldest directory gets the newest mtime, as a cap pass
+# deleting from it would leave it. Listing must still rank by record time.
+_fresh_root
+for i in 1 2 3 4 5; do
+  _json_record "$SESSIONS/claude/s$i" "170000000${i}000000"
+  touch -t "20260101000$i" "$SESSIONS/claude/s$i"
+done
+_json_record "$SESSIONS/codex/c9" 1700000009000000
+touch -t 202601010009 "$SESSIONS/codex/c9"
+touch "$SESSIONS/claude/s1"
+_run_cli sessions -n 2 --json
+_assert_eq "sessions: top two by last activity" "c9 s5" \
+  "$(printf '%s\n' "$CLI_OUT" | jq -r .session_key | paste -sd ' ' -)"
+_run_cli sessions -n 2 --agent claude --json
+_assert_eq "sessions: agent filter applies before the limit" "s5 s4" \
+  "$(printf '%s\n' "$CLI_OUT" | jq -r .session_key | paste -sd ' ' -)"
+_run_cli sessions -n 0 --json
+_assert_eq "sessions: limit 0 lists every session" "6" "$(printf '%s\n' "$CLI_OUT" | grep -c .)"
+_run_cli path latest
+_assert_eq "latest: newest record wins over a newer directory mtime" "$SESSIONS/codex/c9" "$CLI_OUT"
+# An emptied directory (all records capped away) is skipped.
+mkdir -p "$SESSIONS/claude/empty"
+_run_cli sessions -n 1 --json
+_assert_eq "sessions: empty session directories are skipped" "c9" "$(printf '%s\n' "$CLI_OUT" | jq -r .session_key)"
+
+# Realistic timing: each directory's mtime is the second its newest record
+# was written, two minutes apart. One old directory holds a record stamped
+# after its own mtime, which no real writer produces; the walk must stop
+# before reaching it (proving the early stop fires) yet list it when asked
+# for every session.
+_touch_epoch() {
+  local ts
+  ts=$(TZ=UTC date -d "@$1" +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC date -r "$1" +%Y%m%d%H%M.%S)
+  TZ=UTC touch -t "$ts" "$2"
+}
+_fresh_root
+base=1765000000
+for i in $(seq 1 12); do
+  _json_record "$SESSIONS/claude/r$i" "$((base + i * 120))999999"
+  _touch_epoch $((base + i * 120)) "$SESSIONS/claude/r$i"
+done
+_json_record "$SESSIONS/claude/skewed" "$((base + 13 * 120))000000"
+_touch_epoch $((base + 60)) "$SESSIONS/claude/skewed"
+_run_cli sessions -n 3 --json
+_assert_eq "sessions: aligned mtimes give the newest three" "r12 r11 r10" \
+  "$(printf '%s\n' "$CLI_OUT" | jq -r .session_key | paste -sd ' ' -)"
+_run_cli sessions -n 0 --json
+_assert_eq "sessions: limit 0 visits every directory" "skewed" \
+  "$(printf '%s\n' "$CLI_OUT" | jq -r .session_key | head -n 1)"
+
+_test_summary

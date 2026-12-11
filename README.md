@@ -251,8 +251,13 @@ agentguard-telemetry show <key> --json | jq ...
 
 `agent-hook-telemetry` is the passive recorder that the native integrations
 register for every event and tool; the other hooks add decision records.
-Set `AGENTGUARD_TELEMETRY=0` to disable recording. Location, schema, retention,
-runtime coverage, and audit recipes are in
+Set `AGENTGUARD_TELEMETRY=0` to disable recording. The store is bounded:
+tool output, tool input, and prompt strings longer than 64 KiB keep their
+head and tail, records older than 90 days are deleted, and the oldest
+records go first once the store passes 2 GiB (`AGENTGUARD_TELEMETRY_MAX_MB`)
+or, for records older than a day, while the disk runs short of free space.
+`agentguard-telemetry du` shows disk use. Location, schema, retention and
+size limits, runtime coverage, and audit recipes are in
 [`docs/telemetry.md`](docs/telemetry.md).
 
 ## Native Agent Integrations

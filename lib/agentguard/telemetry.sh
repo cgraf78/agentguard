@@ -125,34 +125,15 @@ _agentguard_telemetry_now_us() {
   printf -v "$1" '%s000000' "$seconds"
 }
 
-# Retention window in days; 0 keeps records forever. Invalid values fall back
-# to the default rather than disabling pruning by accident.
-_agentguard_telemetry_retention_days() {
-  local days="${AGENTGUARD_TELEMETRY_RETENTION_DAYS:-90}"
-  case "$days" in
-    '' | *[!0-9]*) days=90 ;;
+# Store the non-negative integer knob named by $2 into the variable named by
+# $1, or default $3 when it is unset or invalid. Invalid values fall back
+# rather than disabling a bound by accident; more than 15 digits could
+# overflow shell arithmetic, and `10#` keeps a leading zero decimal instead
+# of octal. No subshell: the hook writer reads two knobs on every exit.
+_agentguard_telemetry_knob() {
+  local _knob_value="${!2:-}"
+  case "$_knob_value" in
+    '' | *[!0-9]* | ????????????????*) _knob_value="$3" ;;
   esac
-  printf '%s\n' "$days"
-}
-
-# Delete session directories whose last activity is older than $2 days under
-# root $1. A session directory's mtime advances whenever a record is renamed
-# into it, so it tracks the session's most recent hook rather than its start.
-_agentguard_telemetry_prune() {
-  local root="$1" days="$2"
-  case "$root" in
-    /*) ;;
-    *) return 1 ;;
-  esac
-  case "$days" in
-    '' | *[!0-9]*) return 1 ;;
-  esac
-  [ "$days" -gt 0 ] || return 0
-  [ -d "$root/sessions" ] || return 0
-  find "$root/sessions" -mindepth 2 -maxdepth 2 -type d -mtime "+$days" \
-    -exec rm -rf {} + 2>/dev/null
-  # Drop agent directories emptied by the pass; rmdir refuses non-empty ones.
-  find "$root/sessions" -mindepth 1 -maxdepth 1 -type d -empty \
-    -exec rmdir {} + 2>/dev/null
-  return 0
+  printf -v "$1" '%s' "$((10#$_knob_value))"
 }
