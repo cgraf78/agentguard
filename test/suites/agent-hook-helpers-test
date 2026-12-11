@@ -3329,6 +3329,78 @@ _assert_eq "hook_finish: Muse blocked output omits legacy context field" "0" "$?
 echo "$muse_block_json" | jq -e '.hookSpecificOutput.additionalContext == "hello world"' >/dev/null 2>&1
 _assert_eq "hook_finish: Muse blocked output includes additionalContext" "0" "$?"
 
+# Context over jq's ~4 KiB read chunk keeps every multibyte character: jq's
+# `-R` reader turned a character split across two chunks into U+FFFD. The
+# 10-byte unit (3-, 4-, 2-, and 1-byte characters) splits a character at
+# byte 4095 and at byte 4096 (offsets 5 and 6 fall inside the 4-byte one),
+# whichever chunk size jq uses. One case per output shape.
+printf -v utf8_unit '\342\202\254\360\235\204\236\303\251a'
+printf -v utf8_body '%*s' 600 ''
+utf8_body="${utf8_body// /$utf8_unit}"
+# Print 1 when every jq path $2.. in JSON $1 equals utf8_body exactly.
+_utf8_ctx_exact() {
+  local json="$1" field
+  shift
+  for field in "$@"; do
+    [ "$(printf '%s' "$json" | jq -j "$field")" = "$utf8_body" ] || {
+      echo 0
+      return
+    }
+  done
+  echo 1
+}
+utf8_legacy_json=$(
+  AGENTGUARD_NAME="claude"
+  export AGENTGUARD_NAME
+  source "$HELPERS"
+  _hook_context "$utf8_body"
+  _hook_finish 2>/dev/null
+)
+_assert_eq "hook_finish: legacy context keeps multibyte text past 4 KiB" "1" \
+  "$(_utf8_ctx_exact "$utf8_legacy_json" .context .hookSpecificOutput.additionalContext)"
+utf8_codex_json=$(
+  AGENTGUARD_NAME="codex"
+  export AGENTGUARD_NAME
+  _HOOK_SELF="$BIN_DIR/agent-hook-prompt-submit"
+  source "$HELPERS"
+  _hook_context "$utf8_body"
+  _hook_finish 2>/dev/null
+)
+_assert_eq "hook_finish: Codex quiet context keeps multibyte text past 4 KiB" "1" \
+  "$(_utf8_ctx_exact "$utf8_codex_json" .hookSpecificOutput.additionalContext)"
+utf8_muse_json=$(
+  AGENTGUARD_NAME="muse"
+  export AGENTGUARD_NAME
+  _HOOK_SELF="$BIN_DIR/agent-hook-session-start"
+  source "$HELPERS"
+  _hook_context "$utf8_body"
+  _hook_finish 2>/dev/null
+)
+_assert_eq "hook_finish: strict context keeps multibyte text past 4 KiB" "1" \
+  "$(_utf8_ctx_exact "$utf8_muse_json" .hookSpecificOutput.additionalContext)"
+utf8_block_json=$(
+  AGENTGUARD_NAME="muse"
+  export AGENTGUARD_NAME
+  _HOOK_SELF="$BIN_DIR/agent-hook-prompt-submit"
+  source "$HELPERS"
+  _hook_context "$utf8_body"
+  _hook_block "need input"
+  _hook_finish
+) 2>/dev/null
+_assert_eq "hook_finish: blocked strict context keeps multibyte text past 4 KiB" "1" \
+  "$(_utf8_ctx_exact "$utf8_block_json" .hookSpecificOutput.additionalContext)"
+
+# The `stdout` delivery budget counts the JSON-escaped bytes; nothing here
+# needs escaping, so a correct count is the byte length (a U+FFFD from a split
+# character would add bytes).
+utf8_size=$(
+  source "$HELPERS"
+  _HOOK_HM_LIMIT_KIND=stdout
+  _hook_hm_size "$utf8_body" utf8_units
+  printf '%s' "$utf8_units"
+)
+_assert_eq "hm_size: stdout budget counts multibyte text past 4 KiB exactly" "6000" "$utf8_size"
+
 # _hook_finish still emits valid JSON when no context and no block
 empty_out=$(
   source "$HELPERS"

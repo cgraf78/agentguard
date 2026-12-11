@@ -119,6 +119,75 @@ _run_hook "$TELEMETRY_HOOK" "$big_payload"
 _assert_eq "large payload: output length preserved" "300000" \
   "$(_records | jq -r '.payload.tool_response.stdout | length')"
 
+# jq reads its input in chunks of about 4 KiB, and its `-R` reader checks
+# UTF-8 per chunk, so a multibyte character split across two chunks used to
+# come out as U+FFFD. Each case writes content made only of one character
+# (UTF-8 width $2), long enough to run past byte $3 of jq's input, once per
+# start offset modulo the width: whatever the bytes in front of the payload,
+# some run splits a character across every chunk boundary up to $3 (4095- and
+# 4096-byte chunks alike), so the larger cases cover the smaller boundaries
+# too; the smaller ones pin a failure to the first chunks. The stored content
+# must come back byte for byte; a failure lists the offsets that did not.
+_utf8_roundtrip_case() {
+  local char="$1" width="$2" boundary="$3" shift_by run pad content rec_file bad=''
+  _utf8_run run "$char" $((boundary + 64))
+  for ((shift_by = 0; shift_by < width; shift_by++)); do
+    printf -v pad '%*s' "$shift_by" ''
+    content="${pad// /a}$run"
+    _fresh_root
+    _run_hook "$TELEMETRY_HOOK" \
+      '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/f","content":"'"$content"'"}}'
+    rec_file=$(printf '%s\n' "$SESSION_DIR"/*.json)
+    if ! [ -f "$rec_file" ] ||
+      [ "$(jq -j '.payload.tool_input.content' "$rec_file")" != "$content" ]; then
+      bad+=" $shift_by"
+    fi
+  done
+  _assert_eq "utf-8: $width-byte characters across byte $boundary round-trip" "" "$bad"
+}
+# Store in the variable named by $1 a run of character $2 at least $3 bytes
+# long. Built bytewise: in a UTF-8 locale the replacement is quadratic.
+_utf8_run() {
+  local LC_ALL=C run
+  printf -v run '%*s' "$(($3 / ${#2} + 1))" ''
+  printf -v "$1" '%s' "${run// /$2}"
+}
+UTF8_2=$(printf '\303\251')         # U+00E9
+UTF8_3=$(printf '\342\202\254')     # U+20AC
+UTF8_4=$(printf '\360\235\204\236') # U+1D11E
+_utf8_roundtrip_case "$UTF8_2" 2 4096
+_utf8_roundtrip_case "$UTF8_2" 2 8192
+_utf8_roundtrip_case "$UTF8_2" 2 65536
+_utf8_roundtrip_case "$UTF8_3" 3 4096
+_utf8_roundtrip_case "$UTF8_3" 3 8192
+_utf8_roundtrip_case "$UTF8_3" 3 65536
+_utf8_roundtrip_case "$UTF8_4" 4 4096
+_utf8_roundtrip_case "$UTF8_4" 4 8192
+_utf8_roundtrip_case "$UTF8_4" 4 65536
+
+# Invalid UTF-8 still yields a record: each invalid byte becomes U+FFFD, as
+# jq always did, and the text around it stays intact.
+_fresh_root
+printf -v pad '%*s' 4090 ''
+invalid_content="${pad// /a}"$'\xff\xfe'"${pad// /b}"$'\xff'
+_run_hook "$TELEMETRY_HOOK" \
+  '{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/f","content":"'"$invalid_content"'"}}'
+_assert_eq "utf-8: invalid bytes still yield one record" "1" "$(_record_count)"
+# U+FFFD (65533) is shown as R.
+_assert_eq "utf-8: invalid bytes become U+FFFD, the rest intact" \
+  "${pad// /a}RR${pad// /b}R" \
+  "$(_records | jq -r '.payload.tool_input.content | explode | map(if . == 65533 then 82 else . end) | implode')"
+
+# A payload cut inside a multibyte character at the very end of the stream
+# (no rest to read) is not valid JSON; the record keeps it as unparsed text
+# ending in U+FFFD.
+_fresh_root
+printf -v pad '%*s' 5000 ''
+_run_hook "$TELEMETRY_HOOK" "{\"x\":\"${pad// /a}"$'\xe2\x82'
+_assert_eq "utf-8: truncated final character still yields one record" "1" "$(_record_count)"
+_assert_eq "utf-8: truncated final character becomes U+FFFD" "[5007,[97,65533]]" \
+  "$(_records | jq -c '.payload.unparsed | [length, (explode | .[-2:])]')"
+
 _fresh_root
 AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS=20 _run_hook "$TELEMETRY_HOOK" "$PRE_TOOL"
 rec=$(_records)

@@ -3897,7 +3897,7 @@ _hook_hm_delivery_policy() {
 _hook_hm_size() {
   local LC_ALL=C units
   if [ "$_HOOK_HM_LIMIT_KIND" = stdout ] && [ -n "$1" ]; then
-    units=$(printf '%s' "$1" | jq -Rs . | wc -c) || units=''
+    units=$(printf '%s' "$1" | jq -n --rawfile text /dev/stdin '$text' | wc -c) || units=''
     units=${units//[!0-9]/}
     # jq adds two quotes and a newline.
     units=$((${units:-0} > 3 ? ${units:-0} - 3 : 0))
@@ -4056,7 +4056,7 @@ _hook_hm_finalize_delivery() {
       # Muse counts the raw response, so measure the exact strict-agent JSON
       # (and jq's trailing newline) that _hook_finish prints.
       size=$(printf '%s' "$_HOOK_CTX" |
-        jq -Rsc --arg hook_event_name "$(_hook_event_name)" '{
+        jq -nc --rawfile ctx /dev/stdin --arg hook_event_name "$(_hook_event_name)" '$ctx | {
           hookSpecificOutput: {
             hookEventName: $hook_event_name,
             additionalContext: .
@@ -4302,7 +4302,8 @@ _hook_telemetry_bytes() {
 # field and is re-joined, so a stray separator inside it cannot shift columns.
 # Raw payload text travels through stdin, never argv or the environment:
 # Linux caps a single argument or variable at 128 KiB, which a PostToolUse
-# payload carrying full command output easily exceeds.
+# payload carrying full command output easily exceeds. It runs as
+# `$fields | <program>`.
 # shellcheck disable=SC2016 # jq variables, not shell expansions.
 _HOOK_TELEMETRY_JQ='
   def nonempty: select(. != null and . != "" and . != []);
@@ -4630,7 +4631,8 @@ _hook_telemetry_exit() {
   _hook_telemetry_field server "${_HOOK_MCP_SERVER:-}"
   # The group's stderr redirect also covers a failed `>"$tmp"` open (an
   # unwritable or read-only tree), whose message would otherwise reach the
-  # host beside a block reason.
+  # host beside a block reason. `--rawfile`, not -R: jq's -R checks UTF-8 per
+  # ~4 KiB read and turns a character split across two reads into U+FFFD.
   {
     printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' \
       "$_HOOK_TELEMETRY_BLOCKS" \
@@ -4641,7 +4643,7 @@ _hook_telemetry_exit() {
       "$files" \
       "$server" \
       "$raw" |
-      jq -Rsc \
+      jq -nc --rawfile fields /dev/stdin \
         --arg schema "$_AGENTGUARD_TELEMETRY_SCHEMA" \
         --arg kind "$kind" \
         --arg sec "${end_us:0:${#end_us}-6}" \
@@ -4666,7 +4668,7 @@ _hook_telemetry_exit() {
         --argjson phases_off "$phases_off" \
         --argjson hm_exit "${_HOOK_HM_RAN_RC:-null}" \
         ${tail_args[@]+"${tail_args[@]}"} \
-        "$program" >"$tmp" &&
+        "\$fields | $program" >"$tmp" &&
       mv -f "$tmp" "$dir/$stem.json"
   } 2>/dev/null
   [ -e "$tmp" ] && rm -f "$tmp" 2>/dev/null
@@ -4887,46 +4889,24 @@ _hook_finish() {
   _hook_hm_finalize_delivery
 
   if [ -n "$_HOOK_CTX" ]; then
-    if _hook_strict_output_agent; then
-      local hook_event_name
-      _hook_event_name hook_event_name
-      if [ -n "$_HOOK_BLOCKED" ]; then
-        printf '%s' "$_HOOK_CTX" | jq -Rsc --arg hook_event_name "$hook_event_name" '{
-          hookSpecificOutput: {
-            hookEventName: $hook_event_name,
-            additionalContext: .
-          }
-        }'
-      else
-        # Successful context-injection hooks are intentionally quiet. Codex
-        # still receives additionalContext, but the transcript does not get a
-        # repetitive "hook context" status block after every prompt.
-        _hook_agent_name _finish_agent_name
-        if [ "$_finish_agent_name" = "codex" ] && _hook_codex_supports_suppress_output "$hook_event_name"; then
-          printf '%s' "$_HOOK_CTX" | jq -Rsc --arg hook_event_name "$hook_event_name" '{
-            suppressOutput: true,
-            hookSpecificOutput: {
-              hookEventName: $hook_event_name,
-              additionalContext: .
-            }
-          }'
-        else
-          printf '%s' "$_HOOK_CTX" | jq -Rsc --arg hook_event_name "$hook_event_name" '{
-            hookSpecificOutput: {
-              hookEventName: $hook_event_name,
-              additionalContext: .
-            }
-          }'
-        fi
+    # Strict agents get hookSpecificOutput only; others also the legacy
+    # `context`. Successful context-injection hooks are intentionally quiet:
+    # Codex still receives additionalContext, but the transcript does not get
+    # a repetitive "hook context" status block after every prompt.
+    local hook_event_name shape=legacy
+    _hook_strict_output_agent && shape=strict
+    _hook_event_name hook_event_name
+    if [ "$shape" = strict ] && [ -z "$_HOOK_BLOCKED" ]; then
+      _hook_agent_name _finish_agent_name
+      if [ "$_finish_agent_name" = "codex" ] && _hook_codex_supports_suppress_output "$hook_event_name"; then
+        shape=quiet
       fi
-    else
-      local hook_event_name
-      _hook_event_name hook_event_name
-      printf '%s' "$_HOOK_CTX" | jq -Rsc --arg hook_event_name "$hook_event_name" '{
-        context: .,
-        hookSpecificOutput: { hookEventName: $hook_event_name, additionalContext: . }
-      }'
     fi
+    # `--rawfile`, not -R: see _hook_telemetry_exit.
+    printf '%s' "$_HOOK_CTX" | jq -nc --rawfile ctx /dev/stdin --arg hook_event_name "$hook_event_name" --arg shape "$shape" '
+      {hookSpecificOutput: {hookEventName: $hook_event_name, additionalContext: $ctx}}
+      | if $shape == "quiet" then {suppressOutput: true} + .
+        elif $shape == "legacy" then {context: $ctx} + . else . end'
   else
     printf '{}\n'
   fi
