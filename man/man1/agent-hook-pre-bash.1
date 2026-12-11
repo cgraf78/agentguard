@@ -26,6 +26,27 @@ overrides it. Interactive pagers, nonempty
 .BR MANOPT ,
 and unsupported output modes remain blocked.
 .PP
+A recursive
+.B grep
+.RB ( -r ,
+.BR -R ,
+.BR --recursive )
+is blocked in favor of
+.BR rg ,
+except where recursion changes nothing: every operand is an existing regular
+file (a glob must match only regular files), with no prefix command before
+.B grep
+and every option one that GNU, BSD, and ugrep parse alike. A relative operand
+counts only when no
+.BR cd ,
+.BR pushd ,
+or
+.B popd
+appears in the command. A
+.B -r
+inside a command or process substitution belongs to the command it runs,
+which is checked on its own.
+.PP
 It also warns, without blocking, when a command runs a foreground
 .B sleep
 totalling 60 seconds or more (GNU duration operands such as

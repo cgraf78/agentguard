@@ -948,7 +948,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i
+      local frag cw word i grep_frag grep_recursive grep_dir
       local -a words=()
 
       while IFS= read -r frag; do
@@ -1000,24 +1000,47 @@ case "$-" in
               # fragments trip the recursive test) while the shell passes
               # `foo -r` as one inert operand. Tokens arrive de-quoted, so a
               # bare `grep "-r"` still matches (the shell strips those quotes
-              # too, and grep really receives `-r`).
+              # too, and grep really receives `-r`). Words inside a
+              # substitution belong to the command it runs
+              # (`grep X <(sl cat -r REV f)`), which is classified as its own
+              # fragment, so they are masked out first; the builtin match
+              # keeps every other fragment off the scanner.
+              grep_frag="$frag"
+              # shellcheck disable=SC2016 # Literal substitution openers.
+              case "$frag" in
+                *'$('* | *'<('* | *'>('* | *'`'*)
+                  _mask_substitutions "$frag" grep_frag || grep_frag="$frag"
+                  ;;
+              esac
+              grep_recursive=0
               words=()
-              _fragment_token_words "$frag" words
+              _fragment_token_words "$grep_frag" words
               for word in "${words[@]}"; do
                 [ "$word" = "--" ] && break
                 [[ "$word" == -* ]] || continue
                 if [[ "$word" == --* ]]; then
                   [ "$word" = "--recursive" ] && {
-                    _GUARD_GREP_RECURSIVE=1
+                    grep_recursive=1
                     break
                   }
                 else
                   [[ "${word#-}" == *[rR]* ]] && {
-                    _GUARD_GREP_RECURSIVE=1
+                    grep_recursive=1
                     break
                   }
                 fi
               done
+              # Recursion changes nothing when every operand is an existing
+              # regular file. Relative operands resolve against the hook's
+              # directory only when no `cd`, `pushd`, or `popd` in the
+              # command could move the shell first.
+              if [ "$grep_recursive" -eq 1 ]; then
+                grep_dir="$PWD"
+                [[ "$AGENTGUARD_CMD_TRIMMED" =~ (^|[^[:alnum:]_.-])(cd|pushd|popd)($|[^[:alnum:]_.-]) ]] &&
+                  grep_dir=''
+                _grep_recursion_is_inert "$grep_frag" "$grep_dir" ||
+                  _GUARD_GREP_RECURSIVE=1
+              fi
             fi
             ;;
 

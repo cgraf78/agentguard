@@ -3152,6 +3152,276 @@ _fragment_initial_cd_target() {
   _clean_command_word "${words[$i]}"
 }
 
+# Store fragment $1 in the variable named by $2 with every command,
+# process, and arithmetic substitution (`$(...)`, `<(...)`, `>(...)`,
+# backticks) replaced by a lone `$`. Words inside a substitution belong to the
+# command it runs, which the guards classify as its own fragment, so a
+# per-command option scan (`grep -n X <(sl cat -r REV f)`) must not read them
+# as options of the outer command. `$` keeps the word boundaries and marks the
+# word as an unknown expansion. Quotes follow the shell: single quotes are
+# inert, and inside double quotes only `$(...)` and backticks substitute.
+# Fails, storing nothing, when a substitution never closes; callers then scan
+# the unmasked text, which reads more words as options, never fewer.
+_mask_substitutions() {
+  local quote="" inner="" escaped=0 depth=0 tick=0 masked=""
+  local ch next next2 i
+  local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_len _sc_run
+  _sc_len=${#_sc_text}
+  for ((i = 0; i < _sc_len; i++)); do
+    _scan_char_at "$i"
+    if [ "$escaped" -eq 1 ]; then
+      escaped=0
+      [ "$depth" -eq 0 ] && [ "$tick" -eq 0 ] && masked+="$ch"
+      continue
+    fi
+    if [ "$depth" -gt 0 ]; then
+      # Inside a parenthesized substitution: drop everything, tracking only
+      # what can hide a parenthesis (quotes, escapes, nested backticks).
+      case "$inner" in
+        "'")
+          [ "$ch" = "'" ] && inner=""
+          continue
+          ;;
+        '"' | '`')
+          case "$ch" in
+            \\) escaped=1 ;;
+            "$inner") inner="" ;;
+          esac
+          continue
+          ;;
+      esac
+      case "$ch" in
+        \\) escaped=1 ;;
+        "'" | '"' | '`') inner="$ch" ;;
+        "(") depth=$((depth + 1)) ;;
+        ")")
+          depth=$((depth - 1))
+          [ "$depth" -eq 0 ] && masked+='$'
+          ;;
+      esac
+      continue
+    fi
+    if [ "$tick" -eq 1 ]; then
+      case "$ch" in
+        \\) escaped=1 ;;
+        '`')
+          tick=0
+          masked+='$'
+          ;;
+      esac
+      continue
+    fi
+    case "$quote" in
+      "'")
+        masked+="$ch"
+        [ "$ch" = "'" ] && quote=""
+        continue
+        ;;
+      ansi)
+        masked+="$ch"
+        case "$ch" in
+          \\) escaped=1 ;;
+          "'") quote="" ;;
+        esac
+        continue
+        ;;
+    esac
+    case "$ch" in
+      \\)
+        masked+="$ch"
+        escaped=1
+        ;;
+      '$')
+        if [ "$next" = "(" ]; then
+          depth=1
+          ((i++))
+        elif [ "$next" = "'" ] && [ -z "$quote" ]; then
+          masked+="$ch$next"
+          quote=ansi
+          ((i++))
+        else
+          masked+="$ch"
+        fi
+        ;;
+      '<' | '>')
+        if [ -z "$quote" ] && [ "$next" = "(" ]; then
+          depth=1
+          ((i++))
+        else
+          masked+="$ch"
+        fi
+        ;;
+      '`') tick=1 ;;
+      "'")
+        masked+="$ch"
+        [ -z "$quote" ] && quote="'"
+        ;;
+      '"')
+        masked+="$ch"
+        if [ "$quote" = '"' ]; then
+          quote=""
+        else
+          quote='"'
+        fi
+        ;;
+      *) masked+="$ch" ;;
+    esac
+  done
+  [ "$depth" -eq 0 ] && [ "$tick" -eq 0 ] || return 1
+  printf -v "$2" '%s' "$masked"
+}
+
+# grep options whose operand handling every common grep (GNU, BSD, ugrep)
+# agrees on, for telling operands from option values. Short options that
+# never take a value, short options that always take one (glued or as the
+# next word), and long options, where a trailing `=` marks a value and `?` a
+# value that must be glued because a separate word is its value in some greps
+# but an operand in others. Anything else makes the operand list unknown.
+_GREP_SHORT_FLAG_OPTIONS='abcEFGhHiIlLnoPqrRsTUuvVwxyz0123456789'
+_GREP_SHORT_VALUE_OPTIONS='ABCDdefm'
+_GREP_LONG_OPTIONS=(
+  after-context= basic-regexp before-context= binary binary-files=
+  byte-offset color colour context? count dereference-recursive devices=
+  directories= exclude= exclude-dir= exclude-from= extended-regexp file=
+  files-with-matches files-without-match fixed-strings group-separator?
+  ignore-case include= initial-tab invert-match label= line-buffered
+  line-number line-regexp max-count= no-filename no-messages null
+  null-data only-matching perl-regexp quiet recursive regexp= silent text
+  with-filename word-regexp
+)
+
+# Whether grep path operand $2 (a de-quoted word), resolved against directory
+# $1, names only existing regular files. A glob must match between 1 and 256
+# paths, all regular files. Fails whenever that is unknowable before the shell
+# runs: expansions, braces, operators, `~user`, characters another shell may
+# treat as glob syntax (zsh `**`, `^`, `#`, `~`), or a relative path with no
+# known directory ($1 empty). Uses no subprocess: globbing runs in this shell
+# with its options saved and restored.
+_grep_operand_is_regular_file() {
+  local dir="$1" word="$2" nullglob=0 failglob=0 noglob=0 path
+  local -a matches=()
+  # shellcheck disable=SC2088 # Matching a literal leading `~/`, then expanding it.
+  case "$word" in
+    "~/"*) word="${HOME:-}/${word#"~/"}" ;;
+  esac
+  case "$word" in
+    "" | *[\$\`\<\>\(\)\{\}\|\&\;\~#^\'\"\\]* | *'**'* | *$'\n'*) return 1 ;;
+    /*) ;;
+    *)
+      [ -n "$dir" ] || return 1
+      word="${dir%/}/$word"
+      ;;
+  esac
+  case "$word" in
+    *[\*\?\[]*) ;;
+    *)
+      [ -f "$word" ]
+      return
+      ;;
+  esac
+  shopt -q nullglob && nullglob=1
+  shopt -q failglob && failglob=1
+  [[ "$-" == *f* ]] && noglob=1
+  shopt -s nullglob
+  shopt -u failglob
+  set +f
+  local IFS=
+  # shellcheck disable=SC2206 # Deliberate in-shell pathname expansion.
+  matches=($word)
+  [ "$nullglob" -eq 1 ] || shopt -u nullglob
+  [ "$failglob" -eq 1 ] && shopt -s failglob
+  [ "$noglob" -eq 1 ] && set -f
+  [ "${#matches[@]}" -ge 1 ] && [ "${#matches[@]}" -le 256 ] || return 1
+  for path in "${matches[@]}"; do
+    [ -f "$path" ] || return 1
+  done
+}
+
+# Whether recursion cannot matter for grep fragment $1 (substitutions already
+# masked): it names at least one path operand and every one is an existing
+# regular file, which `-r` leaves alone. Relative operands resolve against
+# directory $2; an empty $2 means it is unknown, so only absolute ones can
+# pass. Fails, so the caller blocks as before, whenever the operands are not
+# known for sure: a command prefix before grep (xargs, env, sudo add operands
+# or change directory), an option outside the tables above, a redirection
+# operator the tokenizer may have de-quoted, or no operand at all (recursive
+# grep then searches the working directory). Without -e or -f, the first
+# non-option word is the pattern; with either, every non-option word must be
+# a file, which also covers a value the tables cannot place.
+_grep_recursion_is_inert() {
+  local fragment="$1" dir="$2" i j word name ch entry arity pending=0 known
+  local pattern_given=0 options_done=0
+  local redirect_re='^[0-9]*(<<<|<<-?|<>|<|>>|>\||>|&>>|&>|>&)$'
+  local glued_redirect_re='^[0-9]*(<|>|&>)'
+  local quoted_redirect_re='["'\''\\][0-9]*[<>]'
+  local -a words=() operands=()
+  [[ "$fragment" =~ $quoted_redirect_re ]] && return 1
+  _fragment_token_words "$fragment" words
+  _fragment_command_index "$fragment" i || return 1
+  for ((j = 0; j < i; j++)); do
+    case "${words[$j]}" in
+      [A-Za-z_]*=*) ;;
+      *) return 1 ;;
+    esac
+  done
+  for ((i = i + 1; i < ${#words[@]}; i++)); do
+    word="${words[$i]}"
+    if [ "$pending" -eq 1 ]; then
+      pending=0
+      continue
+    fi
+    if [[ "$word" =~ $redirect_re ]]; then
+      pending=1
+      continue
+    fi
+    [[ "$word" =~ $glued_redirect_re ]] && continue
+    if [ "$options_done" -eq 1 ] || [[ "$word" != -?* ]]; then
+      operands+=("$word")
+      continue
+    fi
+    if [ "$word" = -- ]; then
+      options_done=1
+      continue
+    fi
+    if [[ "$word" == --* ]]; then
+      name="${word#--}"
+      name="${name%%=*}"
+      known=0
+      for entry in "${_GREP_LONG_OPTIONS[@]}"; do
+        [ "${entry%[=?]}" = "$name" ] || continue
+        known=1
+        arity="${entry#"$name"}"
+        break
+      done
+      [ "$known" -eq 1 ] || return 1
+      case "$name" in
+        regexp | file) pattern_given=1 ;;
+      esac
+      case "$arity" in
+        "?") [[ "$word" == *=* ]] || return 1 ;;
+        "=") [[ "$word" == *=* ]] || pending=1 ;;
+      esac
+      continue
+    fi
+    for ((j = 1; j < ${#word}; j++)); do
+      ch="${word:j:1}"
+      if [[ "$_GREP_SHORT_VALUE_OPTIONS" == *"$ch"* ]]; then
+        case "$ch" in
+          e | f) pattern_given=1 ;;
+        esac
+        [ $((j + 1)) -lt "${#word}" ] || pending=1
+        break
+      fi
+      [[ "$_GREP_SHORT_FLAG_OPTIONS" == *"$ch"* ]] || return 1
+    done
+  done
+  [ "$pattern_given" -eq 1 ] || operands=(${operands[@]+"${operands[@]:1}"})
+  [ "${#operands[@]}" -gt 0 ] || return 1
+  for word in "${operands[@]}"; do
+    _grep_operand_is_regular_file "$dir" "$word" || return 1
+  done
+}
+
 _unescape_nested_shell_text() {
   local text="$1"
   text="${text//\\ / }"

@@ -2,6 +2,7 @@
 # agent-hook-bash-find-grep-test — pre-bash find/grep and absorb guards.
 
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck disable=SC2016 # command fixtures hold literal substitutions.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
 . "$AGENTGUARD_TEST_HELPERS"
 
@@ -115,6 +116,93 @@ _assert_eq "grep --recursive: blocked" "2" "$HOOK_EXIT"
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"grep -- -r"}}'
 _assert_eq "grep -- -r: not blocked" "0" "$HOOK_EXIT"
 _assert_not_contains "grep -- -r: no BLOCKED" "BLOCKED" "$HOOK_STDERR"
+
+# Run pre-bash on command $1 and store its exit status in GREP_EXIT.
+_grep_case() {
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$1" '{tool_input:{command:$c}}')"
+  GREP_EXIT=$HOOK_EXIT
+}
+
+# A `-r` inside a substitution belongs to the command the substitution runs,
+# not to grep. That command is still classified as its own fragment.
+for cmd in 'grep -n PAT <(sl cat -r REV file)' \
+  "grep -n PAT \$(sl log -r . -T '{files}')" \
+  'grep -n PAT `sl log -r .`' \
+  'grep -n PAT "$(sl log -r .)" file' \
+  'grep -n PAT >(tee -r) file' \
+  'grep -n PAT $(echo $(sl log -r .)) file' \
+  'grep -n PAT $((1 - 2)) file'; do
+  _grep_case "$cmd"
+  _assert_eq "grep with -r only inside a substitution: not blocked: $cmd" "0" "$GREP_EXIT"
+done
+_grep_case 'grep -n X <(sl cat -r REV f) -r .'
+_assert_eq "grep -r beside a substitution: blocked" "2" "$GREP_EXIT"
+_grep_case 'grep -n X $(cat f) -r .'
+_assert_eq "grep -r after a command substitution: blocked" "2" "$GREP_EXIT"
+_grep_case 'grep -rn X "$(grep -r Y .)" f'
+_assert_eq "grep -r inside a substitution is classified itself: blocked" "2" "$GREP_EXIT"
+# Quoted openers are prose, and an unclosed substitution falls back to the
+# unmasked scan, which reads every word as grep's.
+_grep_case "grep -n '\$(' -r ."
+_assert_eq "grep single-quoted \$( pattern with -r: blocked" "2" "$GREP_EXIT"
+_grep_case 'grep -n "<(x" -r .'
+_assert_eq "grep double-quoted <( pattern with -r: blocked" "2" "$GREP_EXIT"
+_grep_case 'grep -n X -r . $(echo'
+_assert_eq "grep -r with an unclosed substitution: blocked" "2" "$GREP_EXIT"
+
+# Recursion changes nothing when every operand is an existing regular file.
+grep_ws="$(_tmpdir)/ws"
+mkdir -p "$grep_ws/dir/sub.py" "$grep_ws/only"
+: >"$grep_ws/a.py"
+: >"$grep_ws/b.py"
+: >"$grep_ws/only/c.py"
+: >"$grep_ws/only/d.py"
+for cmd in "grep -rn X $grep_ws/a.py" \
+  "grep -rn X $grep_ws/a.py $grep_ws/b.py" \
+  "grep -n X -r $grep_ws/a.py" \
+  "grep -rn X $grep_ws/only/*.py" \
+  "grep -rn X $grep_ws/a.py 2>/dev/null" \
+  "grep -rn X $grep_ws/a.py > /dev/null" \
+  "grep -rn -e X -e Y $grep_ws/a.py" \
+  "grep -rn -A 3 --include=*.py X $grep_ws/a.py" \
+  "grep -rln X $grep_ws/a.py | head" \
+  "LC_ALL=C grep -rn X $grep_ws/a.py"; do
+  _grep_case "$cmd"
+  _assert_eq "grep -r over regular files: not blocked: $cmd" "0" "$GREP_EXIT"
+done
+# Relative operands resolve against the hook's directory.
+(cd "$grep_ws" && _grep_case 'grep -rn X a.py b.py' && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
+_assert_eq "grep -r over relative regular files: not blocked" "0" "$(cat "$TEST_TMPDIR/grep-rel")"
+(cd "$grep_ws" && _grep_case 'cd only && grep -rn X a.py' && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
+_assert_eq "grep -r over relative files after a cd: blocked" "2" "$(cat "$TEST_TMPDIR/grep-rel")"
+# Anything that may name a directory, or cannot be known before the shell
+# runs, keeps the block.
+for cmd in "grep -rn X $grep_ws" \
+  "grep -rn X $grep_ws/a.py $grep_ws/dir" \
+  "grep -rn X $grep_ws/dir/*.py" \
+  "grep -rn X $grep_ws/missing.py" \
+  "grep -rn X $grep_ws/*/" \
+  "grep -rn X $grep_ws/**/*.py" \
+  "grep -rn X $grep_ws/{a,b}.py" \
+  "grep -rn X \$HOME/a.py" \
+  "grep -rn X \"\$(echo $grep_ws/a.py)\"" \
+  "grep -rn X $grep_ws/a.py -" \
+  "grep -rn X" \
+  "grep -rn -e X $grep_ws/dir" \
+  "grep -r --regexp=X $grep_ws/dir $grep_ws/a.py" \
+  "grep -rn --exclude-dir $grep_ws/a.py X $grep_ws/dir" \
+  "grep -rn X \">\" $grep_ws/dir" \
+  "grep -rnW X $grep_ws/a.py" \
+  "grep -rn --unknown X $grep_ws/a.py" \
+  "grep -rn --context X $grep_ws/a.py" \
+  "xargs grep -rn X $grep_ws/a.py" \
+  "env grep -rn X $grep_ws/a.py" \
+  "sudo grep -rn X $grep_ws/a.py"; do
+  _grep_case "$cmd"
+  _assert_eq "grep -r that may crawl a tree: blocked: $cmd" "2" "$GREP_EXIT"
+done
+(cd "$grep_ws" && _grep_case 'grep -rn X a.py dir' && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
+_assert_eq "grep -r over a relative directory: blocked" "2" "$(cat "$TEST_TMPDIR/grep-rel")"
 
 # `git absorb` creates fixup commits but leaves the caller to remember the
 # follow-up autosquash rebase. Agents should use the wrapper that performs the
