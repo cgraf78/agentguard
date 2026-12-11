@@ -459,6 +459,49 @@ done
 _case "no /proc" "$A" 1 codex 1 0 init
 _assert_eq "no /proc: one ps snapshot serves every resolver" "snapshot " "$CASE_PS_CALLS"
 
+echo "=== ancestry: intended differences ==="
+
+# Where /proc works but `ps -axo` does not (Termux's ps omits the chain, a
+# container may ship no ps), the old snapshot was empty and every resolver
+# fell back; the reader now answers from /proc. This is the one place keys
+# differ from the old code, so it is pinned rather than compared.
+_broken_root="$(_tmpdir)/proc"
+mkdir -p "$_broken_root/$A" "$_broken_root/1"
+printf '%s (codex) S 1 1 1 0 -1\n' "$A" >"$_broken_root/$A/stat"
+printf '1 (init) S 0 1 1 0 -1\n' >"$_broken_root/1/stat"
+: >"$_broken_root.calls"
+_broken=$(
+  env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
+    -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+    -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT \
+    AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
+    XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+    PATH="$_mock_ps_dir:$PATH" MOCK_PS_CALLS="$_broken_root.calls" \
+    MOCK_PS_TABLE='' CASE_TABLE=/dev/null FAKE_ROOT="$_broken_root" \
+    FAKE_SELF_PPID="$A" REF_LIB="$REF_LIB" NEW_REPORT="$NEW_REPORT" \
+    HELPERS="$HELPERS" "$PROBE" proc 2>/dev/null
+)
+CASE_REPORT="$_broken"
+_assert_eq "broken ps: the reader still finds codex" "0:codex-$A" "$(_field ancestor)"
+_assert_eq "broken ps: managed codex keys on the codex pid" "codex-$A" "$(_field key)"
+_assert_eq "broken ps: no ps call at all" "" "$(tr '\n' ' ' <"$_broken_root.calls")"
+
+echo "=== ancestry: walker guards ==="
+
+# The walker trusts nothing it did not just read: a snapshot that does not
+# start at this process (inherited or injected) is incomplete (2), as the
+# old walkers reported for a table without the start pid.
+_guard=$(bash -c '
+  source "$1"
+  source "$2"
+  _AGENT_PROCESS_SNAPSHOT_FETCHED=1
+  _AGENT_PROCESS_SNAPSHOT="9100001 1 codex"
+  _agent_chain_find _agent_chain_is codex && new=0 || new=$?
+  _ref_match codex "$_AGENT_PROCESS_SNAPSHOT" >/dev/null && ref=0 || ref=$?
+  printf "%s %s" "$new" "$ref"
+' _ "$AGENTGUARD_ROOT/lib/agentguard/detect.sh" "$REF_LIB")
+_assert_eq "walker: a chain not starting at \$\$ is incomplete, like the old walk" "2 2" "$_guard"
+
 echo "=== ancestry: live /proc against live ps ==="
 
 # Rename real ancestors (comm is writable through /proc/self/comm) and
@@ -515,7 +558,19 @@ if [ -n "$_live_ok" ]; then
   _live_ref=${_live_rest#*"--
 "}
   _assert_eq "live: ps fallback matches the old walkers" "$_live_ref" "$_live_ps"
-  _assert_eq "live: /proc reader matches the old walkers" "$_live_ref" "$_live_proc"
+  # Where this host's `ps -axo` cannot show the chain at all (Termux's ps
+  # omits it), the old walkers reported "incomplete" and the reader sees
+  # the chain: that is the intended difference, pinned by the broken-ps
+  # case above. Everywhere else the two must agree exactly.
+  case "$_live_ref" in
+    *"codex=2:"*)
+      case "$_live_proc" in
+        *"codex=0:"*) _pass "live: ps cannot see the chain here; the /proc reader can" ;;
+        *) _assert_eq "live: /proc reader matches the old walkers" "$_live_ref" "$_live_proc" ;;
+      esac
+      ;;
+    *) _assert_eq "live: /proc reader matches the old walkers" "$_live_ref" "$_live_proc" ;;
+  esac
   case "$_live_proc" in
     *"ancestor=0:codex-"*) _pass "live: renamed 'codex ' ancestor keys the session" ;;
     *) _fail "live: renamed 'codex ' ancestor not found ($_live_proc)" ;;

@@ -43,7 +43,10 @@
 # more when parallel MCP hooks contend, and was paid on every hook that has
 # no session id (Codex does not export one to hooks). Hosts without a
 # readable /proc/$$/stat in the Linux format (macOS, BSD) keep the `ps`
-# snapshot, reduced to the same chain by one awk pass at fetch time.
+# snapshot, reduced to the same chain by one awk pass at fetch time. Where
+# both work they resolve identical keys; where /proc works but `ps -axo`
+# cannot show the chain (Termux's ps, a container without ps), detection
+# now answers from /proc instead of falling back as if no agent ran.
 #
 # _AGENTGUARD_PROC_ROOT overrides /proc for tests: point it at a fake tree,
 # or at a missing directory to exercise the `ps` fallback on Linux.
