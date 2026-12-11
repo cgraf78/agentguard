@@ -648,7 +648,13 @@ mv "$(_session_tool)/keys/o_r_12" "$(_session_tool)/forgotten/o_r_12"
 _run "$POST_BASH" claude "$(_payload "gh pr reopen $URL_O_R_12 | tail -1; gh pr merge $URL_O_R_12 --squash")"
 _assert_file_exists "forgotten reopen: revived" "$(_session_tool)/keys/o_r_12"
 _assert_contains "forgotten reopen: gets its check" "git pr-watch $URL_O_R_12" "$(_context)"
-# A bare number never matches, so it gets no check: just the re-arm and its
+# A key-named `gh pr ready` revives a forgotten key too, and gets the check.
+_new_sid
+_seed_key o_r_12 1000 o_r "$URL_O_R_12"
+mkdir -p "$(_session_tool)/forgotten"
+mv "$(_session_tool)/keys/o_r_12" "$(_session_tool)/forgotten/o_r_12"
+_run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash")"
+_assert_contains "forgotten ready: gets its check" "git pr-watch $URL_O_R_12" "$(_context)"# A bare number never matches, so it gets no check: just the re-arm and its
 # reminder.
 _ended_by "gh pr ready 13 | cat; gh pr merge 13 --squash" >/dev/null
 _assert_not_contains "bare number: no one-shot check" "Confirm its final state" "$(_context)"

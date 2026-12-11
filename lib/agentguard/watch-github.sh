@@ -287,7 +287,11 @@ _hook_gh_push_blocks() {
 #     nothing;
 #   - an up-to-date, rejected-only, or tag-only push re-arms nothing;
 #   - more than 64 distinct counted `To` URLs re-arm ALL (no push has that
-#     many remotes; the cap bounds the work on hostile output).
+#     many remotes; the cap bounds the work on hostile output);
+#   - a recorded scope of a repository without checks
+#     (AGENTGUARD_PR_WATCH_UNCHECKED) is never printed, but a printed `ALL`
+#     does not apply that list: the watch pass re-arms everything through
+#     _hook_gh_rearm_all, which does.
 # The caller checks the push succeeded; a failed push never re-arms.
 _hook_gh_push_scopes() {
   local output="$1" command="${2:-}" recorded='' pair scope repo rscope pushed
@@ -804,8 +808,9 @@ _hook_gh_mark_ended_arms() {
 # Settle the marked re-arms (_hook_gh_mark_ended_arms, which marks only a
 # same-key match) in _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more
 # the status proves the merge or close succeeded, so each simply goes.
-# Otherwise (a pipe, `;`, or `if` can hide a refused merge's failure, or the
-# runtime reports no status) the re-arm stays, so the Stop obligation
+# Otherwise (a later pipe or command can hide a refused merge's failure, as
+# `gh pr merge ... | tail -2` does, or the runtime reports no status, or the
+# commands are not joined by `&&` alone) the re-arm stays, so the Stop obligation
 # stands whatever happened, and its pull request's label joins
 # _HOOK_GH_W_RECONCILE_LABELS (see _hook_gh_reconcile_label): a one-shot
 # `git pr-watch <url>` publishes the merged result that satisfies it at
@@ -849,10 +854,10 @@ _hook_gh_drop_ended_arms() {
 
 # Store in _HOOK_GH_W_RECONCILE_LABEL the URL label of the pull request
 # target $1 ("<repo> <arg>", a key: see _hook_gh_target_key) names when the
-# session recorded it (or forgot it, for op $2 `revive`, which brings it
-# back), or empty when no check is due: the producer already reports it
-# ended after it was recorded (not for a revive: a reopen makes that report
-# stale), or its repository runs no checks.
+# session recorded or forgot it (a key-named re-arm brings it back), or
+# empty when no check is due: the producer already reports it ended after it
+# was recorded (not for op $2 `revive`: a reopen makes that report stale),
+# or its repository runs no checks.
 _hook_gh_reconcile_label() {
   local op="${2:-rearm}" key base id
   _HOOK_GH_W_RECONCILE_LABEL=''
@@ -860,9 +865,9 @@ _hook_gh_reconcile_label() {
   [ -n "$key" ] || return 0
   _hook_watch_session_dir base || return 0
   _hook_watch_tool_id "$_HOOK_GH_PR_TOOL_DIR" id || return 0
+  # A key-named re-arm revives a forgotten key too (_hook_watch_rearm_key).
   _hook_watch_read_key "$base/$id/keys/$key" ||
-    { [ "$op" = revive ] && _hook_watch_read_key "$base/$id/forgotten/$key"; } ||
-    return 0
+    _hook_watch_read_key "$base/$id/forgotten/$key" || return 0
   ! _hook_gh_scope_unchecked "$_HOOK_WATCH_KEY_SCOPE" || return 0
   if [ "$op" != revive ] && _hook_watch_roots "$_HOOK_GH_PR_TOOL_DIR" &&
     _hook_watch_terminal "$key" &&
@@ -914,7 +919,7 @@ _hook_gh_record_output() {
 # `-R` plus a number. Anything it cannot place (a bare number, a branch, a
 # quiet push) counts as checked, so the reminder stays.
 _hook_gh_starts_unchecked_only() {
-  local output="$1" line target arg repo owner name pair any
+  local output="$1" line target pair any
   [ -n "${AGENTGUARD_PR_WATCH_UNCHECKED:-}" ] && [ -n "$_HOOK_GH_W_STARTS" ] || return 1
   if [ -n "$_HOOK_GH_W_CREATES" ]; then
     any=0
@@ -942,22 +947,9 @@ _hook_gh_starts_unchecked_only() {
   fi
   for target in ${_HOOK_GH_W_TARGETS[@]+"${_HOOK_GH_W_TARGETS[@]}"}; do
     [ "${target%% *}" != forget ] || continue
-    target="${target#* }"
-    repo="${target%% *}"
-    arg="${target#* }"
-    arg="${arg#\#}"
-    if _hook_gh_pr_key_scope "$arg" >/dev/null; then
-      _hook_gh_scope_unchecked "$_HOOK_GH_PR_SCOPE" || return 1
-    elif [ "$repo" != - ] && [[ "$arg" =~ ^[1-9][0-9]*$ ]]; then
-      name="${repo##*/}"
-      owner="${repo%/*}"
-      owner="${owner##*/}"
-      _hook_gh_owner_repo_ok "$owner" "$name" || return 1
-      _hook_gh_lower line "${owner}_$name"
-      _hook_gh_scope_unchecked "$line" || return 1
-    else
-      return 1
-    fi
+    # A key is "<scope>_<number>"; no key, no place.
+    _hook_gh_target_key line "${target#* }"
+    [ -n "$line" ] && _hook_gh_scope_unchecked "${line%_*}" || return 1
   done
   return 0
 }
