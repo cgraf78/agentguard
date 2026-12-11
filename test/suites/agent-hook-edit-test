@@ -846,7 +846,7 @@ case "$2 ${3:-}" in
         trap 'exit 143' TERM
         wait
       elif grep -q PARENT "$file"; then
-        cat "/proc/$PPID/comm" 2>/dev/null >"$SLEY_HOOK_LOG.parent"
+        tr '\0' ' ' <"/proc/$PPID/cmdline" 2>/dev/null >"$SLEY_HOOK_LOG.parent"
       elif grep -q MANY "$file"; then
         for line in $(seq 1 60); do printf '%s:%s:1: finding %s\n' "$file" "$line" "$line"; done
         status=1
@@ -1133,9 +1133,12 @@ if [ -d /proc/self ]; then
   printf 'PARENT\n' >"$config_dir/parent.py"
   AGENTGUARD_POST_EDIT_LINT_TIMEOUT=0 \
     _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/parent.py\"}}"
+  # The parent's command line, not its comm: Termux runs every binary
+  # through its dynamic linker, so comm reads `linker64` there.
   lint_parent=$(cat "$config_log.parent" 2>/dev/null)
   case "$lint_parent" in
-    agent-hook-pos* | bash) _pass "lint budget: 0 runs sley right under the hook ($lint_parent)" ;;
+    '' | *timeout*) _fail "lint budget: 0 should run sley right under the hook, parent was '$lint_parent'" ;;
+    *agent-hook-post-edit*) _pass "lint budget: 0 runs sley right under the hook" ;;
     *) _fail "lint budget: 0 should run sley right under the hook, parent was '$lint_parent'" ;;
   esac
 fi
