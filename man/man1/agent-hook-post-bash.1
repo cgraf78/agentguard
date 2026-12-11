@@ -54,8 +54,9 @@ or
 .BR \-\-auto )
 that names a recorded pull request by URL or number forgets it, so nothing
 waits for a watcher; a later reopen revives it. A creation or re-arm that a
-later merge or close of the same pull request in the same command line ends
-is not made when the exit status proves that merge or close succeeded. When
+later merge or close of the same pull request (by the same URL, repository
+and number, or bare number) in the same command line ends is not made when
+the exit status proves that merge or close succeeded. When
 it does not, a re-arm naming one recorded pull request is replaced by advice
 to check its final state once with
 .BR "git pr-watch" ,

@@ -569,14 +569,19 @@ _all='o_r_12 o_r_13 x_y_12 '
 URL_O_R_12=https://github.com/o/r/pull/12
 for _case in \
   "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash|forgot-o_r_12 " \
-  "gh pr ready && gh pr merge --rebase|" \
-  "gh pr ready feature/x && gh pr merge feature/x -s|" \
+  "gh pr ready $URL_O_R_12 && gh pr close 12 -R O/R|forgot-o_r_12 " \
   "gh pr ready 12 && gh pr merge 12 --squash|" \
-  "gh pr ready feat -R o/r && gh pr merge feat -R O/R --squash|" \
-  "gh pr ready 2>/dev/null && gh pr merge --squash 2>&1|" \
-  "gh pr ready > log && gh pr merge --squash > log|" \
+  "gh pr ready 12 -R o/r 2>/dev/null && gh pr merge 12 -R o/r --squash 2>&1|forgot-o_r_12 " \
+  "gh pr ready 12 -R o/r > log && gh pr merge 12 -R o/r --squash > log|forgot-o_r_12 " \
+  "gh pr ready && gh pr merge --rebase|$_all" \
+  "gh pr ready feature/x && gh pr merge feature/x -s|$_all" \
+  "gh pr ready feat -R o/r && gh pr merge feat -R O/R --squash|$_all" \
+  "gh pr ready 12 && cd ../other && gh pr merge 12 --squash|o_r_12 x_y_12 " \
+  "gh pr ready 12 && git switch p1 && gh pr merge 12 --squash|o_r_12 x_y_12 " \
+  "gh pr ready 12 && GH_REPO=x/y gh pr merge 12 --squash|o_r_12 x_y_12 " \
+  "gh pr ready $URL_O_R_12 && gh pr merge 12 --squash|o_r_12 " \
   "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash|" \
-  "gh pr ready https://github.com/o/r/pull/12; gh pr close 12|" \
+  "gh pr ready https://github.com/o/r/pull/12; gh pr close 12|o_r_12 " \
   "gh pr ready 12 -R o/r; gh pr close https://github.com/O/R/pull/12|" \
   "gh pr reopen 12 -R o/r; gh pr close 12 -R o/r|" \
   "gh pr ready 13; gh pr merge 13 --squash|" \
@@ -602,16 +607,19 @@ _assert_eq "field shape: ready | tail; merge | tail re-arms nothing" "" "$(_ende
 _ended_by "$_field_cmd" >/dev/null
 _assert_contains "field shape: asks for a one-shot check" \
   "git pr-watch https://github.com/o/r/pull/12" "$(_context)"
-# A proven merge that only likely matches (a bare number against a URL or
-# -R target) does not drop silently: a re-arm it can resolve gets the
-# one-shot check, an ambiguous one stays.
-_assert_eq "proven likely match, ambiguous number: the re-arm stays" "o_r_12 forgot-x_y_12 " \
+# A bare number against a URL or -R target is not a sure match (gh resolves
+# the number wherever it runs), so the re-arm stays with its reminder.
+_assert_eq "bare number vs -R: the re-arm stays" "o_r_12 forgot-x_y_12 " \
   "$(_ended_by "gh pr ready 12 && gh pr merge 12 -R x/y --squash")"
-_assert_eq "proven likely match, resolvable URL: dropped" "" \
-  "$(_ended_by "gh pr ready https://github.com/x/y/pull/12 && gh pr merge 12 --squash")"
 _ended_by "gh pr ready https://github.com/x/y/pull/12 && gh pr merge 12 --squash" >/dev/null
-_assert_contains "proven likely match, resolvable URL: one-shot check" \
-  "git pr-watch https://github.com/x/y/pull/12" "$(_context)"
+_assert_contains "URL vs bare number: the labelled reminder stays" \
+  "started checks on https://github.com/x/y/pull/12" "$(_context)"
+# Without git-pr-watch the one-shot check cannot be advised, so an unproven
+# merge keeps the re-arm.
+_new_sid
+_seed_key o_r_12 1000 o_r "$URL_O_R_12"
+RUN_PATH="$NO_WATCH_PATH" _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash")"
+_assert_eq "no git-pr-watch: the unproven re-arm stays" moved "$(_epoch_moved o_r_12)"
 # A reopen behind an unproven merge always gets its check: the producer's
 # closed record predates the reopen.
 _new_sid
@@ -649,7 +657,8 @@ _assert_not_contains "unproven merge: no checks-started reminder" "started check
 _new_sid
 _seed_key o_r_12 1000 o_r "$_o_r_12"
 _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r; gh pr close 12 -R o/r || true")"
-_assert_contains "unproven close behind || true: asks for the check" "git pr-watch $_o_r_12" "$(_context)"
+_assert_eq "|| in the command: the re-arm stays" moved "$(_epoch_moved o_r_12)"
+_assert_contains "|| in the command: the labelled reminder" "started checks on $_o_r_12" "$(_context)"
 _new_sid
 _seed_key o_r_12 1000 o_r "$_o_r_12"
 _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash")"
@@ -658,27 +667,22 @@ _assert_file_exists "proven merge: the key is forgotten" "$(_session_tool)/forgo
 
 # The same for a pull request created and then merged or closed in one
 # command, but only when the status proves the merge or close succeeded
-# (`&&` only): by its number or URL, or with no argument (the current
-# branch's pull request, taken to be the one created only when the output
-# holds one URL and the create did not use --head). Anything else records
-# as usual: an unproven end, another pull request's merge, an auto-merge
-# that waits for checks, a merge before the create, a create of several.
+# (`&&` only) and it surely named the created pull request: by its URL, by
+# repository and number, or by its bare number in the same checkout. A
+# branch or no argument never counts, and neither does an unproven end,
+# another pull request, an auto-merge, or a merge before the create.
 _two_urls="$URL"$'\n'"https://github.com/Owner/Repo/pull/13"
 for _case in \
-  "gh pr create --fill && gh pr merge --squash|$URL|" \
   "gh pr create --fill && gh pr merge 12 --squash|$URL|" \
   "gh pr create --fill && gh pr close $URL|$URL|" \
+  "gh pr create --fill && gh pr merge 12 -R owner/repo --squash|$URL|" \
+  "gh pr create --fill && gh pr merge --squash|$URL|owner_repo_12" \
+  "gh pr create --fill && gh pr merge -R owner/repo --squash|$URL|owner_repo_12" \
   "gh pr create --fill; gh pr merge 12 --squash|$URL|owner_repo_12" \
   "gh pr create --fill && gh pr merge 13 --squash|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge --squash --auto|$URL|owner_repo_12" \
-  "gh pr merge --squash && gh pr create --fill|$URL|owner_repo_12" \
-  "gh pr create --fill --head other && gh pr merge --squash|$URL|owner_repo_12" \
-  "gh pr create --fill -H other && gh pr merge --squash|$URL|owner_repo_12" \
-  "gh pr create --fill -dH other && gh pr merge --squash|$URL|owner_repo_12" \
-  "gh pr create --fill --head=other && gh pr merge --squash|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge -R x/y --squash|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge -R owner/repo --squash|$URL|" \
-  "git pr-submit && gh pr merge --squash|$_two_urls|owner_repo_12 owner_repo_13" \
+  "gh pr create --fill && gh pr merge 12 --squash --auto|$URL|owner_repo_12" \
+  "gh pr merge 13 --squash && gh pr create --fill|$URL|owner_repo_12" \
+  "gh pr create --fill && gh pr merge 12 -R x/y --squash|$URL|owner_repo_12" \
   "git pr-submit && gh pr merge 13 --squash|$_two_urls|owner_repo_12"; do
   _cmd="${_case%%|*}"
   _rest="${_case#*|}"
@@ -690,7 +694,7 @@ _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr create --fill 2>&1 | tail -1; gh pr merge --squash" "$URL")"
 _assert_eq "create | tail; merge: unproven, records" "owner_repo_12" "$(_recorded_keys)"
 _new_sid
-_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge --squash" "$URL")"
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge 12 --squash" "$URL")"
 _assert_eq "proven create then merge: no reminder" "" "$(_context)"
 
 # A merged or closed pull request is skipped by ALL and scope re-arms; only a

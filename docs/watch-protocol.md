@@ -274,35 +274,33 @@ missed one, and the producer's push-race guard covers an early check).
   leaves the key recorded, and a pull request the same command recorded or
   re-armed and then ended is left out of the labelled reminder (a command
   that also started checks may still get the general one once per prompt).
-  A re-arm that a later merge or close surely of the same pull request ends
-  is not made when the status proves the merge or close succeeded (the
-  forget conditions above). "Surely" means two matching keys (URL, or `-R`
-  plus a number), two matching bare numbers without `GH_REPO`, or the same
-  branch or no argument; a bare number against a key is only likely, since
-  gh resolves the number wherever it runs. Otherwise (a likely match, or
-  `gh pr ready 12 | tail -1; gh pr merge 12 --squash`, where a refused
-  merge would still exit 0, or a runtime that reports no status) it is not
-  made only when it names one recorded, open pull request (by URL, `-R`
-  plus a number, or a bare number that matches one key of the session,
-  without `GH_REPO`); that pull request gets the one-shot
-  `git pr-watch <url>` advice described below, once per prompt, even beside
-  other checks the command started (none when the producer already reports
-  it ended after it was recorded, except for a reopen, or for a repository
-  without checks). A branch, no argument, or an ambiguous number keeps the
-  re-arm and its reminder. A create is not recorded only when the status
-  proves the end:
-  `gh pr create && gh pr merge --squash` records nothing and reminds
-  nothing, while `gh pr create; gh pr merge --squash` records as usual.
-  "Ended" here means a `gh pr close`, or a `gh pr merge` with a merge
-  method and without `--auto`, `--disable-auto`, or `--help`, of a pull
-  request that may be the same: the same URL or `-R` repository and number,
-  the same number when either side is a bare number, or the same branch (in
-  the same `-R` repository when both give one) or no argument on both
-  sides. For a
-  create, a merge or close with no argument (the current branch's) names
-  the created pull request only when the output holds exactly one
-  pull-request URL and the create did not use `--head`. Redirection words
-  (`2>&1`, `>log`) are never read as the target. A command that only merges
+  A create or re-arm that a later merge or close of the same pull request in
+  the same command ends is not made. "Ends" means a `gh pr close`, or a
+  `gh pr merge` with a merge method and without `--auto`,
+  `--disable-auto`, or `--help`. "The same" means surely the same: the same
+  key on both sides (a URL, or `-R` plus a number), or the same bare number
+  on both sides (for a create, the created URL's number) when nothing in
+  the command can move gh to another checkout or repository in between (no
+  `cd`, `pushd`, `popd`, `git switch`, `git checkout`, or `GH_REPO`). A
+  branch, no argument, or a bare number against a key never matches.
+  - When the status proves the merge or close succeeded (the forget
+    conditions above), both simply go: `gh pr ready 12 && gh pr merge 12
+    --squash` and `gh pr create && gh pr merge 12 --squash` arm and remind
+    nothing.
+  - Otherwise (`gh pr ready 12 | tail -1; gh pr merge 12 --squash`, where a
+    refused merge would still exit 0, or a runtime that reports no status)
+    a create records as usual, and a re-arm goes only when the one-shot
+    `git pr-watch <url>` advice described below can replace it:
+    `git-pr-watch` is on `PATH`, the command has no `||` (after which the
+    merge may never have run), and it names one recorded, open pull request
+    (by URL, `-R` plus a number, or a bare number that matches one key of
+    the session, without `GH_REPO`). That advice comes once per prompt,
+    even beside other checks the command started; none is due when the
+    producer already reports the pull request ended after it was recorded
+    (except after a reopen) or its repository runs no checks. Any other
+    re-arm stays, with its reminder.
+
+  Redirection words (`2>&1`, `>log`) are never read as a target. A command that only merges
   or closes gives no checks-started reminder. When its status is unknown,
   or a re-arm was dropped for a merge or close the status does not prove, a
   foreground call instead recommends a one-shot `git pr-watch <url>` for

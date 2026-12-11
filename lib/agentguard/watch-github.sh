@@ -540,11 +540,7 @@ _hook_gh_pr_target() {
           *=*) opts="$opts${word%%=*} " ;;
           *)
             case "$_HOOK_GH_W_LONG_VALUES" in
-              # `head` is listed too: a create for another branch.
-              *" $word "*)
-                ((index++))
-                [ "$word" != head ] || opts="${opts}head "
-                ;;
+              *" $word "*) ((index++)) ;;
               *) opts="$opts$word " ;;
             esac
             ;;
@@ -568,7 +564,6 @@ _hook_gh_pr_target() {
             *"$letter"*)
               # The rest of the cluster is the value, or else the next word.
               [ -n "$letters" ] || ((index++))
-              [ "$letter" != H ] || opts="${opts}head "
               break
               ;;
           esac
@@ -615,45 +610,53 @@ _hook_gh_pr_ending() {
   return 1
 }
 
-# Whether targets $1 and $2 ("<repo|-> <arg|->", as _hook_gh_pr_target
-# stores them) name the same pull request as far as one command line can
-# tell: the same key when both resolve to one (a URL, or a repository plus a
-# number), the same number when either is a bare number, and otherwise the
-# same words (one branch, or no argument: the current branch's).
-_hook_gh_same_target() {
-  local i repo arg key1='' key2='' num1='' num2='' word1='' word2='' scope1='' scope2='' t
-  for i in 1 2; do
-    t="${!i}"
-    repo="${t%% *}"
-    arg="${t#* }"
-    arg="${arg#\#}"
-    printf -v "word$i" '%s' "$arg"
-    # The `-R` repository as a scope (its last two path parts), if valid.
-    if [ "$repo" != - ]; then
-      t="${repo##*/}"
-      repo="${repo%/*}"
-      repo="${repo##*/}"
-      ! _hook_gh_owner_repo_ok "$repo" "$t" || _hook_gh_lower "scope$i" "${repo}_$t"
+# Store in the variable named by $1 the key target $2 ("<repo|-> <arg|->",
+# as _hook_gh_pr_target stores it) names: its URL's, or its repository's
+# plus its number; `#<n>` for a bare number; empty for a branch or nothing.
+_hook_gh_target_id() {
+  local _ti_repo="${2%% *}" _ti_arg="${2#* }" _ti_name _ti_owner _ti_out=''
+  _ti_arg="${_ti_arg#\#}"
+  if _hook_gh_pr_key_scope "$_ti_arg" >/dev/null; then
+    _ti_out="$_HOOK_GH_PR_KEY"
+  elif [[ "$_ti_arg" =~ ^[1-9][0-9]*$ ]]; then
+    if [ "$_ti_repo" = - ]; then
+      _ti_out="#$_ti_arg"
+    else
+      _ti_name="${_ti_repo##*/}"
+      _ti_owner="${_ti_repo%/*}"
+      _ti_owner="${_ti_owner##*/}"
+      ! _hook_gh_owner_repo_ok "$_ti_owner" "$_ti_name" ||
+        _hook_gh_lower _ti_out "${_ti_owner}_${_ti_name}_$_ti_arg"
     fi
-    if _hook_gh_pr_key_scope "$arg" >/dev/null; then
-      printf -v "key$i" '%s' "$_HOOK_GH_PR_KEY"
-      printf -v "num$i" '%s' "$_HOOK_GH_PR_NUMBER"
-    elif [[ "$arg" =~ ^[1-9][0-9]*$ ]]; then
-      printf -v "num$i" '%s' "$arg"
-      t="scope$i"
-      [ -z "${!t}" ] || printf -v "key$i" '%s' "${!t}_$arg"
-    fi
-  done
-  if [ -n "$key1" ] && [ -n "$key2" ]; then
-    [ "$key1" = "$key2" ]
-  elif [ -n "$num1" ] || [ -n "$num2" ]; then
-    [ "$num1" = "$num2" ]
-  else
-    # A branch, or none: the same words, and the same repository when both
-    # name one.
-    [ "$word1" = "$word2" ] &&
-      { [ -z "$scope1" ] || [ -z "$scope2" ] || [ "$scope1" = "$scope2" ]; }
   fi
+  printf -v "$1" '%s' "$_ti_out"
+}
+
+# Whether targets $1 and $2 surely name the same pull request: the same key
+# (each a URL, or a repository plus a number), or the same bare number when
+# _HOOK_GH_W_SAME_CHECKOUT says both ran in one checkout and repository (gh
+# resolves a bare number wherever it runs). A branch or no argument never
+# matches: which pull request it means depends on the checked-out branch.
+_hook_gh_same_target() {
+  local id1 id2
+  _hook_gh_target_id id1 "$1"
+  _hook_gh_target_id id2 "$2"
+  [ -n "$id1" ] && [ "$id1" = "$id2" ] || return 1
+  [ "${id1#\#}" = "$id1" ] || [ -n "${_HOOK_GH_W_SAME_CHECKOUT:-}" ]
+}
+
+# Store in _HOOK_GH_W_SAME_CHECKOUT 1 when command text $1 cannot move gh to
+# another checkout or repository between its commands: no `cd`, `pushd`,
+# `popd`, `git switch`, `git checkout`, or `GH_REPO` anywhere in it, and
+# none inherited. A plain substring check; a false alarm only keeps a
+# re-arm a bare number would have dropped.
+_hook_gh_same_checkout() {
+  _HOOK_GH_W_SAME_CHECKOUT=''
+  [ -z "${GH_REPO:-}" ] || return 0
+  case "$1" in
+    *cd[[:space:]]* | *pushd* | *popd* | *switch* | *checkout* | *GH_REPO*) return 0 ;;
+  esac
+  _HOOK_GH_W_SAME_CHECKOUT=1
 }
 
 # Whether `gh pr merge|close` fragment $1 (its subcommand in _HOOK_GH_W_SUB)
@@ -739,7 +742,7 @@ _hook_gh_classify() {
   _HOOK_GH_W_TARGETS=()
   _HOOK_GH_W_CREATE_ENDS=()
   _HOOK_GH_W_ENDED_ARMS=' '
-  _HOOK_GH_W_CREATE_HEAD=''
+  _hook_gh_same_checkout "$1"
   _hook_load_command_classifier || return 1
   while IFS= read -r fragment; do
     if _git_subcommand_is "$fragment" push; then
@@ -773,12 +776,7 @@ _hook_gh_classify() {
       found=0
       _HOOK_GH_W_STARTS=1
       case "$_HOOK_GH_W_SUB" in
-        create)
-          _HOOK_GH_W_CREATES=1
-          # `--head`/`-H` opens a pull request for another branch, so a
-          # later merge with no argument (the current branch's) is not it.
-          case "$_HOOK_GH_W_OPTS" in *" head "*) _HOOK_GH_W_CREATE_HEAD=1 ;; esac
-          ;;
+        create) _HOOK_GH_W_CREATES=1 ;;
         reopen) _HOOK_GH_W_TARGETS+=("revive $_HOOK_GH_W_TARGET") ;;
         *) _HOOK_GH_W_TARGETS+=("rearm $_HOOK_GH_W_TARGET") ;;
       esac
@@ -819,7 +817,6 @@ _hook_gh_classify() {
 _hook_gh_mark_ended_arms() {
   local i end target op
   _HOOK_GH_W_ENDED_ARMS=' '
-  _HOOK_GH_W_ENDED_BY=()
   for ((i = 0; i < ${#_HOOK_GH_W_TARGETS[@]}; i++)); do
     target="${_HOOK_GH_W_TARGETS[i]}"
     op="${target%% *}"
@@ -828,67 +825,37 @@ _hook_gh_mark_ended_arms() {
       [ "$i" -lt "${end%% *}" ] || continue
       if _hook_gh_same_target "${target#* }" "${end#* }"; then
         _HOOK_GH_W_ENDED_ARMS="$_HOOK_GH_W_ENDED_ARMS$i "
-        _HOOK_GH_W_ENDED_BY[i]="${end#* }"
         break
       fi
     done
   done
 }
 
-# Store in the variable named by $1 the kind of target $2 ("<repo|-> <arg>"):
-# `key` (a URL, or a repository plus a number), `bare` (a number alone), or
-# `word` (a branch, or no argument).
-_hook_gh_target_kind() {
-  local _tk_repo="${2%% *}" _tk_arg="${2#* }"
-  _tk_arg="${_tk_arg#\#}"
-  if _hook_gh_pr_key_scope "$_tk_arg" >/dev/null; then
-    printf -v "$1" key
-  elif [[ "$_tk_arg" =~ ^[1-9][0-9]*$ ]]; then
-    if [ "$_tk_repo" != - ]; then printf -v "$1" key; else printf -v "$1" bare; fi
-  else
-    printf -v "$1" word
-  fi
-}
-
-# Whether targets $1 and $2 surely name the same pull request once a merge
-# or close is proven at forget level $3: two keys that match, two bare
-# numbers that match at level 2 (both resolved in the same repository, with
-# no GH_REPO), or the same branch or none (same repository when both give
-# one). A bare number against a key is only a likely match: gh resolves the
-# number wherever it runs.
-_hook_gh_surely_same() {
-  local kind1 kind2
-  _hook_gh_target_kind kind1 "$1"
-  _hook_gh_target_kind kind2 "$2"
-  [ "$kind1" = "$kind2" ] || return 1
-  [ "$kind1" != bare ] || [ "$3" -ge 2 ] || return 1
-  _hook_gh_same_target "$1" "$2"
-}
-
-# Drop the marked re-arms (_hook_gh_mark_ended_arms) from
-# _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more the status proves
-# the merge or close succeeded, so a re-arm it surely ended
-# (_hook_gh_surely_same) simply goes. Otherwise (a pipe, `;`, or `||` hides
-# a refused merge's failure, the runtime reports no status, or the match is
-# only likely) only a re-arm naming one recorded, open pull request
-# unambiguously at reconcile level $2 goes, with that pull request's label
-# added to _HOOK_GH_W_RECONCILE_LABELS for a one-shot check of its final
-# state (see _hook_gh_dropped_label); any other stays, so the command keeps
-# today's re-arm and reminder. Records the dropped indexes in
+# Drop the marked re-arms (_hook_gh_mark_ended_arms, which only marks a
+# sure match) from _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more
+# the status proves the merge or close succeeded, so each simply goes.
+# Otherwise (a pipe or `;` hides a refused merge's failure, or the runtime
+# reports no status) one goes only when the one-shot `git pr-watch` advice
+# can replace it: `git-pr-watch` is on PATH, the command text $3 has no
+# `||` (after which the merge may never have run while the re-arm did), and
+# it names one recorded, open pull request at reconcile level $2, whose
+# label joins _HOOK_GH_W_RECONCILE_LABELS (see _hook_gh_dropped_label). Any
+# other keeps today's re-arm and reminder. Records the dropped indexes in
 # _HOOK_GH_W_DROPPED_IDX and recomputes _HOOK_GH_W_STARTS when anything
 # went.
 _hook_gh_drop_ended_arms() {
-  local forget="$1" level="$2" i target keep=() dropped=0
+  local forget="$1" level="$2" text="${3:-}" i target keep=() dropped=0 advise=1
   _HOOK_GH_W_DROPPED_IDX=' '
   [ "${_HOOK_GH_W_ENDED_ARMS:- }" != ' ' ] || return 0
+  case "$text" in *'||'*) advise=0 ;; esac
+  command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1 || advise=0
   for ((i = 0; i < ${#_HOOK_GH_W_TARGETS[@]}; i++)); do
     target="${_HOOK_GH_W_TARGETS[i]}"
     _HOOK_GH_W_DROP_LABEL=''
     case "$_HOOK_GH_W_ENDED_ARMS" in
       *" $i "*)
-        if { [ "$forget" -ge 1 ] &&
-          _hook_gh_surely_same "${target#* }" "${_HOOK_GH_W_ENDED_BY[i]}" "$forget"; } ||
-          _hook_gh_dropped_label "${target#* }" "$level" "${target%% *}"; then
+        if [ "$forget" -ge 1 ] ||
+          { [ "$advise" = 1 ] && _hook_gh_dropped_label "${target#* }" "$level" "${target%% *}"; }; then
           dropped=1
           _HOOK_GH_W_DROPPED_IDX="$_HOOK_GH_W_DROPPED_IDX$i "
           if [ -n "$_HOOK_GH_W_DROP_LABEL" ]; then
@@ -981,38 +948,29 @@ _hook_gh_add_labels() {
 # (_hook_gh_scope_unchecked) records nothing. Neither does a pull request a
 # later merge or close in the same command ended (_HOOK_GH_W_CREATE_ENDS),
 # but only when $3, the watch pass's forget level, proves that merge or
-# close succeeded: 1 or more for one naming the pull request's URL or
-# repository and number, 2 for a bare number or no argument. No argument
-# names the current branch's pull request, taken to be the one created only
-# when the output holds exactly one pull-request URL and the create did not
-# use `--head`. An unproven end records as usual.
+# close succeeded, and it surely named this pull request: by its URL, or by
+# repository and number, or (at level 2, with nothing in the command that
+# could move gh to another checkout, _HOOK_GH_W_SAME_CHECKOUT) by its bare
+# number, which gh resolves in the checkout that just created it. A branch
+# or no argument never counts. An unproven end records as usual.
 _hook_gh_record_output() {
-  local line end level="${3:-0}" urls=0 ended=0 arg
+  local line end level="${3:-0}" urls=0 ended=0
   local -a ends=()
   _HOOK_GH_W_ENDED_ONLY=''
   command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1 || return 0
   if [ "$level" -ge 1 ]; then
     ends=(${_HOOK_GH_W_CREATE_ENDS[@]+"${_HOOK_GH_W_CREATE_ENDS[@]}"})
   fi
-  if [ "${#ends[@]}" -gt 0 ]; then
-    while IFS= read -r line; do
-      [[ "$line" =~ ^$_HOOK_GH_PR_URL_RE ]] && urls=$((urls + 1))
-    done <<<"$1"
-  fi
   while IFS= read -r line; do
     [[ "$line" =~ ^$_HOOK_GH_PR_URL_RE ]] || continue
     line="${line%%[[:space:]]*}"
+    urls=$((urls + 1))
     for end in ${ends[@]+"${ends[@]}"}; do
-      arg="${end#* }"
-      arg="${arg#\#}"
-      if [ "$arg" = - ]; then
-        { [ "$level" -ge 2 ] && [ "$urls" = 1 ] && [ -z "$_HOOK_GH_W_CREATE_HEAD" ]; } || continue
-        # With `-R`, only that repository's current branch.
-        [ "${end%% *}" = - ] || _hook_gh_same_target "- $line" "${end%% *} ${line##*/}" || continue
-      elif [[ "$arg" =~ ^[1-9][0-9]*$ ]] && [ "${end%% *}" = - ]; then
-        { [ "$level" -ge 2 ] && _hook_gh_same_target "- $line" "$end"; } || continue
-      else
-        _hook_gh_same_target "- $line" "$end" || continue
+      if ! _hook_gh_same_target "- $line" "$end"; then
+        # A bare number against the created URL: the same pull request
+        # only in the checkout that created it.
+        [ "$level" -ge 2 ] && [ -n "${_HOOK_GH_W_SAME_CHECKOUT:-}" ] &&
+          [ "${end%% *}" = - ] && [ "${end#* }" = "${line##*/}" ] || continue
       fi
       ended=$((ended + 1))
       continue 2
@@ -1455,7 +1413,7 @@ _hook_gh_watch_pass() {
     case "$text ${AGENTGUARD_CMD_TRIMMED:-}" in *GH_REPO*) level=1 ;; esac
     # Re-arms the command then merged or closed; an unproven merge turns
     # them into one-shot checks where it can.
-    _hook_gh_drop_ended_arms "$forget" "$level"
+    _hook_gh_drop_ended_arms "$forget" "$level" "$text ${AGENTGUARD_CMD_TRIMMED:-}"
     # A standalone merge/close with no status needs the producer's final
     # state instead. Reuse exactly the conservative target resolver above;
     # never guess a repository from an ambiguous bare number.
