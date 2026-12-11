@@ -218,6 +218,7 @@ _post_edit_lint_enabled() {
 # whole-second resolution, which a budget in seconds can afford.
 _POST_EDIT_LINT_SPENT=0
 _POST_EDIT_LINT_SECONDS=''
+# shellcheck disable=SC2329 # Called from _post_edit_lint_dir, itself called through _hook_timed.
 _post_edit_lint_budget() {
   # Prefixed locals: printf -v below writes the caller's variable by name.
   local _lint_budget="${AGENTGUARD_POST_EDIT_LINT_TIMEOUT:-20}" _lint_left
@@ -246,6 +247,7 @@ _post_edit_lint_budget() {
 # id from naming a reused group: an id stays reserved while it has members.
 # Runs only after a timeout or a signal, so its sleeps cost nothing on the
 # normal path.
+# shellcheck disable=SC2329 # Called from _post_edit_lint_dir, itself called through _hook_timed.
 _post_edit_lint_reap() {
   local group="$1" tick=0
   case "${_HOOK_TIMEOUT_BACKEND:-}" in
@@ -264,6 +266,7 @@ _post_edit_lint_reap() {
 # `lint` entry in the record's `timeouts`, and the time charged to a
 # `lint_timeout` phase instead of `lint`.
 _POST_EDIT_LINT_TIMED_OUT=''
+# shellcheck disable=SC2329 # Called from _post_edit_lint_dir, itself called through _hook_timed.
 _post_edit_lint_timed_out() {
   _hook_phase_rename lint_timeout
   [ -z "$_POST_EDIT_LINT_TIMED_OUT" ] || return 0
