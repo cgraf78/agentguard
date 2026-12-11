@@ -19,7 +19,8 @@ TELEMETRY_STORE_LIB="$AGENTGUARD_ROOT/lib/agentguard/telemetry-store.sh"
 _mock_home
 unset AGENTGUARD_TELEMETRY_MAX_MB AGENTGUARD_TELEMETRY_KEEP_FREE_PCT \
   AGENTGUARD_TELEMETRY_MAX_FIELD_KB AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS \
-  AGENTGUARD_TELEMETRY_RETENTION_DAYS
+  AGENTGUARD_TELEMETRY_RETENTION_DAYS AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS \
+  AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
 
 # Fresh root per case. Keep-free is off by default so a nearly full test
 # machine cannot delete fixture records; cases that test it turn it on.
@@ -43,6 +44,25 @@ _record() {
   # almost no blocks, and the cap counts blocks.
   mkdir -p "$1"
   head -c $((${3:-64} * 1024)) /dev/urandom >"$1/$2-1-telemetry.json"
+}
+
+# A hook (decision) record: same as _record, named for a guard hook.
+_hook_record() {
+  mkdir -p "$1"
+  head -c $((${3:-64} * 1024)) /dev/urandom >"$1/$2-1-pre-bash.json"
+}
+
+# Counts of event and hook records left under $SESSIONS, as "E H".
+_kinds() {
+  local f e=0 h=0
+  for f in "$SESSIONS"/*/*/*.json; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in
+      *-telemetry.json) e=$((e + 1)) ;;
+      *) h=$((h + 1)) ;;
+    esac
+  done
+  printf '%s %s\n' "$e" "$h"
 }
 
 # A minimal valid record, for cases that list sessions: $1 dir, $2 stamp.
@@ -339,6 +359,146 @@ _assert_eq "cap: MAX_MB=0 disables the cap" "20" "$(_stamps | grep -c .)"
 
 # ---------------------------------------------------------------------------
 echo ""
+echo "=== per-kind retention ==="
+
+# Set the mtime of file $2 to $1 days ago (GNU or BSD date).
+_touch_ago() {
+  local e ts
+  e=$(($(date +%s) - $1 * 86400))
+  ts=$(date -d "@$e" +%Y%m%d%H%M 2>/dev/null || date -r "$e" +%Y%m%d%H%M)
+  touch -t "$ts" "$2"
+}
+# One active session: events 100 and 40 days old, hook records 40 and 20
+# days old, and one fresh record of each kind.
+_kind_store() {
+  _fresh_root
+  local s="$SESSIONS/claude/active"
+  _record "$s" 1700000001000000 1
+  _touch_ago 100 "$s/1700000001000000-1-telemetry.json"
+  _record "$s" 1700000002000000 1
+  _touch_ago 40 "$s/1700000002000000-1-telemetry.json"
+  _hook_record "$s" 1700000003000000 1
+  _touch_ago 40 "$s/1700000003000000-1-pre-bash.json"
+  _hook_record "$s" 1700000004000000 1
+  _touch_ago 20 "$s/1700000004000000-1-pre-bash.json"
+  _record "$s" 1900000000000000 1
+  _hook_record "$s" 1900000001000000 1
+}
+_kind_store
+_run_cli prune
+_assert_eq "retention: events keep 90 days, hook records 30" "1700000002000000 1700000004000000 1900000000000000 1900000001000000" \
+  "$(_stamps | paste -sd ' ' -)"
+_assert_contains "retention: prune names both windows" "hook records older than 30 days" "$CLI_OUT"
+_kind_store
+_run_cli prune --hook-days 10
+_assert_eq "retention: --hook-days sets the hook window" "1700000002000000 1900000000000000 1900000001000000" \
+  "$(_stamps | paste -sd ' ' -)"
+_kind_store
+AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS=0 _run_cli prune
+_assert_eq "retention: hook window 0 keeps hook records of any age" \
+  "1700000002000000 1700000003000000 1700000004000000 1900000000000000 1900000001000000" "$(_stamps | paste -sd ' ' -)"
+_kind_store
+_run_cli prune --days 0
+_assert_eq "retention: event window 0 still ages hook records" \
+  "1700000001000000 1700000002000000 1700000004000000 1900000000000000 1900000001000000" "$(_stamps | paste -sd ' ' -)"
+_run_cli prune --hook-days x
+_assert_eq "retention: an invalid --hook-days is a usage error" "2" "$CLI_EXIT"
+# A session idle 40 days is past the hook window but not the event window:
+# it keeps its directory and its events.
+_fresh_root
+idle="$SESSIONS/claude/idle"
+_record "$idle" 1700000001000000 1
+_hook_record "$idle" 1700000002000000 1
+_touch_ago 40 "$idle/1700000001000000-1-telemetry.json"
+_touch_ago 40 "$idle/1700000002000000-1-pre-bash.json"
+_touch_ago 40 "$idle"
+_run_cli prune
+_assert_eq "retention: a directory goes only once idle past both windows" "1700000001000000" "$(_stamps)"
+
+echo ""
+echo "=== tiered size cap ==="
+
+# Records old enough for the cap (stamps from 2023). MAX_MB=2 gives a
+# 2048 KiB cap and, at the default 25%, a 512 KiB hook share.
+_tier_store() {
+  # $1 hook records, $2 events, 64 KiB each, hook stamps first (oldest).
+  _fresh_root
+  local i
+  for i in $(seq 10 $((9 + $1))); do _hook_record "$SESSIONS/claude/s" "17000000${i}000000"; done
+  for i in $(seq 50 $((49 + $2))); do _record "$SESSIONS/claude/s" "17000000${i}000000"; done
+}
+# 16 hook records (1 MiB, 512 KiB over the share) and 24 events: the cap
+# takes hook records down to their share first, oldest first.
+_tier_store 16 24
+AGENTGUARD_TELEMETRY_MAX_MB=2 _run_cli prune --days 0 --hook-days 0
+read -r tier_e tier_h <<<"$(_kinds)"
+_assert_eq "tiers: hook records over their share go first" "true" \
+  "$([ "$tier_h" -le 8 ] && [ "$tier_h" -ge 7 ] && [ "$tier_e" -ge 22 ] && echo true || echo "false ($tier_e events, $tier_h hook records)")"
+_assert_eq "tiers: the oldest hook records were the ones deleted" "1700000018000000" "$(_stamps | head -n 1)"
+_assert_contains "tiers: prune reports the hook records" "of them hook records" "$CLI_OUT"
+# A share above 100% falls back to 25%.
+_tier_store 16 24
+AGENTGUARD_TELEMETRY_MAX_MB=2 AGENTGUARD_TELEMETRY_HOOK_MAX_PCT=500 _run_cli prune --days 0 --hook-days 0
+read -r tier_e tier_h <<<"$(_kinds)"
+_assert_eq "tiers: a share over 100% means 25%" "true" \
+  "$([ "$tier_h" -le 8 ] && [ "$tier_h" -ge 7 ] && echo true || echo "false ($tier_h hook records)")"
+# 4 hook records (256 KiB, within the share) and 32 events: only events go.
+_tier_store 4 32
+AGENTGUARD_TELEMETRY_MAX_MB=2 _run_cli prune --days 0 --hook-days 0
+read -r tier_e tier_h <<<"$(_kinds)"
+_assert_eq "tiers: hook records within their share are kept while events remain" "4" "$tier_h"
+_assert_eq "tiers: events went instead" "true" "$([ "$tier_e" -lt 32 ] && echo true || echo false)"
+# When no event may be taken (all from the last ten minutes), hook records
+# within their share go too.
+_fresh_root
+for i in 10 11 12 13; do _hook_record "$SESSIONS/claude/s" "17000000${i}000000"; done
+now_s=$(date +%s)
+for i in $(seq 10 41); do _record "$SESSIONS/claude/s" "$((now_s - 60))0000${i}"; done
+AGENTGUARD_TELEMETRY_MAX_MB=2 _run_cli prune --days 0 --hook-days 0
+_assert_eq "tiers: with no event to take, hook records within the share go" "32 0" "$(_kinds)"
+# With the cap off there is no share: every hook record is in the last
+# tier, behind every event. Exercised directly on the tier function, since
+# with the cap off only keep-free deletes, and its 1 GiB floor protects any
+# fixture-sized store.
+_tier_store 4 4
+tier_out=$(bash -c 'source "$1"; source "$2"
+  _agentguard_telemetry_free_tiers "$3" 128 9999999999999999 -1' _ \
+  "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$AGENTGUARD_TELEMETRY_DIR")
+_assert_eq "tiers: with no share, events go before any hook record" "2 4" "$(_kinds)"
+_assert_eq "tiers: the tier function reports hook records, events, KiB" "0 2 128" "$tier_out"
+# A 0% share puts every hook record ahead of events.
+_tier_store 4 32
+AGENTGUARD_TELEMETRY_MAX_MB=2 AGENTGUARD_TELEMETRY_HOOK_MAX_PCT=0 _run_cli prune --days 0 --hook-days 0
+read -r tier_e tier_h <<<"$(_kinds)"
+_assert_eq "tiers: a 0% share takes hook records first" "0" "$tier_h"
+_assert_eq "tiers: a 0% share then takes only the events still needed" "true" \
+  "$([ "$tier_e" -ge 30 ] && echo true || echo "false ($tier_e events)")"
+# Hook records over their share but from the last ten minutes are spared;
+# old events go instead.
+_fresh_root
+now_s=$(date +%s)
+for i in $(seq 10 25); do _hook_record "$SESSIONS/claude/s" "$((now_s - 60))0000${i}"; done
+for i in $(seq 50 73); do _record "$SESSIONS/claude/s" "17000000${i}000000"; done
+AGENTGUARD_TELEMETRY_MAX_MB=2 _run_cli prune --days 0 --hook-days 0
+read -r tier_e tier_h <<<"$(_kinds)"
+_assert_eq "tiers: young hook records over their share are spared" "16" "$tier_h"
+_assert_eq "tiers: old events go in their place" "true" \
+  "$([ "$tier_e" -lt 24 ] && echo true || echo "false ($tier_e events)")"
+# The size cap and keep-free in one pass: 16 hook records and 24 events
+# (2.5 MiB) under a 2 MiB cap, on a disk 768 KiB short of its target. The
+# cap brings hook records down to their share; keep-free then frees only
+# what the cap did not, from events, as hook records are within the share.
+_tier_store 16 24
+CLI_OUT=$(env -u XDG_STATE_HOME PATH="$DF_BIN:$PATH" DF_TOTAL=104857600 DF_AVAIL=$((5242880 - 768)) \
+  AGENTGUARD_TELEMETRY_MAX_MB=2 AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=5 \
+  "$TELEMETRY_CLI" prune --days 0 --hook-days 0 2>&1)
+read -r tier_e tier_h <<<"$(_kinds)"
+_assert_eq "tiers: cap then keep-free take hook records, then events" "true" \
+  "$([ "$tier_h" -ge 7 ] && [ "$tier_h" -le 8 ] && [ "$tier_e" -ge 19 ] && [ "$tier_e" -le 21 ] &&
+    echo true || echo "false ($tier_e events, $tier_h hook records)")"
+_assert_contains "tiers: both phases report" "keep-free deleted" "$CLI_OUT"
+
+echo ""
 echo "=== keep-free target, its 1 GiB minimum, and the store floor ==="
 
 # 24 x 64 KiB (1.5 MiB) under a 2 MiB cap, so only keep-free can delete;
@@ -402,6 +562,26 @@ _assert_eq "keep-free: a value over 50 falls back to 5%" "24" "$KF_LEFT"
 # A filesystem reporting no size gives no keep-free target at all.
 _keep_free_run 0 0 5
 _assert_eq "keep-free: a zero-size df answer turns it off" "24" "$KF_LEFT"
+# The store floor is half the cap but at most 1 GiB. A du stub reports a
+# 3 GiB store under a 4 GiB cap on a full disk: keep-free may free all but
+# 1 GiB (half the cap would keep 2 GiB). With the cap off the floor is 1 GiB.
+DU_BIN=$(_tmpdir)
+cat >"$DU_BIN/du" <<'SCRIPT'
+#!/bin/sh
+printf '%s\t%s\n' "$DU_KB" "$3"
+SCRIPT
+chmod +x "$DU_BIN/du"
+_fresh_root
+mkdir -p "$SESSIONS"
+_budget() {
+  env PATH="$DF_BIN:$DU_BIN:$PATH" DF_TOTAL=104857600 DF_AVAIL=0 DU_KB=3145728 \
+    AGENTGUARD_TELEMETRY_MAX_MB="$1" AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=5 \
+    bash -c 'source "$1"; source "$2"; _agentguard_telemetry_budget c k u "$3"; echo "$c $k $u"' _ \
+    "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$AGENTGUARD_TELEMETRY_DIR"
+}
+_assert_eq "store floor: at most 1 GiB under a large cap" "0 2097152 3145728" "$(_budget 4096)"
+_assert_eq "store floor: half a small cap" "2097152 2621440 3145728" "$(_budget 1024)"
+_assert_eq "store floor: 1 GiB with the cap off" "0 2097152 3145728" "$(_budget 0)"
 
 # Ages measured from now, in record-stamp form.
 NOW_S=$(date +%s)
@@ -893,7 +1073,7 @@ _assert_eq "du: exit 0" "0" "$CLI_EXIT"
 _assert_contains "du: names the root" "$AGENTGUARD_TELEMETRY_DIR" "$CLI_OUT"
 _assert_contains "du: per-agent row" "claude" "$CLI_OUT"
 _assert_contains "du: per-agent row (codex)" "codex" "$CLI_OUT"
-_assert_contains "du: total against the default cap" "total (cap 2.0 GiB)" "$CLI_OUT"
+_assert_contains "du: total against the default cap" "total (cap 8.0 GiB)" "$CLI_OUT"
 _assert_contains "du: filesystem and keep-free target" "filesystem: 50.0 GiB free of 100.0 GiB (keeps 5.0 GiB free)" "$CLI_OUT"
 AGENTGUARD_TELEMETRY_MAX_MB=0 _run_cli du
 _assert_contains "du: cap off" "no size cap" "$CLI_OUT"
