@@ -275,12 +275,17 @@ missed one, and the producer's push-race guard covers an early check).
   re-armed and then ended is left out of the labelled reminder (a command
   that also started checks may still get the general one once per prompt).
   A re-arm that a later merge or close of the same pull request ends is not
-  made at all, whatever joins the commands. When the status proves the
-  merge or close succeeded (the forget conditions above), nothing more
-  happens; otherwise (`gh pr ready 12 | tail -1; gh pr merge 12 --squash`,
-  where a refused merge would still exit 0) the dropped pull request gets
-  the one-shot `git pr-watch <url>` advice described below, once per
-  prompt. A create is not recorded only when the status proves the end:
+  made when the status proves the merge or close succeeded (the forget
+  conditions above). Otherwise (`gh pr ready 12 | tail -1; gh pr merge 12
+  --squash`, where a refused merge would still exit 0, or a runtime that
+  reports no status) it is not made only when it names one recorded, open
+  pull request (by URL, `-R` plus a number, or a bare number that matches
+  one key of the session, without `GH_REPO`); that pull request gets the
+  one-shot `git pr-watch <url>` advice described below, once per prompt,
+  even beside other checks the command started (none when the producer
+  already reports it ended, or for a repository without checks). A branch,
+  no argument, or an ambiguous number keeps the re-arm and its reminder. A
+  create is not recorded only when the status proves the end:
   `gh pr create && gh pr merge --squash` records nothing and reminds
   nothing, while `gh pr create; gh pr merge --squash` records as usual.
   "Ended" here means a `gh pr close`, or a `gh pr merge` with a merge

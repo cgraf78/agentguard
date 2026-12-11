@@ -543,35 +543,76 @@ for _case in \
 done
 
 # A re-arm that a later merge or close of the same pull request in the same
-# command line ends arms nothing: the agent just merged it. `;` and pipes
-# keep the merge from forgetting (its status is not every command's), so
-# these cases isolate the dropped re-arm.
+# command line ends arms nothing: the agent just merged it. With `&&` the
+# status proves the merge, so the re-arm simply goes. With `;` or a pipe a
+# refused merge would still exit 0, so only a re-arm naming one recorded
+# pull request goes (for a one-shot check, below); a branch, no argument,
+# or an ambiguous number keeps today's re-arm. Keys carry URL labels, as
+# real records do. Prints the keys re-armed, then forgotten ones.
+_ended_by() {
+  local key
+  _new_sid
+  _seed_key o_r_12 1000 o_r https://github.com/o/r/pull/12
+  _seed_key o_r_13 1000 o_r https://github.com/o/r/pull/13
+  _seed_key x_y_12 1000 x_y https://github.com/x/y/pull/12
+  _run "$POST_BASH" claude "$(_payload "$1")"
+  [ "$HOOK_EXIT" = 0 ] || printf 'hook-exit-%s ' "$HOOK_EXIT"
+  for key in o_r_12 o_r_13 x_y_12; do
+    if [ -f "$(_session_tool)/forgotten/$key" ]; then
+      printf 'forgot-%s ' "$key"
+    elif [ "$(_key_epoch "$key")" != 1000 ]; then
+      printf '%s ' "$key"
+    fi
+  done
+}
+_all='o_r_12 o_r_13 x_y_12 '
 for _case in \
+  "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash|forgot-o_r_12 " \
+  "gh pr ready && gh pr merge --rebase|" \
+  "gh pr ready feature/x && gh pr merge feature/x -s|" \
+  "gh pr ready 12 && gh pr merge 12 --squash|" \
+  "gh pr ready feat -R o/r && gh pr merge feat -R O/R --squash|" \
+  "gh pr ready 2>/dev/null && gh pr merge --squash 2>&1|" \
+  "gh pr ready > log && gh pr merge --squash > log|" \
   "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash|" \
-  "gh pr ready 12; gh pr merge 12 --squash|" \
   "gh pr ready https://github.com/o/r/pull/12; gh pr close 12|" \
   "gh pr ready 12 -R o/r; gh pr close https://github.com/O/R/pull/12|" \
   "gh pr reopen 12 -R o/r; gh pr close 12 -R o/r|" \
-  "gh pr ready; gh pr merge --rebase|" \
-  "gh pr ready feature/x; gh pr merge feature/x -s|" \
+  "gh pr ready 13; gh pr merge 13 --squash|" \
+  "gh pr ready 12; gh pr merge 12 --squash|o_r_12 x_y_12 " \
+  "gh pr ready; gh pr merge --rebase|$_all" \
+  "gh pr ready feature/x; gh pr merge feature/x -s|$_all" \
   "gh pr ready 12 -R o/r; gh pr merge 13 -R o/r --squash|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr merge 12 -R x/y --squash|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --auto --squash|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash --help|o_r_12 " \
-  "gh pr merge 12 -R o/r --squash; gh pr ready 12 -R o/r|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr ready 13 -R o/r; gh pr merge 12 -R o/r --squash|o_r_13 " \
-  "gh pr ready feature/x; gh pr merge feature/y --squash|o_r_12 o_r_13 x_y_12 " \
-  "gh pr ready feat -R o/r; gh pr merge feat -R x/y --squash|o_r_12 o_r_13 x_y_12 " \
-  "gh pr ready feat -R o/r; gh pr merge feat -R O/R --squash|" \
-  "gh pr ready 2>/dev/null; gh pr merge --squash 2>&1|" \
-  "gh pr ready > log; gh pr merge --squash > log|"; do
+  "gh pr ready 12 -R o/r && gh pr merge 12 -R x/y --squash|o_r_12 forgot-x_y_12 " \
+  "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --auto --squash|o_r_12 " \
+  "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r|o_r_12 " \
+  "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash --help|o_r_12 " \
+  "gh pr merge 12 -R o/r --squash && gh pr ready 12 -R o/r|o_r_12 " \
+  "gh pr ready 12 -R o/r && gh pr ready 13 -R o/r && gh pr merge 12 -R o/r --squash|forgot-o_r_12 o_r_13 " \
+  "gh pr ready feature/x && gh pr merge feature/y --squash|$_all" \
+  "gh pr ready feat -R o/r && gh pr merge feat -R x/y --squash|$_all" \
+  "gh pr merge -b'a ->' 12 -R o/r --squash|forgot-o_r_12 "; do
   _cmd="${_case%%|*}"
-  _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_rearmed_by "$_cmd")"
+  _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_ended_by "$_cmd")"
 done
 # The command that armed a block in the field: pipes and `;`, with --repo.
-_assert_eq "ready | tail; merge | tail: re-arms nothing" "" "$(_rearmed_by \
-  "cd /tmp && gh pr ready 12 --repo o/r 2>&1 | tail -1; gh pr merge 12 --repo o/r --squash --match-head-commit abc 2>&1 | tail -2")"
+_field_cmd="cd /tmp && gh pr ready 12 --repo o/r 2>&1 | tail -1; gh pr merge 12 --repo o/r --squash --match-head-commit abc 2>&1 | tail -2"
+_assert_eq "field shape: ready | tail; merge | tail re-arms nothing" "" "$(_ended_by "$_field_cmd")"
+_ended_by "$_field_cmd" >/dev/null
+_assert_contains "field shape: asks for a one-shot check" \
+  "git pr-watch https://github.com/o/r/pull/12" "$(_context)"
+# GH_REPO lowers a bare number to unresolvable, so the re-arm stays.
+_assert_eq "GH_REPO: a bare-number re-arm stays" "o_r_13 " "$(_ended_by "GH_REPO=o/r gh pr ready 13; gh pr merge 13 --squash")"
+# Another command that started checks keeps its reminder, and the dropped
+# pull request still gets its one-shot check.
+_ended_by "gh pr ready 12 -R o/r | cat; gh pr merge 12 -R o/r --squash; gh pr ready 13 -R o/r" >/dev/null
+_assert_contains "dropped beside another start: the other is named" "started checks on https://github.com/o/r/pull/13" "$(_context)"
+_assert_contains "dropped beside another start: the dropped one gets its check" \
+  "git pr-watch https://github.com/o/r/pull/12" "$(_context)"
+# Nothing recorded yet: the general reminder, as before.
+_new_sid
+_run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r | tail -1; gh pr merge 12 -R o/r --squash")"
+_assert_contains "nothing recorded: the general reminder stays" "PR checks gate" "$(_context)"
 # When the status cannot prove the merge succeeded (a refused merge behind
 # `| tail` still exits 0), the dropped re-arm asks for a one-shot check of
 # the pull request's final state instead of silently leaving fresh checks
@@ -614,6 +655,10 @@ for _case in \
   "gh pr merge --squash && gh pr create --fill|$URL|owner_repo_12" \
   "gh pr create --fill --head other && gh pr merge --squash|$URL|owner_repo_12" \
   "gh pr create --fill -H other && gh pr merge --squash|$URL|owner_repo_12" \
+  "gh pr create --fill -dH other && gh pr merge --squash|$URL|owner_repo_12" \
+  "gh pr create --fill --head=other && gh pr merge --squash|$URL|owner_repo_12" \
+  "gh pr create --fill && gh pr merge -R x/y --squash|$URL|owner_repo_12" \
+  "gh pr create --fill && gh pr merge -R owner/repo --squash|$URL|" \
   "git pr-submit && gh pr merge --squash|$_two_urls|owner_repo_12 owner_repo_13" \
   "git pr-submit && gh pr merge 13 --squash|$_two_urls|owner_repo_12"; do
   _cmd="${_case%%|*}"
@@ -1633,6 +1678,13 @@ _seed_key x_y_5 1000 x_y
 _unchecked_case "o/r" "gh pr ready" "" >/dev/null
 _assert_eq "bare ready: the unchecked key stays" 1000 "$(_key_epoch o_r_12)"
 _assert_eq "bare ready: the checked key re-arms" moved "$(_epoch_moved x_y_5)"
+# A re-arm dropped behind an unproven merge in an unchecked repository gets
+# no one-shot check either: there is nothing to confirm.
+_new_sid
+_seed_key o_r_12 1000 o_r https://github.com/o/r/pull/12
+_unchecked_case "o/r" "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash" "" >/dev/null
+_assert_eq "unchecked unproven merge: not re-armed" 1000 "$(_key_epoch o_r_12)"
+_assert_not_contains "unchecked unproven merge: no one-shot check" "git pr-watch" "$(_context)"
 # A newline-separated list works too.
 _new_sid
 _assert_eq "unchecked: newline-separated entries" "|quiet" \
