@@ -10,6 +10,8 @@ per session, readable with `jq`, `rg`, or the `agentguard-telemetry` command.
 ```text
 ${XDG_STATE_HOME:-~/.local/state}/agentguard/telemetry/
 └── sessions/
+    ├── .maintain.stamp             time of the last automatic maintenance pass
+    ├── .maintain.lock/             present while a maintenance pass runs
     └── <agent>/                    claude, codex, gemini, grok, muse, opencode, agent
         └── <session-key>/          the runtime's own session id (see below)
             ├── <epoch-us>-<pid>-telemetry.json   full event payload
@@ -64,6 +66,7 @@ agentguard-telemetry show 8a15fead          # a session by unique key prefix
 agentguard-telemetry show current           # the session running this command (*)
 agentguard-telemetry show <key> --json | jq # raw records (JSONL)
 agentguard-telemetry show all --json        # every session, for cross-session audits
+agentguard-telemetry du                     # disk use per agent, against the size cap
 ```
 
 (*) `current` collects the session ids visible to the calling shell, the same
@@ -112,10 +115,11 @@ agentguard-telemetry show "$s" --json |
   jq -r 'select(.kind=="event" and .event=="PreToolUse")
     | "\(.ts) \(.tool_name) \(.payload.tool_input | tostring | .[:120])"'
 
-# The output of a specific tool call
+# The output of a specific tool call (payload_trimmed lists any string kept
+# as head and tail only; see Size limits)
 agentguard-telemetry show "$s" --json |
   jq 'select(.kind=="event" and .event=="PostToolUse" and .tool_use_id=="toolu_...")
-    | .payload.tool_response'
+    | {output: .payload.tool_response, trimmed: .payload_trimmed}'
 
 # Every permission prompt AgentGuard answered (AGENTGUARD_PERMISSION_REQUEST_ALLOW).
 # The PermissionRequest event record next to each one holds the command.
@@ -186,8 +190,9 @@ normal finish path.
 | `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
 | `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
 | `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 UTF-8 bytes on a character boundary (bytes that are not UTF-8 count as U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. The byte budget goes to that kept error first, then the last line, then the rest newest first, so long earlier output is trimmed before an error is. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
-| `payload` | event | The raw host payload (parsed JSON, or `{"unparsed": "..."}`). |
-| `payload_truncated_chars` | event | Original payload length when truncated. |
+| `payload` | event | The host payload (parsed JSON, or `{"unparsed": "..."}`), with oversized tool output, tool input, and prompt strings trimmed (see [Size limits](#size-limits)). |
+| `payload_trimmed` | event | One `{path, chars}` entry per trimmed tool output, tool input, or prompt string: its path within `payload` (a jq path array, usable with `getpath`) and its original length in characters. If the payload was then also cut to a prefix, the paths describe the parsed payload that prefix came from. |
+| `payload_truncated_chars` | event | Original payload length when the payload was cut to a prefix. |
 
 Empty and null fields are omitted, except that an `event` record always has
 `payload` (null when the host sent none). Additive fields do not change the schema
@@ -245,16 +250,89 @@ agentguard-telemetry show all --json |
 | --- | --- | --- |
 | `AGENTGUARD_TELEMETRY` | `1` | `0`, `false`, `no`, or `off` disables recording. Lifecycle tracking and attention handling continue. |
 | `AGENTGUARD_TELEMETRY_DIR` | XDG state path above | Absolute root override. Hooks ignore a relative value; the CLI rejects it (exit 2) rather than reading or pruning the default root. |
-| `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Sessions idle longer are deleted; `0` keeps everything. |
-| `AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS` | `8388608` | Larger payloads keep a prefix and record their length. |
+| `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Records older than this are deleted, one by one, even inside a session that is still active; `0` keeps records of any age. |
+| `AGENTGUARD_TELEMETRY_MAX_MB` | `2048` | Size cap for the store in MiB of disk use; above it, the oldest records are deleted first. `0` turns the cap off. |
+| `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` | `5` | Also delete records older than a day while the filesystem holding the store has less free space than this percentage of its size (and at least 1 GiB), but never below half of `MAX_MB` (1 GiB when the cap is off). `0` turns it off; values above 50 fall back to the default. |
+| `AGENTGUARD_TELEMETRY_MAX_FIELD_KB` | `64` | Tool output, tool input, and prompt strings longer than this many KiB are trimmed when the record is written. The cap counts characters, not bytes (64 means 65536 characters). `0` keeps them whole. |
+| `AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS` | `1048576` | Payloads still longer after trimming keep a prefix and record their length. `0` keeps no payload at all, only its length. |
 
-These are read from the hook process environment, which agents inherit from
-the shell that launched them. Exporting one inside an agent's tool shell does
-not reach hooks.
+Values must be plain digits, at most 15 of them; anything else falls back to
+the default. These are read from the hook process environment, which agents
+inherit from the shell that launched them. Exporting one inside an agent's
+tool shell does not reach hooks.
 
-Retention runs in the background when a session starts, and on demand with
-`agentguard-telemetry prune [--days N]`. A session's age is its last activity,
-not its start.
+## Size limits
+
+The store is bounded the way a journald journal is: by age, by total size,
+and by free space on its filesystem, deleting the oldest records first.
+
+- **Trimming at write time.** Under the event payload's tool output
+  (`tool_response`/`toolResponse`, `tool_result`/`toolResult`,
+  `tool_output`/`toolOutput`), tool input (`tool_input`/`toolInput`), and
+  prompt (`prompt`, `userPrompt`) keys, every string longer than `AGENTGUARD_TELEMETRY_MAX_FIELD_KB` keeps its
+  first three quarters and last quarter of that size (48 KiB and 16 KiB by
+  default), joined directly. The record lists each one in `payload_trimmed`,
+  so a reader can tell a trimmed string from a complete one. A few large
+  tool outputs hold most of a store's bytes, and their start and end usually
+  show what happened; trimming inputs and prompts too keeps a large `Write`
+  or prompt a parseable record under the payload backstop. Other payload
+  keys and guard records are never trimmed.
+- **Payload backstop.** A payload still longer than
+  `AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS` after trimming keeps a prefix of
+  its JSON text as `payload.unparsed` and records the original length in
+  `payload_truncated_chars`. Payloads above 8 MiB (or the payload cap, when
+  that is larger) are cut to that prefix before any parsing, which bounds the
+  recorder's work. A payload cap of `0` keeps no payload, only its length.
+- **Retention.** Records older than `AGENTGUARD_TELEMETRY_RETENTION_DAYS`
+  (by file modification time) are deleted, and so are session directories
+  idle that long. A long-running session does not keep its old records
+  alive.
+- **Size cap.** While the store uses more than
+  `AGENTGUARD_TELEMETRY_MAX_MB`, the oldest records across all sessions are
+  deleted until it fits. Age comes from the timestamp in each record's
+  filename. Usage is allocated disk blocks, as `du` reports, not file
+  length: small records on a filesystem with 4 KiB blocks use several times
+  their size. Records younger than 10 minutes are never deleted (their
+  session may still be writing), so a pass stops once only those, or
+  non-record files, are left; temp files of records being written never
+  match. Empty session directories are removed once untouched for 10
+  minutes (a resuming session may have just created one), so a directory a
+  pass empties goes on a later pass. Each root is capped
+  on its own: when hooks and the CLI see different `XDG_STATE_HOME` and
+  `~/.local/state` roots, each holds up to the cap.
+- **Keep-free.** While the filesystem holding the store has less free space
+  than `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` of its size (and at least
+  1 GiB), records older than a day are deleted too, oldest first, but
+  keep-free never shrinks the store below half the size cap (1 GiB by
+  default, or 1 GiB with the cap off). A disk filled by something else
+  therefore costs older history, never the sessions in use or the whole
+  trail; deleting all of it would barely help, and on filesystems with
+  snapshots deleting files may free nothing. Keep-free is skipped when
+  `df` gives no answer or reports a zero-size filesystem.
+
+Retention, the size cap, and keep-free run together as one maintenance
+pass. A session start launches it in the background at low CPU and I/O
+priority (`renice`, plus `ionice -c 3` where available), at most once an
+hour: the stamp file `sessions/.maintain.stamp` is written when an
+automatic pass finishes, so a killed pass is retried at the next session
+start. No hook ever walks the store on its own time. A lock directory,
+`sessions/.maintain.lock`, keeps two passes from running at once; a lock
+whose holder has exited, or that is more than an hour old or dated in the
+future, is taken over (a future-dated stamp likewise counts as due). The
+stamp and lock are only used when the root and `sessions` are real
+directories the user owns, the root is not `$HOME`, and the stamp is a
+regular file. `agentguard-telemetry prune [--days N]` runs a pass on demand
+and says which phase deleted what; it exits 1 if another pass holds the
+lock, the lock or stamp path is unusable, or the root is refused.
+`agentguard-telemetry du` shows disk use per agent against the cap and the
+keep-free target.
+
+**Upgrading an existing store:** the first session start after upgrading to
+a version with the size cap deletes the oldest records of a store above
+2 GiB until it fits, even with `AGENTGUARD_TELEMETRY_RETENTION_DAYS=0`.
+Raise `AGENTGUARD_TELEMETRY_MAX_MB` (or set it to `0`, together with
+`AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=0`, to keep everything) beforehand, or
+copy the store elsewhere, to keep more history.
 
 ## Privacy
 
@@ -264,6 +342,9 @@ command output that may hold secrets. Directories AgentGuard creates are
 symlinked `sessions`, agent, or session directory, or into one owned by
 another user, and temp files are opened exclusively. Records never leave the machine. Treat the tree
 like shell history: do not commit, sync, or share it without review.
+Trimming large tool output keeps less of it on disk, but it is not
+redaction: the kept head and tail, and every tool input, can still hold
+secrets.
 
 The trail records what an agent did; it is not tamper-proof against that
 agent. Records are ordinary files owned by the user the agent runs as, so an

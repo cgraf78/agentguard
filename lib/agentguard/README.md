@@ -32,10 +32,16 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `AGENTGUARD_CMD_LINE1`, `AGENTGUARD_EDIT_FILES`, and
   `AGENTGUARD_EDIT_FILE` after the matching parser helper runs.
 - `telemetry.sh` owns the audit-telemetry storage contract (root resolution,
-  retention, clock). `hook-helpers.sh` sources it and installs an `EXIT` trap
+  knobs, clock). `hook-helpers.sh` sources it and installs an `EXIT` trap
   in every `agent-hook-*` executable that writes one record per invocation;
-  `agentguard-telemetry` sources it alone to read records. The layout and
-  schema are documented in `docs/telemetry.md`.
+  `agentguard-telemetry` sources it to read records. `telemetry-store.sh`
+  keeps the store bounded (retention, size cap, keep-free, maintenance lock);
+  only `agentguard-telemetry` and `agent-hook-telemetry`'s SessionStart
+  background job source it, so hooks never parse it on their hot path.
+  `telemetry-trim.jq` holds the size bounds (field trim and payload cap) the
+  record writer applies to a large event record; the writer reads it only
+  for such a record. The layout and schema are documented in
+  `docs/telemetry.md`.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,

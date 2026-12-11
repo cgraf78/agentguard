@@ -134,6 +134,37 @@ _assert_eq "jq: codex exec program costs the parse and the name check only" "2" 
 count=$(AGENTGUARD_NAME=claude _parse_jq_calls '{"tool_name":"exec","tool_input":{"command":"ls"}}')
 _assert_eq "jq: another runtime's exec call costs exactly one jq" "1" "$count"
 
+# jq compiles every builtin a program names on each run (about 3 ms for the
+# trim and payload-cap logic), so only payloads long enough to need them may
+# get that stage; every other record runs the plain record program, with no
+# trim logic in it at all. Mock jq logs which program each record used.
+_mock_bounds_dir=$(_tmpdir)
+cat >"$_mock_bounds_dir/jq" <<SCRIPT
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    *'def trim_record('*) echo full >>"$_mock_bounds_dir/log" ;;
+    *'def nonempty:'*'path('*) echo leaked >>"$_mock_bounds_dir/log" ;;
+    *'def nonempty:'*) echo plain >>"$_mock_bounds_dir/log" ;;
+  esac
+done
+exec "$_real_jq" "\$@"
+SCRIPT
+chmod +x "$_mock_bounds_dir/jq"
+_record_bounds() {
+  # $1: hook, $2: payload. Prints the program the record used.
+  : >"$_mock_bounds_dir/log"
+  PATH="$_mock_bounds_dir:$PATH" _run_hook "$1" "$2"
+  paste -sd ' ' - <"$_mock_bounds_dir/log"
+}
+_big_output=$(jq -cn '{hook_event_name:"PostToolUse",tool_response:{stdout:("x" * 70000)}}')
+_assert_eq "jq: small event record skips the trim program" "plain" \
+  "$(_record_bounds "$BIN_DIR/agent-hook-telemetry" '{"hook_event_name":"PostToolUse","tool_response":{"stdout":"ok"}}')"
+_assert_eq "jq: oversized event record gets the trim program" "full" \
+  "$(_record_bounds "$BIN_DIR/agent-hook-telemetry" "$_big_output")"
+_assert_eq "jq: hook records never get the trim program" "plain" \
+  "$(_record_bounds "$BIN_DIR/agent-hook-post-bash" "$_big_output")"
+
 echo "=== perf-regression: refresh skipped without session fields ==="
 
 _refresh_jq_calls() {

@@ -108,6 +108,10 @@ _assert_eq "invalid json: raw text kept" "not json {" "$(_records | jq -r .paylo
 
 # A payload above Linux's 128 KiB single-argument limit must still be recorded
 # intact: the recorder passes it through stdin, never argv or the environment.
+# These transport cases (through the stalled-producer ones) turn the per-field
+# trim off so a lost byte shows up as a length mismatch; trimming has its own
+# cases in agent-hook-telemetry-store-test.
+export AGENTGUARD_TELEMETRY_MAX_FIELD_KB=0
 _fresh_root
 big_payload=$(head -c 300000 /dev/zero | tr '\0' 'x' |
   jq -Rsc '{session_id:"s",hook_event_name:"PostToolUse",tool_name:"Bash",tool_response:{stdout:.}}')
@@ -299,6 +303,7 @@ _fresh_root
 _assert_eq "stalled producer (fractional timeout): one record" "1" "$(_record_count)"
 _assert_eq "stalled producer (fractional timeout): full payload recorded" "300000" \
   "$(_records | jq -r '.payload.tool_response.stdout | length')"
+unset AGENTGUARD_TELEMETRY_MAX_FIELD_KB
 
 # ---------------------------------------------------------------------------
 echo ""
@@ -314,8 +319,11 @@ _assert_eq "prune: exit 0" "0" "$CLI_EXIT"
 _assert_eq "prune: idle session removed" "false" "$([ -d "$old" ] && echo true || echo false)"
 _assert_eq "prune: active session kept" "true" "$([ -d "$new" ] && echo true || echo false)"
 
+# Retention 0 keeps old records. (An empty session directory holds nothing
+# to keep; the store sweep removes those once idle.)
 mkdir -p "$old"
-touch -t 202001010000 "$old"
+printf '{}\n' >"$old/1577836800000000-1-telemetry.json"
+touch -t 202001010000 "$old/1577836800000000-1-telemetry.json" "$old"
 _run_cli prune --days 0
 _assert_eq "prune 0: keeps everything" "true" "$([ -d "$old" ] && echo true || echo false)"
 _run_cli prune --days abc
