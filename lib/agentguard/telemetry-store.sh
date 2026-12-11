@@ -285,13 +285,17 @@ _agentguard_telemetry_free_tiers() {
           END { printf "\t\t%d\t%d\t%d\n", hook_kb, old["hook"], old["event"] }' |
         LC_ALL=C sort -t $'\t' -k1,1 2>/dev/null |
         LC_ALL=C awk -F '\t' -v need="$2" -v share="$4" '
-          function min(a, b) { return a < b ? a : b }
+          # Every value is forced to a number: busybox awk passes a field
+          # through a function as a string, and comparing a number with a
+          # string compares text ("256" < "1536" is false).
+          function min(a, b) { a += 0; b += 0; return a < b ? a : b }
           NR == 1 {
             # Totals: $3 hook usage, $4 old hook records, $5 old events.
+            need += 0; share += 0; used = $3 + 0; old_h = $4 + 0; old_e = $5 + 0
             t1 = 0
-            if (share >= 0 && $3 > share + 0) t1 = min(min($3 - share, need), $4)
-            t2 = min(need - t1, $5)
-            hook_need = t1 + min(need - t1 - t2, $4 - t1)
+            if (share >= 0 && used > share) t1 = min(min(used - share, need), old_h)
+            t2 = min(need - t1, old_e)
+            hook_need = t1 + min(need - t1 - t2, old_h - t1)
             event_need = t2
             next
           }
