@@ -167,8 +167,8 @@ _utf8_roundtrip_case "$UTF8_4" 4 4096
 _utf8_roundtrip_case "$UTF8_4" 4 8192
 _utf8_roundtrip_case "$UTF8_4" 4 65536
 
-# Invalid UTF-8 still yields a record: each invalid byte becomes U+FFFD, as
-# jq always did, and the text around it stays intact.
+# Invalid UTF-8 still yields a record: invalid sequences become U+FFFD, as
+# jq always did, and the text around them stays intact.
 _fresh_root
 printf -v pad '%*s' 4090 ''
 invalid_content="${pad// /a}"$'\xff\xfe'"${pad// /b}"$'\xff'
@@ -804,6 +804,31 @@ if [ "$_pre_bash_major" -gt 4 ] || { [ "$_pre_bash_major" -eq 4 ] && [ "$_pre_ba
     "$([ "${wide_bytes:-0}" -le 1024 ] && [ "${wide_bytes:-0}" -ge 1021 ] && echo true || echo "false ($wide_bytes)")"
   _assert_eq "error_tail: multibyte cut leaves no replacement character" "false" \
     "$(jq '.error_tail | contains("�")' <<<"$rec")"
+
+  # An extension can leave `set -e` on. The EXIT trap's record subshell can
+  # then fail (telemetry off, or the error-tail read reaching end of file)
+  # without ending the trap before it exits with the verdict.
+  printf '%s\n' 'set -e' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  AGENTGUARD_TELEMETRY=0 _run_hook "$err_home/bin/agent-hook-pre-bash" \
+    '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
+  _assert_eq "errexit extension: telemetry off keeps the block" "2" "$HOOK_EXIT"
+  printf '%s\n' 'echo boom >&2' 'set -e' 'false' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_eq "errexit extension: internal failure still blocks" "2" "$HOOK_EXIT"
+  _assert_eq "errexit extension: record keeps its error_tail" "boom" "$(jq -r .error_tail <<<"$rec")"
+
+  # The error-tail stage is read from its own file; without it the record is
+  # still written, just without error_tail.
+  rm -f "$err_home/lib/agentguard/telemetry-error-tail.jq"
+  printf '%s\n' 'echo "$agentguard_error_tail_unset_variable"' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_eq "error_tail file missing: record still written" "blocked" "$(jq -r .outcome <<<"$rec")"
+  _assert_eq "error_tail file missing: no error_tail" "false" "$(jq 'has("error_tail")' <<<"$rec")"
 
   # A deliberate block is not an internal error.
   _fresh_root

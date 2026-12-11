@@ -253,14 +253,21 @@ _hook_exit() {
       [ -n "$_HOOK_EMITTED" ] || printf '{}\n'
     fi
   fi
+  # `|| :` keeps a subshell's failure from ending this trap early: an
+  # extension can leave `set -e` on, and errexit would then exit with the
+  # subshell's status instead of the verdict (it also turns errexit off
+  # inside the subshell).
   if [ -n "$_HOOK_STOP_PENDING" ]; then
     # A Stop that died before settling (a crashed, exiting, or signalled
     # extension) still ends the turn unless _hook_finish emitted a block.
     # Subshell for the same reason as telemetry: never replace the status.
-    (_hook_stop_settle_exit) >/dev/null 2>&1
+    (_hook_stop_settle_exit) >/dev/null 2>&1 || :
   fi
-  if declare -F _hook_telemetry_exit >/dev/null; then
-    (_hook_telemetry_exit "$status") 2>/dev/null
+  # The enabled check runs here, a builtin test, so telemetry off forks no
+  # subshell; its stderr is dropped, like the subshell's, should telemetry.sh
+  # never have loaded.
+  if declare -F _hook_load_record >/dev/null && _agentguard_telemetry_enabled 2>/dev/null; then
+    (_hook_load_record && _hook_telemetry_exit "$status") 2>/dev/null || :
   fi
   exit "$status"
 }
@@ -2761,11 +2768,14 @@ _hook_fits_environment() {
 # reads every value in the stream, so a second one could carry a command past
 # a skip decided by the first.
 _hook_codex_code_mode_call() {
-  [[ "${_HOOK_INPUT:-}" == *'exec"'* ]] || return 1
-  [[ "$_HOOK_INPUT" == *write_stdin* ]] && return 1
   local _cm_agent _cm_tool
+  # The agent first: the substring tests walk the whole payload (about 30M
+  # instructions for 200 KB), while the agent answer is cached and every hook
+  # resolves it anyway.
   _hook_agent_name _cm_agent
   [ "$_cm_agent" = codex ] || return 1
+  [[ "${_HOOK_INPUT:-}" == *'exec"'* ]] || return 1
+  [[ "$_HOOK_INPUT" == *write_stdin* ]] && return 1
   _cm_tool=$(printf '%s' "$_HOOK_INPUT" |
     jq -rs 'select(length == 1) | .[0].tool_name? | strings' 2>/dev/null) || return 1
   case "$_cm_tool" in
@@ -3303,40 +3313,78 @@ _hook_hm_read_input() {
   _hook_read_input || return 0
 }
 
-_hook_hm_project_hint_is_home() {
-  local hint="${1%/}" home="${HOME:-}"
-  home="${home%/}"
-  [ -n "$home" ] && [ "$hint" = "$home" ]
+# --- Lazy modules ---
+#
+# hook-hive-memory.sh, hook-timeout.sh, and hook-record.sh hold code most hook
+# calls never run: Bash parses a whole file on every source, so it stays out
+# of this one. Each module sets its ready variable on its last line, so a
+# partial source (a syntax error, a file cut short mid-update) counts as not
+# loaded. A load is recorded in a flag reset each time this file is sourced,
+# not by testing for a module function: sourcing this file again, or a
+# function imported from the environment, cannot make a load look done.
+#
+# Load sibling module $2 unless the flag variable named by $1 is set; the
+# module must set the variable named by $3.
+_hook_load_module() {
+  [ -z "${!1}" ] || return 0
+  printf -v "$3" '%s' ''
+  # shellcheck disable=SC1090 # $2 is one of the fixed sibling modules above.
+  source "$_AGENTGUARD_LIB_DIR/$2" || return 1
+  [ -n "${!3}" ] || return 1
+  printf -v "$1" '%s' 1
 }
 
-_hook_hm_project_hint() {
-  _hook_hm_read_input
-  if [ -n "${_HOOK_INPUT+x}" ]; then
-    local hint
-    hint=$(printf '%s' "$_HOOK_INPUT" | jq -r '
-      [
-        .tool_input.file_path?,
-        .tool_input.path?,
-        .tool_input.cwd?,
-        .toolInput.file_path?,
-        .toolInput.path?,
-        .toolInput.cwd?,
-        .cwd?,
-        .workspaceRoot?,
-        .workspace.current_dir?,
-        .project_dir?
-      ] | map(select(type == "string" and . != "")) | .[0] // empty
-    ' 2>/dev/null)
-    [ -n "$hint" ] && {
-      _hook_hm_project_hint_is_home "$hint" && return 0
-      printf '%s\n' "$hint"
-      return 0
-    }
+# Body of a stub: load through loader $1, then call function $2 (with the
+# remaining arguments), which the load defined over the stub. A module that
+# loaded without defining $2 leaves the stub in place; its second entry stops
+# here instead of recursing until Bash crashes (a crash is a non-blocking
+# exit, so a guard hook would let the call run unguarded). Either failure,
+# an unloadable module or a missing function, is reported exactly as Bash
+# reports a missing private helper, which guard hooks already block on
+# (_hook_bash_error_is_internal), even from inside a `$(...)`.
+_hook_lazy_call() {
+  local _lazy_loader="$1" _lazy_fn="$2"
+  shift 2
+  if [ "${_HOOK_LAZY_CALL-}" = "$_lazy_fn" ] || ! "$_lazy_loader"; then
+    printf '%s: line %s: %s: command not found\n' "${BASH_SOURCE[0]}" "$LINENO" "$_lazy_fn" >&2
+    return 127
   fi
-  local cwd
-  cwd=$(pwd) || return 0
-  _hook_hm_project_hint_is_home "$cwd" && return 0
-  printf '%s\n' "$cwd"
+  local _HOOK_LAZY_CALL="$_lazy_fn"
+  "$_lazy_fn" "$@"
+}
+
+# The exchange with `hm` and delivery tracking live in hook-hive-memory.sh,
+# sourced on first use (see its header). Each entry point below loads it and
+# calls again; loading defines the real function under the same name. An
+# event only reaches the exchange once Hive Memory is available, and delivery
+# state exists only once the module tracked something, so the finish-time
+# helpers load it only then.
+_HOOK_HM_LOADED=''
+_hook_load_hive_memory() {
+  _hook_load_module _HOOK_HM_LOADED hook-hive-memory.sh _HOOK_HM_MODULE_READY
+}
+_hook_hm_event() {
+  # 125 until hm actually ran: a context reset that could not reach `hm` must
+  # not count as recorded.
+  _HOOK_HM_LAST_RC=125
+  _hook_hm_available || return 0
+  # One `hm` phase for the whole exchange (temp file, project hint, the
+  # timeout-guarded call, applying its response): that is the cost a memory
+  # backend adds to the hook.
+  _hook_timed hm _hook_hm_exchange "$@"
+}
+_hook_hm_exchange() { _hook_lazy_call _hook_load_hive_memory _hook_hm_exchange "$@"; }
+_hook_hm_project_hint() { _hook_lazy_call _hook_load_hive_memory _hook_hm_project_hint; }
+_hook_hm_session_start() { _hook_lazy_call _hook_load_hive_memory _hook_hm_session_start; }
+_hook_hm_prompt_submit() { _hook_lazy_call _hook_load_hive_memory _hook_hm_prompt_submit; }
+_hook_hm_context_reset() { _hook_lazy_call _hook_load_hive_memory _hook_hm_context_reset; }
+_hook_hm_finalize_delivery() {
+  [ -n "$_HOOK_HM_TRACKED" ] || return 0
+  _hook_lazy_call _hook_load_hive_memory _hook_hm_finalize_delivery
+}
+_hook_hm_undelivered() {
+  [ -n "$_HOOK_HM_TRACKED" ] || return 0
+  _hook_lazy_call _hook_load_hive_memory _hook_hm_undelivered
 }
 
 _hook_hm_prompt_text() {
@@ -3440,807 +3488,13 @@ _hook_tool_status_known() {
   printf -v "$1" '%s' "$_sk_status"
 }
 
-_hook_hm_apply_response() {
-  local response="$1"
-  local warning action kind body
-
-  while IFS= read -r warning; do
-    [ -n "$warning" ] || continue
-    _hook_warn "Hive Memory: $warning"
-  done < <(printf '%s' "$response" | jq -r '.warnings[]? // empty' 2>/dev/null)
-
-  while IFS= read -r action; do
-    [ -n "$action" ] || continue
-    kind=$(printf '%s' "$action" | jq -r '.kind // empty' 2>/dev/null)
-    body=$(printf '%s' "$action" | jq -r '.body // empty' 2>/dev/null)
-    [ -n "$body" ] || continue
-    case "$kind" in
-      inject_context)
-        _HOOK_HM_CONTEXT_EMITTED=1
-        if [ -n "$_HOOK_HM_TRACKED" ]; then
-          # Remember exactly where the memory context lands so _hook_finish
-          # can drop it again if the final output would exceed the host limit.
-          _HOOK_HM_CTX_PREFIX="$_HOOK_CTX"
-          _HOOK_HM_CTX_BODY="$body"
-        fi
-        _hook_context "$body"
-        ;;
-      remind)
-        _hook_remind "$body"
-        ;;
-      *)
-        _hook_warn "Hive Memory returned unknown hook action: $kind"
-        ;;
-    esac
-  done < <(printf '%s' "$response" | jq -c '.actions[]?' 2>/dev/null)
+# _hook_timeout_prefix lives in hook-timeout.sh, sourced on first use (see its
+# header); loading defines the real function under this name.
+_HOOK_TIMEOUT_LOADED=''
+_hook_load_timeout() {
+  _hook_load_module _HOOK_TIMEOUT_LOADED hook-timeout.sh _HOOK_TIMEOUT_MODULE_READY
 }
-
-_hook_hm_warn_once() {
-  local key="$1" message="$2"
-  # Hook failures should be visible, but not repeated after every tool call in
-  # a long-lived session if a sync mount or config is temporarily unavailable.
-  _hook_once_per_session "hm-warn-$key" && _hook_warn "$message"
-}
-
-# Inline `bash -c` script backing _hook_timeout_prefix's fallback when
-# neither a GNU-compatible `timeout` nor `gtimeout` is on PATH. That includes
-# stock macOS (no coreutils) and BusyBox: BusyBox reports a timed-out child as
-# status 143 instead of GNU's 124, so callers cannot distinguish the timeout
-# from an independently SIGTERM-terminated command. Takes the budget in
-# seconds as $1 and the guarded command as the rest. A one-shot sleep measures
-# wall time independently of scheduler delays; its watchdog signals this
-# wrapper, which TERMs then KILLs the child and exits 124 to match GNU timeout's
-# convention. Both child processes are reaped on every exit path so a completed
-# command cannot leave its timer behind. Must be a
-# real executable (not a shell function) so it works as a plain word in
-# _HOOK_TIMEOUT_PREFIX even when a caller execs it via `env` (env can only
-# exec real binaries, not the calling shell's functions) — `bash` itself is
-# always present since this whole library requires it already, so this adds
-# no new dependency.
-# shellcheck disable=SC2016 # single-quoted on purpose: expands later, inside the bash -c it's passed to.
-_HOOK_PORTABLE_TIMEOUT_SCRIPT='
-  seconds="$1"; shift
-  target_pid=""
-  target_pgid=""
-  watchdog_pid=""
-  handles_ready=0
-  interrupt_status=0
-  timed_out=0
-  timer_failed=0
-
-  # GNU timeout treats a zero duration as disabling the timeout. Preserve that
-  # contract before creating a process group or watchdog in the fallback.
-  if [[ "$seconds" =~ ^0*([.]0*)?$ ]]; then
-    exec "$@"
-  fi
-
-  stop_target() {
-    [ -n "$target_pgid" ] || return 0
-    kill -TERM -- "-$target_pgid" 2>/dev/null || return 0
-    # The PATH sleep may be the failing timer backend; this grace is advisory.
-    sleep 0.1 || true
-    kill -KILL -- "-$target_pgid" 2>/dev/null || true
-  }
-
-  stop_watchdog() {
-    [ -n "$watchdog_pid" ] || return 0
-    kill -TERM -- "-$watchdog_pid" 2>/dev/null || true
-    wait "$watchdog_pid" 2>/dev/null || true
-    watchdog_pid=""
-  }
-
-  cleanup() {
-    trap - EXIT
-    # Cleanup is idempotent and owns both child lifecycles. Ignore repeated
-    # signals until they are reaped; restoring defaults here lets a second
-    # signal kill the wrapper between TERM and KILL and strand its children.
-    trap "" HUP INT QUIT TERM USR1 USR2
-    stop_watchdog
-    stop_target
-    [ -n "$target_pid" ] && wait "$target_pid" 2>/dev/null || true
-  }
-
-  expire() {
-    timed_out=1
-    stop_target
-  }
-
-  timer_error() {
-    timer_failed=1
-    stop_target
-  }
-
-  interrupt() {
-    # Bash can deliver a signal after fork and before the following assignment.
-    # Keep the first status and let launch publish both groups before exiting.
-    ((interrupt_status == 0)) || return 0
-    interrupt_status=$1
-    ((handles_ready == 0)) || exit "$interrupt_status"
-  }
-
-  trap cleanup EXIT
-  trap "interrupt 129" HUP
-  trap "interrupt 130" INT
-  trap "interrupt 131" QUIT
-  trap "interrupt 143" TERM
-  trap expire USR1
-  trap timer_error USR2
-
-  # Monitor mode gives this one asynchronous job a distinct process group on
-  # Bash 3.2 and newer without requiring GNU `setsid`. Descendants inherit that
-  # group, so timeout and interruption cleanup cannot strand grandchildren.
-  # Restore the inherited monitor option inside the child before exec so an
-  # exported SHELLOPTS value remains identical to direct execution.
-  monitor_was_on=0
-  case $- in
-    *m*) monitor_was_on=1 ;;
-  esac
-  # A shell can inherit the monitor flag without active job control.
-  set +m
-  set -m
-  (
-    [ "$monitor_was_on" -eq 1 ] || set +m
-    exec "$@"
-  ) &
-  target_pid=$!
-  target_pgid=$target_pid
-  wrapper_pid=$$
-
-  (
-    # The timer stays in the watchdog group. Waiting in the foreground lets
-    # Bash reap sleep before running the trap after a group-wide stop.
-    set +m
-    trap "exit 0" HUP INT QUIT TERM
-    if sleep "$seconds"; then
-      kill -USR1 "$wrapper_pid" 2>/dev/null || true
-    else
-      kill -USR2 "$wrapper_pid" 2>/dev/null || true
-    fi
-  ) </dev/null >/dev/null 2>&1 &
-  watchdog_pid=$!
-  [ "$monitor_was_on" -eq 1 ] || set +m
-  handles_ready=1
-  ((interrupt_status == 0)) || exit "$interrupt_status"
-
-  if wait "$target_pid"; then
-    target_status=0
-  else
-    target_status=$?
-  fi
-  if [ "$timed_out" -eq 1 ] || [ "$timer_failed" -eq 1 ]; then
-    wait "$target_pid" 2>/dev/null || true
-  fi
-  target_pid=""
-  stop_watchdog
-  trap - EXIT HUP INT QUIT TERM USR1 USR2
-
-  [ "$timed_out" -eq 0 ] || exit 124
-  [ "$timer_failed" -eq 0 ] || exit 125
-  exit "$target_status"
-'
-
-# Best-effort external timeout guard for a slow subprocess, general-purpose
-# (not Hive Memory-specific). Sets the _HOOK_TIMEOUT_PREFIX array to prepend
-# to the guarded command, preferring a GNU-compatible `timeout`/`gtimeout`
-# binary and falling back to the portable bash implementation above so every
-# platform exposes the same status-124 timeout contract.
-_hook_timeout_prefix() {
-  local seconds="$1" timeout_help=''
-
-  # Own the duration grammar before selecting a backend so GNU extensions do
-  # not behave differently from stock macOS or BusyBox. The status-only prefix
-  # ignores every appended target argument and therefore cannot execute it.
-  if [[ ! "$seconds" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
-    _HOOK_TIMEOUT_PREFIX=(bash -c 'exit 125' _)
-    return 0
-  fi
-
-  # Backend probing shells out (`timeout --help`); the answer depends only on
-  # PATH, so cache it per process and re-probe only when PATH changes.
-  if [ "${_HOOK_TIMEOUT_BACKEND_PATH:-}" != "${PATH:-}" ]; then
-    _HOOK_TIMEOUT_BACKEND_PATH="${PATH:-}"
-    if command -v timeout >/dev/null 2>&1; then
-      timeout_help=$(timeout --help 2>&1 || true)
-      if [[ "$timeout_help" == *BusyBox* ]]; then
-        _HOOK_TIMEOUT_BACKEND=portable
-      else
-        _HOOK_TIMEOUT_BACKEND=gnu
-      fi
-    elif command -v gtimeout >/dev/null 2>&1; then
-      _HOOK_TIMEOUT_BACKEND=gtimeout
-    else
-      _HOOK_TIMEOUT_BACKEND=portable
-    fi
-  fi
-
-  case "$_HOOK_TIMEOUT_BACKEND" in
-    gnu) _HOOK_TIMEOUT_PREFIX=(timeout "$seconds") ;;
-    gtimeout) _HOOK_TIMEOUT_PREFIX=(gtimeout "$seconds") ;;
-    *) _HOOK_TIMEOUT_PREFIX=(bash -c "$_HOOK_PORTABLE_TIMEOUT_SCRIPT" _ "$seconds") ;;
-  esac
-}
-
-_hook_hm_event() {
-  # 125 until hm actually ran: a context reset that could not reach `hm` must
-  # not count as recorded.
-  _HOOK_HM_LAST_RC=125
-  _hook_hm_available || return 0
-  # One `hm` phase for the whole exchange (temp file, project hint, the
-  # timeout-guarded call, applying its response): that is the cost a memory
-  # backend adds to the hook.
-  _hook_timed hm _hook_hm_exchange "$@"
-}
-
-# Run `hm hook <event> [args...]` and apply its response; the body of
-# _hook_hm_event once Hive Memory is known to be available.
-_hook_hm_exchange() {
-  local event="$1"
-  shift
-  local project="" err rc project_infer=1
-  local -a hm_args
-  _hook_hm_read_input
-  err=$(mktemp "${TMPDIR:-/tmp}/hm-hook.XXXXXX") || return 0
-
-  # Keep hook scripts policy-light: they pass event facts, and `hm` resolves
-  # agent identity, project/store affinity, context freshness, and refresh
-  # coalescing from config and hook state.
-  hm_args=(hook "$event")
-  case "$event" in
-    stop | tool-complete | context-reset)
-      # Intentionally omit project context for these events. `session-start`
-      # and `prompt-submit` are the project-aware context boundaries;
-      # `tool-complete` only reports status, and passing a project hint here
-      # forces `hm` through VCS discovery after every tool call.
-      project_infer=0
-      ;;
-    *)
-      project=$(_hook_hm_project_hint)
-      if [ -n "$project" ]; then
-        hm_args+=(--project "$project")
-      else
-        project_infer=0
-      fi
-      ;;
-  esac
-  hm_args+=(--json "$@")
-
-  # `hm`'s canonical store for a given alias can be a network-backed mount
-  # (e.g. an rclone/cloud-synced Google Drive path) with no latency bound of
-  # its own. Guard the call with a short external timeout so a slow or
-  # unreachable store degrades to "skip memory context this turn" well
-  # inside the hook runner's own timeout budget, instead of risking the
-  # whole hook process getting killed later and its output discarded.
-  _hook_timeout_prefix "${AGENTGUARD_HIVE_MEMORY_TIMEOUT:-2}"
-
-  _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}" \
-    ${_HOOK_HM_DELIVERY_ARGS[@]+"${_HOOK_HM_DELIVERY_ARGS[@]}"}
-  rc=$?
-  if [ "$rc" -eq 2 ] && [ "${#_HOOK_HM_DELIVERY_ARGS[@]}" -gt 0 ]; then
-    # `hm` exits 2 only for command-line usage errors, so an installed `hm`
-    # older than delivery tracking rejects the optional flags this way. Run
-    # the untracked command it understands instead of losing memory context.
-    _hook_hm_note_once "untracked" "Hive Memory predates delivery tracking; using untracked hooks"
-    _HOOK_HM_DELIVERY_ARGS=()
-    _HOOK_HM_TRACKED=''
-    _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}"
-    rc=$?
-  fi
-  # Delivery arguments belong to this one event.
-  _HOOK_HM_DELIVERY_ARGS=()
-  _HOOK_HM_LAST_RC=$rc
-  # The audit record's hm_exit: set only once `hm` really ran, so 125 from
-  # the availability gate above is never mistaken for an hm failure.
-  _HOOK_HM_RAN_RC=$rc
-  # A tracked call can fail after `hm` recorded its output as delivered (the
-  # timeout guard killing it, for example), and the output is discarded here:
-  # leave a reset pending so the next prompt re-sends.
-  [ "$rc" -eq 0 ] || [ -z "$_HOOK_HM_TRACKED" ] || _hook_hm_mark_dirty
-  if [ "$rc" -ne 0 ] && [ -n "$_HOOK_HM_QUIET" ]; then
-    # Hooks whose response cannot carry context (PreCompact) report on stderr
-    # and telemetry only, under their own once-keys, so they never use up the
-    # once-per-session warnings a later prompt would show the model.
-    if [ "$rc" -eq 2 ]; then
-      _hook_hm_note_once "untracked-$event" "Hive Memory predates $event; context loss will be retried"
-    else
-      _hook_hm_note_once "failed-$event" "Hive Memory $event failed with status $rc"
-    fi
-    rm -f "$err"
-    return 0
-  fi
-  if [ "$rc" -ne 0 ]; then
-    if [ "$rc" -eq 124 ]; then
-      _hook_hm_warn_once "timeout" "Hive Memory hook timed out after ${AGENTGUARD_HIVE_MEMORY_TIMEOUT:-2}s — skipping memory context this turn"
-    elif [ -s "$err" ]; then
-      _hook_hm_warn_once "failed" "Hive Memory hook failed: $(tr '\n' ' ' <"$err")"
-    else
-      _hook_hm_warn_once "failed" "Hive Memory hook failed with status $rc"
-    fi
-    rm -f "$err"
-    return 0
-  fi
-  rm -f "$err"
-
-  _hook_hm_apply_response "$_HOOK_HM_RESPONSE"
-}
-
-# Run one `hm` command with the hook environment and the timeout prefix from
-# _hook_timeout_prefix. Stores stdout in _HOOK_HM_RESPONSE, stderr in file $1,
-# and returns hm's status. $2 is 0 to disable project inference, $3 the project
-# hint; the rest is the hm argument list.
-_hook_hm_run() {
-  local err="$1" project_infer="$2" project="$3"
-  shift 3
-  if [ "$project_infer" -eq 0 ]; then
-    _HOOK_HM_RESPONSE=$(
-      env -u HIVE_MEMORY_PROJECT \
-        HIVE_MEMORY_CONFIG="$_HOOK_HM_CONFIG_PATH" \
-        HIVE_MEMORY_AGENT_ID="$(_hook_agent_name)" \
-        HIVE_MEMORY_SESSION_ID="$_HOOK_SESSION_KEY" \
-        HIVE_MEMORY_PROJECT_INFER=0 \
-        HIVE_MEMORY_HOOK_ACTIVE=1 \
-        HIVE_MEMORY_BACKGROUND_REFRESH=1 \
-        "${_HOOK_TIMEOUT_PREFIX[@]}" hm "$@" 2>"$err"
-    )
-  else
-    _HOOK_HM_RESPONSE=$(
-      HIVE_MEMORY_CONFIG="$_HOOK_HM_CONFIG_PATH" \
-        HIVE_MEMORY_AGENT_ID="$(_hook_agent_name)" \
-        HIVE_MEMORY_SESSION_ID="$_HOOK_SESSION_KEY" \
-        HIVE_MEMORY_PROJECT="$project" \
-        HIVE_MEMORY_PROJECT_INFER="$project_infer" \
-        HIVE_MEMORY_HOOK_ACTIVE=1 \
-        HIVE_MEMORY_BACKGROUND_REFRESH=1 \
-        "${_HOOK_TIMEOUT_PREFIX[@]}" hm "$@" 2>"$err"
-    )
-  fi
-}
-
-# Stderr and telemetry only, once per session: operational notes the model
-# does not need, unlike _hook_hm_warn_once, which also reaches hook context.
-_hook_hm_note_once() {
-  _hook_once_per_session "hm-note-$1" || return 0
-  _hook_telemetry_note _HOOK_TELEMETRY_WARNINGS "$2"
-  printf 'WARNING: %s\n' "$2" >&2
-}
-
-# --- Hive Memory delivery tracking ---
-#
-# With tracking, `hm` skips memories the model can still see: a memory counts
-# as delivered once `hm` emits it within the host's size limit. That is safe
-# only when every way the host can lose context is reported to `hm`, so
-# tracking is enabled per runtime, for runtimes whose signals were verified
-# live (2026-10-13; Claude Code 2.1.291, Codex 0.159.3, Muse 1.4.8):
-#   - Claude Code keeps hook context in the transcript until compaction
-#     (PreCompact, then SessionStart source=compact) or /clear (a new session
-#     id, SessionStart source=clear). Hook additionalContext over 10,000
-#     characters is replaced by a 2 KB preview, so it is not visible.
-#   - Codex keeps context the same way; PreCompact fires at compaction and
-#     SessionStart source=compact|clear|resume at the next prompt. Codex
-#     0.165.0 spills additionalContext above 2,500 approximate tokens to a
-#     file and shows only a preview (hooks/src/output_spill.rs). Its token
-#     estimate is ceil(UTF-8 bytes / 4), so budget the complete context below
-#     10,000 bytes, with 500 bytes of headroom. The saved full output is not
-#     evidence that every memory reached the model.
-#   - Muse replaces prompt-submit context on every turn (lifetime `turn`);
-#     session-start context persists through compaction and resume, so
-#     compaction needs no reset, and /clear starts a new session id. Hook
-#     stdout over 16,384 bytes is dropped whole.
-# Other runtimes stay untracked.
-
-# Whether this hook belongs to the context window the hm session key names.
-# A subagent (payload agent_id), or a nested agent that inherited its parent's
-# session variables (payload session id differs from the key), has a separate
-# context window and must not share the parent's delivered set.
-_hook_hm_owns_session() {
-  [ -n "$_HOOK_INPUT_SESSION" ] && [ "$_HOOK_INPUT_SESSION" = "$_HOOK_SESSION_KEY" ] ||
-    return 1
-  case "${_HOOK_INPUT:-}" in
-    *'"agent_id"'* | *'"agentId"'*)
-      if printf '%s' "$_HOOK_INPUT" |
-        jq -e '(.agent_id // .agentId // "") | . != ""' >/dev/null 2>&1; then
-        return 1
-      fi
-      ;;
-  esac
-}
-
-# Set the delivery policy for hm event $1 (session-start, prompt-submit,
-# context-reset): _HOOK_HM_LIFETIME, _HOOK_HM_LIMIT_KIND (`context`: bytes of
-# additionalContext; `stdout`: bytes of the whole response; empty: no limit),
-# and _HOOK_HM_LIMIT. Returns 1 when this hook must stay untracked.
-_hook_hm_delivery_policy() {
-  local event="$1"
-  _HOOK_HM_LIFETIME=''
-  _HOOK_HM_LIMIT_KIND=''
-  _HOOK_HM_LIMIT=''
-  _HOOK_HM_EVENT="$event"
-  case "$event" in
-    session-start) _HOOK_HM_EVENT_NAME=SessionStart ;;
-    prompt-submit) _HOOK_HM_EVENT_NAME=UserPromptSubmit ;;
-    *) _HOOK_HM_EVENT_NAME='' ;;
-  esac
-  case "${AGENTGUARD_HIVE_MEMORY_DELIVERY:-1}" in
-    0 | false | no | off) return 1 ;;
-  esac
-  _hook_hm_owns_session || return 1
-  [ -n "$_HOOK_HM_POLICY_AGENT" ] || _hook_agent_name _HOOK_HM_POLICY_AGENT
-  case "$_HOOK_HM_POLICY_AGENT" in
-    claude)
-      _HOOK_HM_LIFETIME=persistent
-      _HOOK_HM_LIMIT_KIND=context
-      _HOOK_HM_LIMIT=10000
-      ;;
-    codex)
-      _HOOK_HM_LIFETIME=persistent
-      _HOOK_HM_LIMIT_KIND=context
-      _HOOK_HM_LIMIT=9500
-      ;;
-    muse)
-      case "$event" in
-        prompt-submit) _HOOK_HM_LIFETIME=turn ;;
-        # Compaction keeps Muse's session-start context and prompt context
-        # never outlives its turn, so nothing visible is lost: a reset would
-        # only re-send startup context on every later prompt.
-        context-reset) return 1 ;;
-        *) _HOOK_HM_LIFETIME=persistent ;;
-      esac
-      _HOOK_HM_LIMIT_KIND=stdout
-      _HOOK_HM_LIMIT=16384
-      ;;
-    *) return 1 ;;
-  esac
-}
-
-# Store in the variable named by $2 the size of text $1 in the host limit's
-# units: bytes for `context` limits, bytes once escaped as a JSON string for
-# `stdout` limits (Muse counts the raw JSON response).
-_hook_hm_size() {
-  local LC_ALL=C units
-  if [ "$_HOOK_HM_LIMIT_KIND" = stdout ] && [ -n "$1" ]; then
-    units=$(printf '%s' "$1" | jq -n --rawfile text /dev/stdin '$text' | wc -c) || units=''
-    units=${units//[!0-9]/}
-    # jq adds two quotes and a newline.
-    units=$((${units:-0} > 3 ? ${units:-0} - 3 : 0))
-  else
-    # Shell string lengths remain locale-sensitive on some runtimes, including
-    # Termux. Count bytes explicitly so UTF-8 cannot bypass the delivery cap.
-    units=$(printf '%s' "$1" | wc -c) || units=''
-    units=${units//[!0-9]/}
-    # An unreadable size must not count an uncertain delivery as visible.
-    [ -n "$units" ] || units="${_HOOK_HM_LIMIT:-0}"
-  fi
-  printf -v "$2" '%s' "$units"
-}
-
-# Per-event file (in the session state dir, suffixed with the hm event) with
-# three numbers: the tail, in limit units, recorded from the last response
-# whose context after Hive Memory's block (extension reminders, for example)
-# pushed it over the host limit; 1 if the last tracked response with a memory
-# block overflowed, else 0; and the overflows since the file was last
-# forgotten. An accepted reset (_hook_hm_session_start) forgets it; a Muse
-# project-change block (_hook_hm_prompt_submit) forgets only the tail, so the
-# overflow count still bounds drops on Muse, which has no reset event.
-_HOOK_HM_TAIL_PREFIX=hm-context-tail-
-# After this many overflows the event stays untracked until the file is
-# forgotten. Each overflow costs a dropped memory block and a re-send, so this
-# bounds the cost however the tail varies; untracked output is today's.
-_HOOK_HM_MAX_OVERFLOWS=3
-# Smallest useful budget, in limit units. Below it the prompt runs untracked:
-# a tracked block would carry little or nothing, while untracked output at
-# least behaves like today (Claude shows a preview of oversized context).
-_HOOK_HM_BUDGET_FLOOR=2048
-
-# Read the tail file for the current hm event into the caller's `tail`,
-# `overflowed`, and `overflows` variables (0 when missing or malformed).
-_hook_hm_read_tail() {
-  local LC_ALL=C
-  tail=0 overflowed=0 overflows=0
-  { read -r tail overflowed overflows <"$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX$_HOOK_HM_EVENT"; } \
-    2>/dev/null || true
-  case "$tail" in '' | *[!0-9]* | ??????*) tail=0 ;; esac
-  case "$overflowed" in 1) ;; *) overflowed=0 ;; esac
-  case "$overflows" in '' | *[!0-9]* | ???*) overflows=0 ;; esac
-}
-
-# Store in the variable named by $1 the largest memory context to request
-# from `hm` so the final response stays inside the host limit: the limit minus
-# context already present, the recorded tail for this event, and the optional
-# AGENTGUARD_HIVE_MEMORY_CONTEXT_RESERVE floor. Returns 1 when the host has no
-# limit, and 2 when this event should run untracked (too many overflows, or a
-# budget under _HOOK_HM_BUDGET_FLOOR).
-#
-# There is no tail allowance until a response actually overflows. Untracked
-# hooks overflow then too whenever the tracked block is a subset of theirs:
-# session start and Muse context-change prompts. Claude/Codex prompts that add
-# recall and Muse recall can be larger and cost one drop. Each overflow
-# (_hook_hm_finalize_delivery) records its tail, and the next budget leaves
-# room for it. A first tail over half the limit is recorded as half, so a
-# one-off huge reminder still leaves room for memory; only consecutive
-# overflows record it whole. The last overflow replaces the recorded tail, so
-# it can shrink again. Drops are bounded by _HOOK_HM_MAX_OVERFLOWS, after
-# which the event runs untracked until the tail is forgotten.
-_hook_hm_context_budget() {
-  local LC_ALL=C used=0 tail overflowed overflows reserve allowance envelope
-  reserve="${AGENTGUARD_HIVE_MEMORY_CONTEXT_RESERVE:-0}"
-  case "$reserve" in
-    '' | *[!0-9]* | ??????*) reserve=0 ;;
-  esac
-  reserve=$((10#$reserve))
-  case "$_HOOK_HM_LIMIT_KIND" in
-    context) envelope=0 ;;
-    stdout)
-      # The strict-agent response around additionalContext, plus jq's
-      # trailing newline (_hook_finish).
-      envelope='{"hookSpecificOutput":{"hookEventName":"","additionalContext":""}}'
-      envelope=$((${#envelope} + ${#_HOOK_HM_EVENT_NAME} + 1))
-      ;;
-    *) return 1 ;;
-  esac
-  _hook_hm_read_tail
-  [ "$overflows" -lt "$_HOOK_HM_MAX_OVERFLOWS" ] || return 2
-  [ "$reserve" -gt "$tail" ] && tail=$reserve
-  [ -n "$_HOOK_CTX" ] && _hook_hm_size "$_HOOK_CTX"$'\n' used
-  # The host drops a response at the limit, so stay one unit below. `hm`
-  # counts JSON escaping the way jq does, so no further margin is needed.
-  allowance=$((_HOOK_HM_LIMIT - 1 - envelope - used - tail))
-  [ "$allowance" -ge "$_HOOK_HM_BUDGET_FLOOR" ] || return 2
-  # The caller names its own variable; no local here may share that name.
-  printf -v "$1" '%s' "$allowance"
-}
-
-# Prepare tracked delivery from the policy _hook_hm_delivery_policy just set;
-# arguments (--reset) are passed through to `hm`. Returns 1, leaving the call
-# untracked, when _hook_hm_context_budget says this event should run untracked.
-_hook_hm_track() {
-  local budget status=0
-  _hook_hm_context_budget budget || status=$?
-  if [ "$status" -eq 2 ]; then
-    _hook_telemetry_note _HOOK_TELEMETRY_WARNINGS \
-      "Hive Memory context untracked: too little room under the host limit"
-    return 1
-  fi
-  _HOOK_HM_TRACKED=1
-  _HOOK_HM_DELIVERY_ARGS=(--delivery "$_HOOK_HM_LIFETIME" "$@")
-  if [ "$status" -eq 0 ]; then
-    _HOOK_HM_DELIVERY_ARGS+=(--max-context-bytes "$budget")
-    [ "$_HOOK_HM_LIMIT_KIND" = stdout ] && _HOOK_HM_DELIVERY_ARGS+=(--context-size json)
-  fi
-  return 0
-}
-
-# Return 0 when the last tracked `hm` call succeeded and emitted memory
-# context: memories, pointers, or a header-only block (all memories already
-# visible). Callers reset _HOOK_HM_CONTEXT_EMITTED before the call.
-_hook_hm_emitted_context() {
-  [ -n "$_HOOK_HM_TRACKED" ] && [ "$_HOOK_HM_LAST_RC" -eq 0 ] &&
-    [ "$_HOOK_HM_CONTEXT_EMITTED" -eq 1 ]
-}
-
-# Forget every recorded tail and overflow count (a new context epoch).
-_hook_hm_forget_tail() {
-  # An empty state dir would aim the glob at the filesystem root.
-  [ -n "${_HOOK_STATE_DIR:-}" ] || return 0
-  # shellcheck disable=SC2115 # Guarded non-empty just above.
-  rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX"* 2>/dev/null || true
-}
-
-# Marker (in the session state dir) for a context loss `hm` has not recorded
-# yet: a reset that failed (timeout, lock contention) must still happen before
-# anything is skipped as already visible.
-_HOOK_HM_DIRTY_MARKER=hm-context-dirty
-
-_hook_hm_mark_dirty() {
-  # No marker where Hive Memory is off or not installed; a configured hm that
-  # was briefly unreachable still gets one.
-  [ "${AGENTGUARD_HIVE_MEMORY_HOOKS:-1}" != "0" ] || return 0
-  command -v hm >/dev/null 2>&1 || return 0
-  _hook_mkstate "$_HOOK_STATE_DIR" || return 0
-  : >"$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" 2>/dev/null || true
-}
-
-# Called from _hook_finish. Re-checks the host limit against the final
-# context and keeps the tail file current. `hm` already counted the memory
-# context as delivered, so if it would push the response over the limit (the
-# host would hide or drop it) it is removed, the context after it is recorded
-# as this event's tail, and a context reset is left pending: the next prompt
-# re-sends.
-_hook_hm_finalize_delivery() {
-  [ -n "$_HOOK_HM_TRACKED" ] && [ -n "$_HOOK_HM_CTX_BODY" ] && [ -n "$_HOOK_HM_LIMIT" ] ||
-    return 0
-  local LC_ALL=C size=0 segment rest='' tail overflowed overflows measured=''
-  local half tail_file="$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX$_HOOK_HM_EVENT"
-
-  case "$_HOOK_HM_LIMIT_KIND" in
-    context) _hook_hm_size "$_HOOK_CTX" size ;;
-    stdout)
-      # Muse counts the raw response, so measure the exact strict-agent JSON
-      # (and jq's trailing newline) that _hook_finish prints.
-      size=$(printf '%s' "$_HOOK_CTX" |
-        jq -nc --rawfile ctx /dev/stdin --arg hook_event_name "$(_hook_event_name)" '$ctx | {
-          hookSpecificOutput: {
-            hookEventName: $hook_event_name,
-            additionalContext: .
-          }
-        }' | wc -c) || size=''
-      size=${size//[!0-9]/}
-      [ -n "$size" ] || size=$_HOOK_HM_LIMIT
-      ;;
-  esac
-  _hook_hm_read_tail
-  if [ "$size" -lt "$_HOOK_HM_LIMIT" ]; then
-    # Fits: only the consecutive-overflow flag changes.
-    if [ "$overflowed" = 1 ] && _hook_mkstate "$_HOOK_STATE_DIR"; then
-      printf '%s 0 %s\n' "$tail" "$overflows" >"$tail_file" 2>/dev/null || true
-    fi
-    return 0
-  fi
-  if [ -n "$_HOOK_HM_CTX_PREFIX" ]; then
-    segment="$_HOOK_HM_CTX_PREFIX"$'\n'"$_HOOK_HM_CTX_BODY"
-  else
-    segment="$_HOOK_HM_CTX_BODY"
-  fi
-  case "$_HOOK_CTX" in
-    "$segment"*)
-      rest="${_HOOK_CTX#"$segment"}"
-      # The context after the memory block, its leading separator included
-      # (none when the block alone overflowed).
-      tail=0
-      [ -z "$rest" ] || _hook_hm_size "$rest" tail
-      measured=1
-      [ -n "$_HOOK_HM_CTX_PREFIX" ] || rest="${rest#$'\n'}"
-      _HOOK_CTX="$_HOOK_HM_CTX_PREFIX$rest"
-      _hook_telemetry_note _HOOK_TELEMETRY_WARNINGS \
-        "Hive Memory context dropped: the response would exceed the host limit"
-      ;;
-  esac
-  overflows=$((overflows + 1))
-  if [ -z "$measured" ]; then
-    # Something rewrote the context around the memory block, so the tail
-    # cannot be measured and the next budget could not leave room for it.
-    # Fail safe: this event stays untracked until the tail is forgotten.
-    overflows=$_HOOK_HM_MAX_OVERFLOWS
-  elif [ "$overflowed" != 1 ]; then
-    half=$((_HOOK_HM_LIMIT / 2))
-    [ "$tail" -le "$half" ] || tail=$half
-  fi
-  if _hook_mkstate "$_HOOK_STATE_DIR"; then
-    printf '%s 1 %s\n' "$tail" "$overflows" >"$tail_file" 2>/dev/null || true
-  fi
-  _hook_hm_mark_dirty
-}
-
-# Called from _hook_finish after the response: memory context `hm` counted as
-# delivered that the host will not show (this hook blocked the prompt, or
-# writing the response failed) leaves a context reset pending. Turn-lifetime
-# context never joins the delivered set, so a reset would recover nothing and
-# only re-send context the host still keeps.
-_hook_hm_undelivered() {
-  [ -n "$_HOOK_HM_TRACKED" ] && [ -n "$_HOOK_HM_CTX_BODY" ] || return 0
-  [ "$_HOOK_HM_LIFETIME" != turn ] || return 0
-  _hook_hm_mark_dirty
-}
-
-_hook_hm_session_start() {
-  local marker source='' reset=''
-  # Read hook stdin before checking the marker. Some runners only expose the
-  # durable session id in JSON; checking the process-key marker first would miss
-  # an existing session marker, and writing after _hook_hm_event could target a
-  # stale path if reading stdin refreshes _HOOK_STATE_DIR.
-  _hook_hm_read_input
-  # Codex currently renders hook `additionalContext` visibly even when the hook
-  # result also sets suppressOutput. Keep SessionStart useful as an initial
-  # memory attach point, but do not inject the same stable-session context after
-  # every hook process. PromptSubmit still has its own path for context changes
-  # such as a project/store affinity switch.
-  marker="$_HOOK_STATE_DIR/hm-session-start-context-emitted"
-  if _hook_hm_delivery_policy session-start; then
-    case "${_HOOK_INPUT:-}" in
-      *'"source"'*)
-        source=$(printf '%s' "$_HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null) ||
-          source=''
-        ;;
-    esac
-    # Compaction, clear, and resume can remove earlier context from the
-    # model's view, so they start a new epoch and re-inject past the marker.
-    # The first SessionStart for a key resets too: a reused session key must
-    # not inherit another session's delivered set.
-    case "$source" in
-      compact | clear | resume) reset=1 ;;
-      *) [ -e "$marker" ] || reset=1 ;;
-    esac
-    [ -n "$reset" ] || return 0
-    # Untracked when there is too little room; the reset then stays pending.
-    _hook_hm_track --reset || true
-  else
-    [ ! -e "$marker" ] || return 0
-  fi
-
-  _HOOK_HM_CONTEXT_EMITTED=0
-  _hook_hm_event session-start
-  if [ -n "$reset" ]; then
-    # Only a tracked call that `hm` accepted recorded the reset; an older
-    # `hm` (retried untracked) or an unreachable one did not.
-    # The new epoch also forgets recorded tails (see _hook_hm_context_budget).
-    # A pending reset is cleared only once memory context went out under it.
-    if [ "$_HOOK_HM_LAST_RC" -eq 0 ] && [ -n "$_HOOK_HM_TRACKED" ]; then
-      _hook_hm_forget_tail
-      if _hook_hm_emitted_context; then
-        rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" 2>/dev/null || true
-      else
-        _hook_hm_mark_dirty
-      fi
-    else
-      _hook_hm_mark_dirty
-    fi
-  fi
-  if [ "$_HOOK_HM_CONTEXT_EMITTED" -eq 1 ]; then
-    # Warnings also add hook context, but they do not deliver memory. Mark only
-    # a real inject_context action so a timeout remains retryable after recovery.
-    # _hook_hm_event also reads stdin for callers that did not already do so,
-    # so derive the marker path from the post-event state as a final guard.
-    marker="$_HOOK_STATE_DIR/hm-session-start-context-emitted"
-    _hook_mkstate "$_HOOK_STATE_DIR" || return 0
-    : >"$marker" 2>/dev/null || true
-  fi
-}
-
-_hook_hm_prompt_submit() {
-  local prompt dirty=''
-  # Read stdin in this shell before extracting the prompt. Command substitution
-  # runs helper calls in a subshell, so letting `_hook_hm_prompt_text` perform
-  # the first read would consume hook JSON without preserving `_HOOK_INPUT` for
-  # agent-specific and local extensions sourced later in this hook.
-  _hook_hm_read_input
-  prompt=$(_hook_hm_prompt_text)
-  [ -n "$prompt" ] || return 0
-  _HOOK_PROMPT_SUBMITTED=1
-  if _hook_hm_available && _hook_hm_delivery_policy prompt-submit; then
-    # Untracked when there is too little room (_hook_hm_track); a pending
-    # reset then waits for a tracked prompt.
-    if [ -e "$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" ]; then
-      dirty=1
-      _hook_hm_track --reset || true
-    else
-      _hook_hm_track || true
-    fi
-  fi
-  _HOOK_HM_CONTEXT_EMITTED=0
-  _hook_hm_event prompt-submit --text "$prompt"
-  # Clear a pending reset only once a tracked call accepted it and emitted
-  # memory context under it (memories, pointers, or a header). An untracked
-  # call (older `hm`, or too little room) never sent it, and a response with
-  # no context re-sent nothing.
-  if [ -n "$dirty" ] && _hook_hm_emitted_context; then
-    rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" 2>/dev/null || true
-  fi
-  # A Muse project-change block forgets the recorded tail, so one overflow
-  # cannot shrink Muse budgets for the rest of the session (Muse has no reset
-  # event that would). The overflow count stays: it is what bounds drops.
-  local tail overflowed overflows
-  if [ "$_HOOK_HM_LIFETIME" = turn ] && [ -n "$_HOOK_HM_TRACKED" ] &&
-    [ "$_HOOK_HM_LAST_RC" -eq 0 ] &&
-    printf '%s' "$_HOOK_HM_RESPONSE" |
-    jq -e '.context_emitted == true and .recall.reason == "context-selection-changed"' \
-      >/dev/null 2>&1; then
-    _hook_hm_read_tail
-    if [ "$tail" -gt 0 ] || [ "$overflowed" = 1 ]; then
-      printf '0 0 %s\n' "$overflows" \
-        >"$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX$_HOOK_HM_EVENT" 2>/dev/null || true
-    fi
-  fi
-}
-
-# PreCompact: the host is about to drop earlier context. Record the loss so
-# no memory is skipped as already visible afterwards. A failed reset leaves
-# the dirty marker, which makes the next tracked prompt reset first.
-_hook_hm_context_reset() {
-  _hook_hm_read_input
-  _hook_hm_delivery_policy context-reset || return 0
-  _HOOK_HM_QUIET=1
-  _hook_hm_event context-reset
-  _HOOK_HM_QUIET=''
-  [ "$_HOOK_HM_LAST_RC" -eq 0 ] || _hook_hm_mark_dirty
-}
+_hook_timeout_prefix() { _hook_lazy_call _hook_load_timeout _hook_timeout_prefix "$@"; }
 
 # Optional $1 overrides the derived status, for hooks that already know
 # whether the tool call failed in a runtime-specific shape.
@@ -4267,17 +3521,6 @@ _hook_hm_stop() {
 
 # --- Telemetry ---
 
-# Append message $2 to the accumulator named by $1 (record-separator joined).
-_hook_telemetry_note() {
-  local current="${!1}" message
-  _hook_telemetry_field message "$2"
-  if [ -n "$current" ]; then
-    printf -v "$1" '%s\x1e%s' "$current" "$message"
-  else
-    printf -v "$1" '%s' "$message"
-  fi
-}
-
 # Store $2 into the variable named by $1 with the record's ASCII separators
 # (unit \x1f between fields, record \x1e between list items) replaced by their
 # visible Unicode symbols. Messages, commands, and file names can carry
@@ -4290,389 +3533,25 @@ _hook_telemetry_field() {
   printf -v "$1" '%s' "$value"
 }
 
-# Store the length of $2 in bytes into the variable named by $1, whatever the
-# caller's locale (${#var} counts characters in a UTF-8 locale).
-_hook_telemetry_bytes() {
-  local LC_ALL=C
-  printf -v "$1" '%s' "${#2}"
-}
-
-# jq program that turns the unit-separated field stream written by
-# _hook_telemetry_exit into one schema v1 record. The payload is the last
-# field and is re-joined, so a stray separator inside it cannot shift columns.
-# Raw payload text travels through stdin, never argv or the environment:
-# Linux caps a single argument or variable at 128 KiB, which a PostToolUse
-# payload carrying full command output easily exceeds. It runs as
-# `$fields | <program>`.
-# shellcheck disable=SC2016 # jq variables, not shell expansions.
-_HOOK_TELEMETRY_JQ='
-  def nonempty: select(. != null and . != "" and . != []);
-  def list: if . == "" then [] else split("\u001e") end;
-  split("\u001f") as $f
-  | ($f[7:] | join("\u001f")) as $raw
-  | (if $raw == "" then null
-     else ($raw | try fromjson catch {unparsed: $raw}) end) as $payload
-  | ($payload | if type == "object" then . else {} end) as $p
-  | ($sec | tonumber | todate | sub("Z$"; ".\($frac)Z")) as $ts
-  | {
-      schema: $schema,
-      kind: $kind,
-      ts: $ts,
-      agent: $agent,
-      session_key: $key,
-      state_key: (if $state_key == $key then null else $state_key end),
-      launcher_key: (if $launcher == "" or $launcher == $key or $launcher == $state_key then null else $launcher end),
-      session_id: (($p.session_id // $p.sessionId) | if type == "string" then . else null end),
-      event: ($p.hook_event_name // $p.hookEventName // (if $event == "" then null else $event end)),
-      hook: $hook,
-      tool_name: ($p.tool_name // $p.toolName),
-      tool_use_id: ($p.tool_use_id // $p.toolUseId // $p.tool_call_id // $p.toolCallId // $p.call_id // $p.callId),
-      cwd: ($p.cwd // $pwd),
-      host: $host,
-      pid: ($pid | tonumber),
-      ppid: ($ppid | tonumber),
-      exit_status: ($status | tonumber),
-      outcome: (if $status == "0" then "ok" elif $status == "2" then "blocked" else "error" end),
-      duration_ms: ($duration | tonumber),
-      blocked: ($f[0] | list),
-      warnings: ($f[1] | list),
-      reminders: ($f[2] | list),
-      context: $f[3],
-      command: $f[4],
-      edit_files: ($f[5] | split("\n") | map(select(. != ""))),
-      mcp_server: $f[6],
-      decision: $decision,
-      payload_truncated_chars: (if $truncated == "" or $kind != "event" then null else ($truncated | tonumber) end),
-      phases: $phases,
-      phases_unavailable: $phases_off,
-      hm_exit: $hm_exit
-    }
-  | with_entries(select(.value | nonempty))
-  | if $kind == "event" then . + {payload: $payload} else . end
-'
-
-# Definitions prepended to _HOOK_TELEMETRY_JQ, and the step appended to it,
-# only for a record that has an error_tail, so every other record's jq parses
-# none of it.
-#   capbytes($n): at most $n UTF-8 bytes, cut on a character boundary. jq
-#     counts bytes on every platform; Bash cannot, because Android libc treats
-#     even the C locale as UTF-8. A string of $n characters has at least $n
-#     bytes, and dropping ceil(excess / 4) characters per pass never
-#     overshoots by more than three.
-#   captail($n; $first): fit the lines into $n bytes in priority order: the
-#     first line when it holds the kept internal error ($first), then the
-#     last line (where a fatal Bash error lands), then the rest newest first.
-#     Other lines are trimmed before an error is.
-# shellcheck disable=SC2016 # jq variables, not shell expansions.
-_HOOK_TELEMETRY_JQ_TAIL_DEFS='
-  def capbytes($n):
-    .[:$n] | until(utf8bytelength <= $n; .[:length - (((utf8bytelength - $n) + 3) / 4 | floor)]);
-  def captail($n; $first):
-    split("\n") as $l | ($l | length) as $k
-    | ((if $first and $k > 1 then [0] else [] end) + [$k - 1] + [range($k - 2; 0; -1)]
-       + (if ($first | not) and $k > 1 then [0] else [] end)) as $order
-    | reduce $order[] as $i ({b: ($n - $k + 1), o: []};
-        .b as $b | ($l[$i] | capbytes([$b, 0] | max)) as $s
-        | .o[$i] = $s | .b = $b - ($s | utf8bytelength))
-    | .o | join("\n");
-'
-# shellcheck disable=SC2016 # jq variables, not shell expansions.
-_HOOK_TELEMETRY_JQ_TAIL_STEP='
-  | . + {error_tail: ($error_tail | captail(1024; $tail_first))}
-'
-
-# Reduce the value of the variable named by $1, in place, to a portable path
-# component for the telemetry tree: anything outside [[:alnum:]._:-] becomes
-# `_`, a leading dot is replaced (dot-directories are invisible to listing
-# globs, and `.`/`..` would escape), and the result is capped well below
-# NAME_MAX. Session ids are untrusted input (payload JSON, runtime env), and
-# the read-side CLI parses tab-separated rows and prints keys to terminals, so
-# control characters must never reach a directory name. Real runtime ids
-# (UUIDs, `ses_...`, `gemini-<pid>`) already fit and pass through unchanged.
-_hook_telemetry_component() {
-  # C locale: [[:alnum:]] is ASCII-only and the length cap counts bytes, so
-  # the result is the same everywhere and always fits NAME_MAX (a UTF-8
-  # locale would keep multibyte letters and could exceed 255 bytes).
-  local LC_ALL=C
-  local value="${!1}"
-  value="${value//[![:alnum:]._:-]/_}"
-  case "$value" in
-    .*) value="_${value#.}" ;;
-  esac
-  value="${value:0:128}"
-  [ -n "$value" ] || return 1
-  printf -v "$1" '%s' "$value"
-}
-
-# Store the directory key for this hook's audit records into the variable
-# named by $1, for detected agent $2 (no subshell: this runs on every hook
-# exit). Guard state keys are tuned so a tool shell and its hooks agree inside
-# one live process, which is the wrong trade-off for records kept for months:
-#   - Gemini's state key is its CLI pid. Pids recycle within the retention
-#     window, and every session `/clear` starts in one process shares it, so
-#     unrelated sessions would merge. Gemini puts its real session id in every
-#     payload (and in GEMINI_SESSION_ID), so records use that.
-#   - Muse's launcher falls back to its pid when MUSE_SESSION_ID is unset, so
-#     the payload's session id is preferred there too.
-#   - Grok suffixes subagent state keys so concurrent children keep separate
-#     circuit breakers. Claude and Muse subagent events carry the parent
-#     session id, so Grok records file under the parent too; the child key
-#     stays visible as the record's `state_key`.
-# The branch follows the detected agent rather than AGENTGUARD_NAME so a
-# hand-wired runtime (no identity prefix) is keyed the same way. Every other
-# runtime's state key already is its durable session id.
-_hook_telemetry_key() {
-  local candidate=''
-  case "${2:-}" in
-    gemini) candidate="${_HOOK_INPUT_SESSION:-${GEMINI_SESSION_ID:-}}" ;;
-    muse) candidate="${MUSE_SESSION_ID:-$_HOOK_INPUT_SESSION}" ;;
-    grok)
-      candidate="${GROK_SESSION_ID:-${AGENTGUARD_SESSION_ID:-}}"
-      [ -n "$candidate" ] || candidate="${_HOOK_SESSION_KEY%%:*}"
-      ;;
-  esac
-  [ -n "$candidate" ] || candidate="${_HOOK_SESSION_KEY:-}"
-  _hook_telemetry_component candidate || return 1
-  printf -v "$1" '%s' "$candidate"
-}
-
-# Close the open phase at microsecond time $2 and store the phases as a JSON
-# object of milliseconds with microsecond precision (`{"load":1.234,...}`)
-# into the variable named by $1: repeats summed in first-seen order, clock
-# steps back clamped to zero. Summing here once at exit (builtins, a few
-# hundred microseconds) is cheaper than doing it in the record's jq, which
-# measurably slowed every record. Keys are reduced to the path-component set,
-# spelled out because ranges and classes follow the locale, so the object is
-# always valid for `--argjson` whatever names extensions pass to
-# _hook_timed. Bash 5 only (the caller checks _HOOK_PHASES_ON).
-_hook_phases_json() {
-  local - entry raw name us total json='' IFS=$'\x1e'
-  # Associative arrays (Bash 4+, fine here) keep each step constant-time: a
-  # linear key search per entry measured three times slower. `keys` keeps
-  # the first-seen order; `safe` caches each raw name's reduced key.
-  local -A sums=() safe=()
-  local -a keys=()
-  set -f
-  _hook_phase '' "$2"
-  for entry in $_HOOK_PHASE_LOG; do
-    raw="${entry%%$'\x1f'*}"
-    us="${entry#*$'\x1f'}"
-    case "$us" in
-      '' | *[!0-9]* | ????????????????*) us=0 ;;
-    esac
-    # An empty subscript is an error for associative arrays.
-    [ -n "$raw" ] || continue
-    name="${safe[$raw]-}"
-    if [ -z "$name" ]; then
-      name="${raw//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]/_}"
-      safe[$raw]="$name"
-    fi
-    total="${sums[$name]-}"
-    [ -n "$total" ] || keys+=("$name")
-    sums[$name]=$((${total:-0} + 10#$us))
-  done
-  for name in "${keys[@]}"; do
-    total="${sums[$name]}"
-    printf -v json '%s%s"%s":%d.%03d' "$json" "${json:+,}" "$name" \
-      "$((total / 1000))" "$((total % 1000))"
-  done
-  printf -v "$1" '{%s}' "$json"
-}
-
-# Called from the EXIT trap (_hook_exit): write one audit record for this hook
-# invocation. Running from the trap rather than _hook_finish covers every exit
-# path, including early no-op exits and fail-closed parse errors, and observes
-# the real exit status the host receives.
-#
-# Record kinds:
-#   event — written by agent-hook-telemetry; carries the full host payload.
-#   hook  — written by every other hook; carries the decision (exit status,
-#           block/warn/remind messages, injected context, parsed command or
-#           edit files) but not the payload, which the matching event record
-#           already holds. Storing it twice would double the disk cost of
-#           large tool outputs.
-#
-# Telemetry must never change hook behavior: every failure is silent, and the
-# caller (_hook_exit) passes the final status and runs this in a subshell.
-_hook_telemetry_exit() {
-  local status="${1:-$?}" hook kind root agent key dir end_us elapsed duration
-  local stem tmp event='' raw='' truncated='' max ctx cmd files server
-  local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
-  local -a tail_args=()
-  local field_kb bound rawlen rawbytes limit trim_def
-  _agentguard_telemetry_enabled || return 0
-  _agentguard_telemetry_root root 2>/dev/null || return 0
-  # Lifecycle hooks may never read stdin (their Hive Memory path skips the
-  # read when `hm` is absent). Read it now so the session key comes from the
-  # payload, exactly as agent-hook-telemetry's key does; otherwise runtimes
-  # whose session id lives only in JSON would file this hook's record under
-  # a fallback pid directory. The read is idempotent and bounded.
-  if [ -n "${_HOOK_INPUT+x}" ] || [ -z "$_HOOK_INPUT_ATTEMPTED" ]; then
-    _hook_read_input >/dev/null 2>&1 || true
-  fi
-  hook="${_HOOK_SELF:-$0}"
-  hook="${hook##*/}"
-  if [ "$hook" = "agent-hook-telemetry" ]; then
-    kind=event
+# Append message $2 to the accumulator named by $1 (record-separator joined).
+_hook_telemetry_note() {
+  local current="${!1}" message
+  _hook_telemetry_field message "$2"
+  if [ -n "$current" ]; then
+    printf -v "$1" '%s\x1e%s' "$current" "$message"
   else
-    kind=hook
-    # Fallback only, for hooks that received no payload (the payload's own
-    # event name wins in the jq program). _hook_event_name maps to response
-    # schema names and defaults unknown hooks to UserPromptSubmit, which would
-    # mislabel session-end and notification records, so map explicitly and
-    # leave anything unrecognized unnamed.
-    case "${hook#agent-hook-}" in
-      pre-*) event=PreToolUse ;;
-      post-*) event=PostToolUse ;;
-      session-start*) event=SessionStart ;;
-      session-end*) event=SessionEnd ;;
-      prompt-submit*) event=UserPromptSubmit ;;
-      compact*) event=PreCompact ;;
-      permission-request*) event=PermissionRequest ;;
-      stop*) event=Stop ;;
-      notification*) event=Notification ;;
-    esac
+    printf -v "$1" '%s' "$message"
   fi
-  _hook_agent_name agent 2>/dev/null
-  # stderr: restoring an uninstalled caller LC_ALL after the helpers' local
-  # C locale makes bash print setlocale warnings.
-  _hook_telemetry_component agent 2>/dev/null || agent=agent
-  _hook_telemetry_key key "$agent" 2>/dev/null || return 0
-  dir="$root/sessions/$agent/$key"
+}
 
-  _agentguard_telemetry_now_us end_us
-  elapsed=$((end_us - ${_HOOK_TELEMETRY_START_US:-$end_us}))
-  [ "$elapsed" -ge 0 ] || elapsed=0
-  printf -v duration '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
-  # Event records time agent-hook-telemetry itself, which nobody tunes.
-  if [ "$kind" = hook ]; then
-    if [ -n "$_HOOK_PHASES_ON" ]; then
-      _hook_phases_json phases "$end_us"
-    else
-      phases_off=true
-    fi
-    if [ -n "$_HOOK_ERROR_TAIL" ]; then
-      program="$_HOOK_TELEMETRY_JQ_TAIL_DEFS$_HOOK_TELEMETRY_JQ$_HOOK_TELEMETRY_JQ_TAIL_STEP"
-      tail_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
-        --argjson tail_first "${_HOOK_ERROR_TAIL_FIRST:-false}")
-    fi
-  fi
-
-  raw="${_HOOK_INPUT:-}"
-  _agentguard_telemetry_knob max AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS 1048576
-  _agentguard_telemetry_knob field_kb AGENTGUARD_TELEMETRY_MAX_FIELD_KB 64
-  # The jq program trims oversized tool output fields and then applies the
-  # payload cap to what remains, so it must see the whole payload to keep it
-  # parseable. The shell only cuts input past a hard bound that limits jq's
-  # work: 8 MiB, or the payload cap when that is larger.
-  bound=8388608
-  [ "$max" -le "$bound" ] || bound=$max
-  rawlen="${#raw}"
-  if [ "$rawlen" -gt "$bound" ]; then
-    # Keep a bounded prefix instead of nothing: the record still shows what
-    # the call was, and the original length documents the truncation. Hook
-    # records only read identity fields from the payload; a truncated payload
-    # no longer parses, which leaves those fields to the event record.
-    truncated="$rawlen"
-    raw="${raw:0:max}"
-  elif [ "$kind" = event ]; then
-    # Only an event payload longer than the smaller of the two caps can need
-    # the size bounds. Decide on bytes: a locale's character count can be
-    # lower than the characters jq sees (jq turns each invalid byte into
-    # U+FFFD), but bytes never are. No locale encodes a character in more
-    # than 6 bytes, so a payload under a sixth of the cap in characters (most
-    # records) skips the byte count.
-    limit=$max
-    [ "$field_kb" -eq 0 ] || [ $((field_kb * 1024)) -ge "$limit" ] || limit=$((field_kb * 1024))
-    if [ $((rawlen * 6)) -gt "$limit" ]; then
-      _hook_telemetry_bytes rawbytes "$raw"
-      if [ "$rawbytes" -gt "$limit" ]; then
-        # Wrap the record program, unchanged, in the bounds stage, read from
-        # its own file only here so no other hook parses it (see the file's
-        # header). The raw payload is re-joined from the same field stream
-        # the record program reads. Should the file be unreadable, the record
-        # is still written, untrimmed. Only event records get here, and the
-        # error-tail step above only extends hook records, so the two
-        # wrappers never stack.
-        trim_def=''
-        IFS= read -r -d '' trim_def <"$_AGENTGUARD_LIB_DIR/telemetry-trim.jq" 2>/dev/null
-        if [ -n "$trim_def" ]; then
-          # shellcheck disable=SC2016 # jq variables, not shell expansions.
-          program="$trim_def"'(split("\u001f")[7:] | join("\u001f")) as $raw
-            | ('"$program"') | trim_record($raw)'
-        fi
-      fi
-    fi
-  fi
-
-  # Exiting anyway, so neither the restrictive umask nor noclobber can leak
-  # into caller state. The umask keeps records (which can hold secrets from
-  # tool output) owner-only. A root on a shared path (an override under /tmp,
-  # a shared XDG_STATE_HOME) could hold a session directory or temp file that
-  # another user pre-planted, so records are only written into a real
-  # directory this user owns, and noclobber opens the temp file O_EXCL rather
-  # than following a symlink planted at its name.
-  umask 077
-  set -C
-  # Check every directory AgentGuard owns below the root before creating
-  # anything inside it (the root itself may legitimately be reached through a
-  # user's own symlinked state dir).
-  [ -d "$root/sessions" ] || mkdir -p "$root/sessions" 2>/dev/null || [ -d "$root/sessions" ] || return 0
-  [ ! -L "$root/sessions" ] && [ -O "$root/sessions" ] || return 0
-  [ -d "$root/sessions/$agent" ] || mkdir "$root/sessions/$agent" 2>/dev/null || [ -d "$root/sessions/$agent" ] || return 0
-  [ ! -L "$root/sessions/$agent" ] && [ -O "$root/sessions/$agent" ] || return 0
-  [ -d "$dir" ] || mkdir "$dir" 2>/dev/null || [ -d "$dir" ] || return 0
-  [ ! -L "$dir" ] && [ -O "$dir" ] || return 0
-  stem="$end_us-$$-${hook#agent-hook-}"
-  tmp="$dir/.$stem.tmp"
-  _hook_telemetry_field ctx "$_HOOK_CTX"
-  _hook_telemetry_field cmd "${AGENTGUARD_CMD_TRIMMED:-}"
-  _hook_telemetry_field files "${AGENTGUARD_EDIT_FILES:-}"
-  _hook_telemetry_field server "${_HOOK_MCP_SERVER:-}"
-  # The group's stderr redirect also covers a failed `>"$tmp"` open (an
-  # unwritable or read-only tree), whose message would otherwise reach the
-  # host beside a block reason. `--rawfile`, not -R: jq's -R checks UTF-8 per
-  # ~4 KiB read and turns a character split across two reads into U+FFFD.
-  {
-    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' \
-      "$_HOOK_TELEMETRY_BLOCKS" \
-      "$_HOOK_TELEMETRY_WARNINGS" \
-      "$_HOOK_TELEMETRY_REMINDERS" \
-      "$ctx" \
-      "$cmd" \
-      "$files" \
-      "$server" \
-      "$raw" |
-      jq -nc --rawfile fields /dev/stdin \
-        --arg schema "$_AGENTGUARD_TELEMETRY_SCHEMA" \
-        --arg kind "$kind" \
-        --arg sec "${end_us:0:${#end_us}-6}" \
-        --arg frac "${end_us: -6}" \
-        --arg agent "$agent" \
-        --arg key "$key" \
-        --arg state_key "$_HOOK_SESSION_KEY" \
-        --arg launcher "${AGENTGUARD_SESSION_ID:-}" \
-        --arg event "$event" \
-        --arg hook "$hook" \
-        --arg pwd "${PWD:-}" \
-        --arg host "${HOSTNAME:-}" \
-        --arg pid "$$" \
-        --arg ppid "$PPID" \
-        --arg status "$status" \
-        --arg duration "$duration" \
-        --arg truncated "$truncated" \
-        --arg max "$max" \
-        --arg field_max "$((field_kb * 1024))" \
-        --arg decision "$_HOOK_TELEMETRY_DECISION" \
-        --argjson phases "$phases" \
-        --argjson phases_off "$phases_off" \
-        --argjson hm_exit "${_HOOK_HM_RAN_RC:-null}" \
-        ${tail_args[@]+"${tail_args[@]}"} \
-        "\$fields | $program" >"$tmp" &&
-      mv -f "$tmp" "$dir/$stem.json"
-  } 2>/dev/null
-  [ -e "$tmp" ] && rm -f "$tmp" 2>/dev/null
-  return 0
+# The record writer lives in hook-record.sh, sourced only by the EXIT trap
+# when telemetry is enabled (see its header). Defined where the writer used to
+# be, so a crash while this file loads leaves the trap exactly as unable to
+# write a record as before. Called once, in the record subshell, so the file's
+# definitions win, as they did when they lived here.
+_HOOK_RECORD_LOADED=''
+_hook_load_record() {
+  _hook_load_module _HOOK_RECORD_LOADED hook-record.sh _HOOK_RECORD_MODULE_READY
 }
 
 # --- Agent identification ---

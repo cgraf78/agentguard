@@ -38,10 +38,28 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   keeps the store bounded (retention, size cap, keep-free, maintenance lock);
   only `agentguard-telemetry` and `agent-hook-telemetry`'s SessionStart
   background job source it, so hooks never parse it on their hot path.
-  `telemetry-trim.jq` holds the size bounds (field trim and payload cap) the
-  record writer applies to a large event record; the writer reads it only
-  for such a record. The layout and schema are documented in
-  `docs/telemetry.md`.
+  `hook-record.sh` is the record writer; the `EXIT` trap sources it only
+  when telemetry is enabled. `telemetry-trim.jq` holds the size bounds (field
+  trim and payload cap) the writer applies to a large event record, and
+  `telemetry-error-tail.jq` the `error_tail` of a hook record whose guard
+  failed; the writer reads each only for such a record. The layout and
+  schema are documented in `docs/telemetry.md`.
+- `hook-hive-memory.sh` (the `hm` exchange and delivery tracking) and
+  `hook-timeout.sh` (`_hook_timeout_prefix`) are loaded on first use through
+  `_hook_load_hive_memory` and `_hook_load_timeout`; their entry points in
+  `hook-helpers.sh` are stubs that load the module and call again. Bash parses
+  a whole file on every source, so code most hook calls never run stays out
+  of `hook-helpers.sh`. Extensions may call the stubbed entry points
+  (`_hook_hm_session_start`, `_hook_hm_prompt_submit`,
+  `_hook_hm_context_reset`, `_hook_hm_project_hint`, and
+  `_hook_timeout_prefix`) and the Hive Memory helpers that stay in
+  `hook-helpers.sh` (`_hook_hm_tool_complete`, `_hook_hm_tool_status`,
+  `_hook_hm_prompt_text`, `_hook_hm_stop`). Every other function in these
+  modules and in `hook-record.sh` (for example `_hook_hm_delivery_policy`,
+  `_hook_hm_track`, `_hook_telemetry_key`) is internal and undefined until
+  its module loads, and a load replaces any same-named function an
+  extension defined before it, so extensions cannot override module
+  functions.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,
@@ -137,7 +155,7 @@ their JSON payload, so their richer session-state precedence remains in
   executed entry points exit with status 2 rather than continuing
   unguarded when no compatible Bash is available or a fixed inspection or
   scrub tool fails.
-- `jq` for hook payload parsing and JSON responses.
+- `jq` 1.6 or newer for hook payload parsing and JSON responses.
 - `cgraf78/sley` is a hard runtime dependency for hooks that format files.
   `agent-hook-post-edit` invokes the PATH-visible `sley hook format --stdin`
   batch CLI (falling back to `sley hook format-file` per file on older
@@ -284,8 +302,8 @@ knob gate before anything else runs.
   output string, and Muse's JSON envelope string, unwrapped only when the
   detected runtime is Muse)
 - Hive Memory adapters: `_hook_hm_session_start`, `_hook_hm_prompt_submit`,
-  `_hook_hm_tool_complete`, `_hook_hm_stop`, `_hook_hm_context_reset`
-  (delivery-tracking policy per runtime lives in `_hook_hm_delivery_policy`)
+  `_hook_hm_tool_complete`, `_hook_hm_stop`, `_hook_hm_context_reset`; the
+  delivery-tracking policy per runtime is internal to `hook-hive-memory.sh`
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
 - state helpers: `_hook_edit_churn_file <path>`,
