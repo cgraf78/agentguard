@@ -137,11 +137,11 @@ _run_hook "$TELEMETRY_HOOK" "$(jq -cn '{tool_response:{stdout:("e" * 65537)}}')"
 _assert_eq "trim: one character over the cap is trimmed" "65536 65537" \
   "$(jq -r '"\(.payload.tool_response.stdout | length) \(.payload_trimmed[0].chars)"' "$SESSION_DIR"/*.json)"
 
-# The cap counts characters, not bytes, and never splits one. (Kept under
-# 4 KiB: jq -R mangles multibyte text across its 4 KiB read chunks.)
+# The cap counts characters, not bytes, and never splits one, also in a
+# payload past jq's 4 KiB read chunks.
 _fresh_root
 AGENTGUARD_TELEMETRY_MAX_FIELD_KB=1 _run_hook "$TELEMETRY_HOOK" \
-  "$(jq -cn '{tool_response:{stdout:("é" * 1500)}}')"
+  "$(jq -cn '{tool_response:{stdout:("é" * 3000)}}')"
 _assert_eq "trim: multibyte text trimmed by character" "true" \
   "$(jq -r '.payload.tool_response.stdout == ("é" * 1024)' "$SESSION_DIR"/*.json)"
 

@@ -53,7 +53,7 @@ Requirements:
   `agent-hook-pre-bash` blocks every shell command; macOS's `/bin/bash` 3.2 is
   too old, so install Homebrew Bash there. See [Dependencies](#dependencies)
   for why the path is fixed.
-- `jq`.
+- `jq` 1.6 or newer.
 - For post-edit formatting, which is always on, and lint, which is on by
   default: [sley](https://github.com/cgraf78/sley) and
   [checkrun](https://github.com/cgraf78/checkrun), plus checkrun's own
@@ -339,7 +339,7 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   executed entry points exit with status 2 rather than continuing
   unguarded when no compatible Bash is available or a fixed inspection or
   scrub tool fails.
-- `jq` for hook payload parsing and JSON responses.
+- `jq` 1.6 or newer for hook payload parsing and JSON responses.
 - OpenCode supplies the Node.js runtime for its adapter. On POSIX systems, the
   adapter uses Python 3 and `ps` when available to sweep an entire timed-out
   process session. Python runs in isolated mode from a neutral directory;

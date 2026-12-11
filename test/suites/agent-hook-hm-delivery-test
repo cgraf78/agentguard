@@ -75,12 +75,22 @@ if [ -n "${HM_FILL:-}" ]; then
     prev=$arg
   done
   count=$budget pad=''
-  if [ "$json" = 1 ] && [ "$HM_FILL" = '"' ]; then
-    # Each quote escapes to two bytes; an odd budget gets one plain byte.
+  # Bytes, counted by wc: Android's libc treats even the C locale as UTF-8,
+  # so ${#HM_FILL} would count one character there.
+  width=$(printf '%s' "$HM_FILL" | wc -c)
+  width=${width//[!0-9]/}
+  if [ "$width" = 2 ] || { [ "$json" = 1 ] && [ "$HM_FILL" = '"' ]; }; then
+    # Each quote escapes to two bytes, and a two-byte UTF-8 character is two
+    # bytes either way; an odd budget gets one plain byte.
     count=$((budget / 2))
     [ $((budget % 2)) = 0 ] || pad=m
   fi
-  body=$(head -c "$count" /dev/zero | tr '\0' "$HM_FILL")$pad
+  if [ "$width" = 2 ]; then
+    printf -v body '%*s' "$count" ''
+    body=${body// /$HM_FILL}$pad
+  else
+    body=$(head -c "$count" /dev/zero | tr '\0' "$HM_FILL")$pad
+  fi
   response=$(jq -cn --arg body "$body" '{warnings: [], actions: [{kind: "inject_context", body: $body}]}')
 elif [ -n "${HM_RESPONSE:-}" ] && [ -f "$HM_RESPONSE" ]; then
   response=$(cat "$HM_RESPONSE")
@@ -553,8 +563,10 @@ _assert_file_missing "claude: a full budget leaves no reset pending" "$(dirty_ma
 odd_repo=$(_tmpdir)
 git init -q "$odd_repo"
 for i in 1 2 3 4 55; do touch "$odd_repo/untracked-file-$i"; done
+# The two-byte UTF-8 fill runs past jq's 4 KiB read chunks: a character split
+# there must not be measured as larger and dropped.
 for repo in "$dirty_repo" "$odd_repo"; do
-  for fill in m '"'; do
+  for fill in m '"' "$(printf '\303\251')"; do
     _delivery_case
     out=$(cd "$repo" && _run_hook agent-hook-session-start muse s-muse \
       "$(jq -cn '{session_id: "s-muse", source: "startup"}')" HM_FILL="$fill")
