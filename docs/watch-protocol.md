@@ -281,20 +281,20 @@ missed one, and the producer's push-race guard covers an early check).
   `--disable-auto`, or `--help`. "The same" means the same key on both sides
   (a URL, or `-R` plus a number); a bare number, a branch, or no argument
   never matches, since what it names depends on the checkout and branch gh
-  runs in, which the command can change in between. So
-  `gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash` arms and
-  reminds nothing. A create is always recorded (a proven merge or close
-  then forgets it, so a later reopen can revive it). When the status does
-  not prove the end (`gh pr ready 12 -R o/r | tail -1; gh pr merge 12 -R
-  o/r --squash`, where a refused merge still exits 0, or a runtime that
-  reports no status), the re-arm stays with its reminder, and a re-arm
-  naming one recorded pull request (by URL, `-R` plus a number, or a bare
-  number that matches one key of the session, without `GH_REPO`) also gets
-  the one-shot `git pr-watch <url>` advice described below, once per
-  prompt: if the merge went through, that publishes the merged result and
-  the obligation is met without a waiting watcher. None is due when the
-  producer already reports the pull request ended after it was recorded
-  (except after a reopen) or its repository runs no checks.
+  runs in, which the command can change in between. So, in a session that
+  recorded it, `gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash`
+  forgets the pull request and reminds nothing. A create is always
+  recorded (a proven merge or close then forgets it, so a later reopen can
+  revive it). When the status does not prove the end
+  (`gh pr ready 12 -R o/r | tail -1; gh pr merge 12 -R o/r --squash`, where
+  a refused merge still exits 0, or a runtime that reports no status), the
+  re-arm stays with its reminder, and its pull request, when the session
+  recorded it (or forgot it, for a reopen), also gets the one-shot
+  `git pr-watch <url>` advice described below, once per prompt: if the
+  merge went through, that publishes the merged result and the obligation
+  is met without a waiting watcher. None is due when the producer already
+  reports the pull request ended after it was recorded (except after a
+  reopen) or its repository runs no checks.
 
   Redirection words (`2>&1`, `>log`) are never read as a target. A command
   that only merges or closes gives no checks-started reminder. When its
@@ -534,8 +534,8 @@ watcher basename.
   the pull request to the queue, or enables auto-merge while its checks run,
   and a merge of a pull request already in a queue exits 0 whatever its
   options (`--admin` and `--delete-branch` included). Neither says so unless
-  gh writes to a terminal. Both are forgotten anyway, and a create or
-  re-arm earlier in the same command is not made, so a queue that later
+  gh writes to a terminal. Both are forgotten anyway (and a same-key
+  re-arm earlier in an `&&` chain is not made), so a queue that later
   rejects the pull request reminds nobody. Telling them apart would take
   parsing gh's display text or asking GitHub; AgentGuard does neither.
 - Localized git translates `[new tag]`, so a localized tag-only push counts as

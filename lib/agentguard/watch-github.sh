@@ -706,7 +706,7 @@ _hook_gh_git_runs() {
 # (_hook_gh_mark_ended_arms) for the watch pass to drop. Succeeds when any
 # of them was.
 _hook_gh_classify() {
-  local fragment found=1
+  local fragment found=1 key
   local -a ends=()
   _HOOK_GH_W_CREATES='' _HOOK_GH_W_PUSH='' _HOOK_GH_W_PUSH_FRAGMENT=''
   _HOOK_GH_W_STARTS='' _HOOK_GH_W_ENDS=''
@@ -726,8 +726,10 @@ _hook_gh_classify() {
       case "$_HOOK_GH_W_SUB" in
         merge | close)
           _hook_gh_pr_ending "$fragment" || continue
-          ends+=("${#_HOOK_GH_W_TARGETS[@]} $_HOOK_GH_W_TARGET")
           _hook_gh_pr_target_named || continue
+          # Only a key can match a re-arm (_hook_gh_same_target).
+          _hook_gh_target_key key "$_HOOK_GH_W_TARGET"
+          [ -z "$key" ] || ends+=("${#_HOOK_GH_W_TARGETS[@]} $_HOOK_GH_W_TARGET")
           _HOOK_GH_W_TARGETS+=("forget $_HOOK_GH_W_TARGET")
           _HOOK_GH_W_ENDS=1
           found=0
@@ -774,10 +776,11 @@ _hook_gh_classify() {
 }
 
 # Mark in _HOOK_GH_W_ENDED_ARMS (" <index> ...") each `rearm` or `revive` in
-# _HOOK_GH_W_TARGETS that a later merge or close of the same pull request in
-# the same command ends: `gh pr ready 12 | tail -1; gh pr merge 12 --squash`
-# would otherwise arm a Stop block for a pull request the agent just
-# merged. Each argument is "<position> <repo> <arg>": the merge or close
+# _HOOK_GH_W_TARGETS that a later merge or close of the same pull request
+# (_hook_gh_same_target) in the same command ends: `gh pr ready 12 -R o/r
+# && gh pr merge 12 -R o/r --squash` would otherwise arm a Stop block for a
+# pull request the agent just merged. Each argument is "<position> <repo>
+# <arg>": the merge or close
 # came after the first <position> targets. Marking changes nothing yet; the
 # watch pass decides once it knows whether the status proves the merge
 # (_hook_gh_drop_ended_arms).
@@ -798,20 +801,19 @@ _hook_gh_mark_ended_arms() {
   done
 }
 
-# Settle the marked re-arms (_hook_gh_mark_ended_arms, which only marks a
-# sure match) in _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more the
-# status proves the merge or close succeeded, so each simply goes.
+# Settle the marked re-arms (_hook_gh_mark_ended_arms, which marks only a
+# same-key match) in _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more
+# the status proves the merge or close succeeded, so each simply goes.
 # Otherwise (a pipe, `;`, or `if` can hide a refused merge's failure, or the
 # runtime reports no status) the re-arm stays, so the Stop obligation
-# stands whatever happened, and a re-arm naming one recorded pull request at
-# reconcile level $2 also gets its label into _HOOK_GH_W_RECONCILE_LABELS
-# (see _hook_gh_reconcile_label): a one-shot `git pr-watch <url>` publishes
-# the merged result that satisfies it at once, and if the merge was refused
-# the obligation is still there. Records the dropped indexes in
-# _HOOK_GH_W_DROPPED_IDX and recomputes _HOOK_GH_W_STARTS when anything
-# went.
+# stands whatever happened, and its pull request's label joins
+# _HOOK_GH_W_RECONCILE_LABELS (see _hook_gh_reconcile_label): a one-shot
+# `git pr-watch <url>` publishes the merged result that satisfies it at
+# once, and if the merge was refused the obligation is still there.
+# Records the dropped indexes in _HOOK_GH_W_DROPPED_IDX and recomputes
+# _HOOK_GH_W_STARTS when anything went.
 _hook_gh_drop_ended_arms() {
-  local forget="$1" level="$2" i target keep=() dropped=0
+  local forget="$1" i target keep=() dropped=0
   _HOOK_GH_W_DROPPED_IDX=' '
   [ "${_HOOK_GH_W_ENDED_ARMS:- }" != ' ' ] || return 0
   for ((i = 0; i < ${#_HOOK_GH_W_TARGETS[@]}; i++)); do
@@ -823,8 +825,8 @@ _hook_gh_drop_ended_arms() {
           _HOOK_GH_W_DROPPED_IDX="$_HOOK_GH_W_DROPPED_IDX$i "
           continue
         fi
-        if _hook_gh_reconcile_label "${target#* }" "$level" "${target%% *}" &&
-          [ -n "$_HOOK_GH_W_RECONCILE_LABEL" ]; then
+        _hook_gh_reconcile_label "${target#* }" "${target%% *}"
+        if [ -n "$_HOOK_GH_W_RECONCILE_LABEL" ]; then
           case " $_HOOK_GH_W_RECONCILE_LABELS " in
             *" $_HOOK_GH_W_RECONCILE_LABEL "*) ;;
             *) _HOOK_GH_W_RECONCILE_LABELS="$_HOOK_GH_W_RECONCILE_LABELS $_HOOK_GH_W_RECONCILE_LABEL" ;;
@@ -845,44 +847,22 @@ _hook_gh_drop_ended_arms() {
   fi
 }
 
-# Whether target $1 ("<repo|-> <arg>") names exactly one recorded, open
-# pull request at reconcile level $2 (1: a URL, or a repository plus a
-# number; 2: also a bare number that matches one key of the session, open
-# or not, and that one open). Sets _HOOK_GH_W_RECONCILE_LABEL to its URL label,
-# or empty when no check is due: the producer already reports it ended
-# after it was recorded (not for op $3 `revive`: a reopen makes that report
+# Store in _HOOK_GH_W_RECONCILE_LABEL the URL label of the pull request
+# target $1 ("<repo> <arg>", a key: see _hook_gh_target_key) names when the
+# session recorded it (or forgot it, for op $2 `revive`, which brings it
+# back), or empty when no check is due: the producer already reports it
+# ended after it was recorded (not for a revive: a reopen makes that report
 # stale), or its repository runs no checks.
 _hook_gh_reconcile_label() {
-  local level="$2" op="${3:-rearm}" repo arg key='' name owner count=0 open='' state base id
+  local op="${2:-rearm}" key base id
   _HOOK_GH_W_RECONCILE_LABEL=''
-  repo="${1%% *}"
-  arg="${1#* }"
-  arg="${arg#\#}"
-  if _hook_gh_pr_key_scope "$arg" >/dev/null; then
-    key="$_HOOK_GH_PR_KEY"
-  elif [[ "$arg" =~ ^[1-9][0-9]*$ ]]; then
-    if [ "$repo" != - ]; then
-      name="${repo##*/}"
-      owner="${repo%/*}"
-      owner="${owner##*/}"
-      _hook_gh_owner_repo_ok "$owner" "$name" || return 1
-      _hook_gh_lower key "${owner}_${name}_$arg"
-    else
-      [ "$level" -ge 2 ] || return 1
-      while read -r name _ state; do
-        [[ "$name" == *"_$arg" ]] || continue
-        count=$((count + 1))
-        [ "$state" != open ] || open="$name"
-      done < <(_hook_watch_list "$_HOOK_GH_PR_TOOL_DIR" forgotten)
-      [ "$count" = 1 ] && [ -n "$open" ] || return 1
-      key="$open"
-    fi
-  else
-    return 1
-  fi
-  _hook_watch_session_dir base || return 1
-  _hook_watch_tool_id "$_HOOK_GH_PR_TOOL_DIR" id || return 1
-  _hook_watch_read_key "$base/$id/keys/$key" || return 1
+  _hook_gh_target_key key "$1"
+  [ -n "$key" ] || return 0
+  _hook_watch_session_dir base || return 0
+  _hook_watch_tool_id "$_HOOK_GH_PR_TOOL_DIR" id || return 0
+  _hook_watch_read_key "$base/$id/keys/$key" ||
+    { [ "$op" = revive ] && _hook_watch_read_key "$base/$id/forgotten/$key"; } ||
+    return 0
   ! _hook_gh_scope_unchecked "$_HOOK_WATCH_KEY_SCOPE" || return 0
   if [ "$op" != revive ] && _hook_watch_roots "$_HOOK_GH_PR_TOOL_DIR" &&
     _hook_watch_terminal "$key" &&
@@ -1280,7 +1260,7 @@ _hook_gh_checks_reminder() {
 # skipped as a repeat within the prompt, or found not due.
 _hook_gh_watch_pass() {
   local text="$1" output="$2" status="$3" background="$4" watch="${5:-}"
-  local hint command advice key known lead reconcile=0 forget=0 level
+  local hint command advice key known lead reconcile=0 forget=0
   _HOOK_GH_W_LABELS=''
   _HOOK_GH_W_RECONCILE_LABELS=''
   _HOOK_GH_WATCH_LABELS=''
@@ -1345,20 +1325,16 @@ _hook_gh_watch_pass() {
     fi
     [ -z "$_HOOK_GH_W_CREATES" ] || _hook_gh_record_output "$output" "$hint"
     [ -d "$_HOOK_STATE_DIR/watch" ] || _HOOK_GH_W_TARGETS=()
-    # How far a target may be resolved without a proven status: GH_REPO
-    # (set in the command or inherited) points gh at another repository
-    # than the checkout's, so a bare number names nothing for sure.
-    level=2
-    [ -z "${GH_REPO:-}" ] || level=1
-    case "$text ${AGENTGUARD_CMD_TRIMMED:-}" in *GH_REPO*) level=1 ;; esac
     # Re-arms the command then merged or closed: a proven merge drops them,
     # an unproven one keeps them and adds a one-shot check.
-    _hook_gh_drop_ended_arms "$forget" "$level"
+    _hook_gh_drop_ended_arms "$forget"
     # A standalone merge/close with no status needs the producer's final
     # state instead. Reuse exactly the conservative target resolver above;
     # never guess a repository from an ambiguous bare number.
-    if [ "$background" = 0 ] && [ -z "$known" ] && [ -z "$_HOOK_GH_W_STARTS" ]; then
-      reconcile="$level"
+    if [ -z "$known" ] && [ -z "$_HOOK_GH_W_STARTS" ] && [ "$background" = 0 ]; then
+      reconcile=2
+      [ -z "${GH_REPO:-}" ] || reconcile=1
+      case "$text ${AGENTGUARD_CMD_TRIMMED:-}" in *GH_REPO*) reconcile=1 ;; esac
     fi
     _hook_gh_apply_targets "$forget" "$reconcile"
     if [ -n "$_HOOK_GH_W_PUSH" ] && [ -d "$_HOOK_STATE_DIR/watch" ]; then

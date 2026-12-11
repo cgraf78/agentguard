@@ -639,8 +639,20 @@ printf 'abc closed 2000\n' >"$PRODUCER/done/o_r_12"
 _run "$POST_BASH" claude "$(_payload "gh pr reopen $URL_O_R_12 2>&1 | tail -1; gh pr merge $URL_O_R_12 --squash 2>&1 | tail -2")"
 _assert_contains "stale closed record: the reopen still gets its check" "git pr-watch $URL_O_R_12" "$(_context)"
 _producer_reset
-# GH_REPO lowers a bare number to unresolvable, so the re-arm stays.
-_assert_eq "GH_REPO: a bare-number re-arm stays" "o_r_13 " "$(_ended_by "GH_REPO=o/r gh pr ready 13; gh pr merge 13 --squash")"
+# A reopen of a forgotten pull request behind an unproven merge revives it
+# and gets the check too.
+_new_sid
+_seed_key o_r_12 1000 o_r "$URL_O_R_12"
+mkdir -p "$(_session_tool)/forgotten"
+mv "$(_session_tool)/keys/o_r_12" "$(_session_tool)/forgotten/o_r_12"
+_run "$POST_BASH" claude "$(_payload "gh pr reopen $URL_O_R_12 | tail -1; gh pr merge $URL_O_R_12 --squash")"
+_assert_file_exists "forgotten reopen: revived" "$(_session_tool)/keys/o_r_12"
+_assert_contains "forgotten reopen: gets its check" "git pr-watch $URL_O_R_12" "$(_context)"
+# A bare number never matches, so it gets no check: just the re-arm and its
+# reminder.
+_ended_by "gh pr ready 13 | cat; gh pr merge 13 --squash" >/dev/null
+_assert_not_contains "bare number: no one-shot check" "Confirm its final state" "$(_context)"
+_assert_contains "bare number: the labelled reminder" "started checks on https://github.com/o/r/pull/13" "$(_context)"
 # Nothing recorded yet: the general reminder, as before.
 _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r | tail -1; gh pr merge 12 -R o/r --squash")"

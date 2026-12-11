@@ -723,9 +723,10 @@ To add a new managed agent runtime:
   (`AGENTGUARD_PR_WATCH_HINT` replaces that advice everywhere;
   `AGENTGUARD_WATCH=0` turns obligations off). `AGENTGUARD_PR_WATCH_UNCHECKED`
   lists repositories that run no checks (space-separated `owner/repo`,
-  matched whole and case-insensitively): their pull requests are never
-  recorded or re-armed and draw no reminder, since a watcher could only
-  report "no checks". Remove a repository from the list once it gains
+  matched whole and case-insensitively): their pull requests are not
+  recorded or re-armed, and a command that started checks only there draws
+  no reminder, since a watcher could only report "no checks" (see the watch
+  protocol for what counts as placed there). Remove a repository from the list once it gains
   checks, or its pull requests go unwatched. Hook extensions that unwrap
   commands run the same pass through `_hook_gh_watch_pass`. See
   [`docs/watch-protocol.md`](docs/watch-protocol.md). Output extraction is
