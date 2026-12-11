@@ -948,7 +948,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i
+      local frag cw word i grep_frag grep_rest grep_recursive
       local -a words=()
 
       while IFS= read -r frag; do
@@ -1003,21 +1003,37 @@ case "$-" in
               # too, and grep really receives `-r`).
               words=()
               _fragment_token_words "$frag" words
-              for word in "${words[@]}"; do
-                [ "$word" = "--" ] && break
-                [[ "$word" == -* ]] || continue
-                if [[ "$word" == --* ]]; then
-                  [ "$word" = "--recursive" ] && {
-                    _GUARD_GREP_RECURSIVE=1
-                    break
-                  }
-                else
-                  [[ "${word#-}" == *[rR]* ]] && {
-                    _GUARD_GREP_RECURSIVE=1
-                    break
-                  }
-                fi
-              done
+              grep_recursive=0
+              _grep_words_recursive 0 "${words[@]}" && grep_recursive=1
+              # A `-r` inside a substitution belongs to the command it runs
+              # (`grep X <(sl cat -r REV f)`), which is classified as its own
+              # fragment. When the scan above flags one, rescan with the
+              # substitutions masked out; the builtin match keeps every other
+              # fragment off the mask. The rescan can only clear a block,
+              # never add one. The payload extractor stops at two nesting
+              # levels, so a substitution holding a grep keeps the verdict.
+              # shellcheck disable=SC2016 # Literal substitution openers.
+              if [ "$grep_recursive" -eq 1 ]; then
+                case "$frag" in
+                  *'$('* | *'<('* | *'>('* | *'`'*)
+                    if _mask_substitutions "$frag" grep_frag; then
+                      # Compare `grep` counts with quotes, backslashes, and
+                      # `$` removed, so `gr\ep` or `gr$'e'p` still counts.
+                      word="${frag//[\'\"\\\$]/}"
+                      grep_rest="${grep_frag//[\'\"\\\$]/}"
+                      i=$((${#word} - ${#grep_rest}))
+                      word="${word//grep/}"
+                      grep_rest="${grep_rest//grep/}"
+                      if [ $((${#word} - ${#grep_rest})) -eq "$i" ]; then
+                        words=()
+                        _fragment_token_words "$grep_frag" words
+                        _grep_words_recursive 1 "${words[@]}" || grep_recursive=0
+                      fi
+                    fi
+                    ;;
+                esac
+              fi
+              [ "$grep_recursive" -eq 0 ] || _GUARD_GREP_RECURSIVE=1
             fi
             ;;
 

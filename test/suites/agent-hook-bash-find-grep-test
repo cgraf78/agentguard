@@ -2,6 +2,7 @@
 # agent-hook-bash-find-grep-test — pre-bash find/grep and absorb guards.
 
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck disable=SC2016 # command fixtures hold literal substitutions.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
 . "$AGENTGUARD_TEST_HELPERS"
 
@@ -115,6 +116,147 @@ _assert_eq "grep --recursive: blocked" "2" "$HOOK_EXIT"
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"grep -- -r"}}'
 _assert_eq "grep -- -r: not blocked" "0" "$HOOK_EXIT"
 _assert_not_contains "grep -- -r: no BLOCKED" "BLOCKED" "$HOOK_STDERR"
+
+# Run pre-bash on command $1 and store its exit status in GREP_EXIT.
+_grep_case() {
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$1" '{tool_input:{command:$c}}')"
+  GREP_EXIT=$HOOK_EXIT
+}
+
+# Assert that command $1 is blocked by the grep -r rule itself (not by
+# another guard), under description $2.
+_grep_blocked() {
+  _grep_case "$1"
+  _assert_eq "$2: blocked: $1" "2" "$GREP_EXIT"
+  _assert_contains "$2: names rg: $1" "use rg instead of grep -r" "$HOOK_STDERR"
+}
+
+# A `-r` inside a substitution belongs to the command the substitution runs,
+# not to grep. That command is still classified as its own fragment.
+for cmd in 'grep -n PAT <(sl cat -r REV file)' \
+  "grep -n PAT \$(sl log -r . -T '{files}')" \
+  'grep -n PAT `sl log -r .`' \
+  'grep -n PAT >(tee -r) file' \
+  'grep -n PAT $(echo $(sl log -r .)) file' \
+  'grep -n PAT $(echo `sl log -r .`) file' \
+  "grep -n PAT <(echo \$'a)' -r) file" \
+  'grep -n PAT <(echo ")" -r) file'; do
+  _grep_case "$cmd"
+  _assert_eq "grep with -r only inside a substitution: not blocked: $cmd" "0" "$GREP_EXIT"
+done
+_grep_blocked 'grep -n X <(sl cat -r REV f) -r .' "grep -r beside a substitution"
+_grep_blocked 'grep -n X $(cat f) -r .' "grep -r after a command substitution"
+_grep_blocked 'grep -n X "$(grep -r Y .)" f' "grep -r inside a substitution, classified itself"
+# A substitution glued into an option word may spell -r.
+_grep_blocked 'grep -$(printf r)n X .' "grep option built from a substitution"
+# Openers that do not substitute stay grep's words: quoted ones are prose, an
+# escaped one is literal, and `<(` inside double quotes is literal. Each case
+# keeps `-r` between an opener and a closer, so wrongly masking the opener
+# would swallow the flag.
+_grep_blocked "grep -n '\$(' -r . ')'" "grep single-quoted \$("
+_grep_blocked 'grep -n "<(" -r . ")"' "grep double-quoted <("
+_grep_blocked 'grep -n \$( -r . \)' "grep escaped \$("
+_grep_blocked "grep -n \$'\\'\$(' -r . \$'\\')'" "grep ANSI-quoted \$("
+_grep_blocked 'grep -n X $(echo "(") -r . $(echo ")")' "grep quoted paren inside a substitution"
+# A substitution that never closes, or holds a comment or heredoc whose text
+# could hide a parenthesis, falls back to the unmasked scan.
+_grep_blocked 'grep -n X $(echo -r .' "grep -r in an unclosed substitution"
+_grep_blocked 'grep -n X `echo -r .' "grep -r in an unclosed backtick"
+_grep_blocked $'grep -n X <(echo # (\n) -r . # )' "grep comment inside a substitution"
+_grep_blocked $'grep -n X $(true) $(# (\n) -r . )' "grep comment opening a substitution"
+_grep_blocked $'grep -n X <(# (\n) -r . )' "grep comment opening a process substitution"
+_grep_blocked $'grep -n X $( (true)#(\n) -r . )' "grep comment after a subshell"
+_grep_blocked $'grep -n X $(cat <<EOF\n(\nEOF\n) -r . )' "grep heredoc inside a substitution"
+# So does one whose end is in doubt: a quoted nested substitution, a quote
+# inside `${...}`, or a trailing unclosed quote.
+_grep_blocked 'grep hi $(echo "$(echo "(")") -r . "$(echo ")")"' "grep quoted nested substitution"
+_grep_blocked 'grep X $(echo ${x:-"("}) -r . ${y:-")"}' "grep quote inside a parameter expansion"
+_grep_blocked "grep X \$(true) -r . 'unclosed" "grep trailing unclosed quote"
+# Parentheses inside `${...}` within a substitution do not count.
+_grep_blocked 'grep X $(echo ${x:-(}) -r . ${y:-)}' "grep parens inside a parameter expansion"
+# The placeholder cannot fuse with a following quote into `$'...'`.
+_grep_blocked "grep -n X \$(true)'\\' -r . '\\'" "grep substitution before a quote"
+# A grep inside a substitution keeps the unmasked scan: the payload extractor
+# stops at two nesting levels and would not classify it.
+_grep_blocked 'grep X $(echo $(echo $(grep -r Y .)))' "grep -r nested three levels deep"
+_grep_blocked 'grep X `echo \`grep -r Y .\``' "grep -r in nested backticks"
+for cmd in "grep -n PAT <(echo \$'\\'' -r) file" \
+  'grep -n PAT <(echo ab#c -r) file' \
+  'grep -n PAT <(echo `echo a #b` -r) file' \
+  "grep -n \"\$'\" <(a -r) \"'\""; do
+  _grep_case "$cmd"
+  _assert_eq "grep with -r only inside a substitution: not blocked: $cmd" "0" "$GREP_EXIT"
+done
+
+# A substitution in an option's value cannot turn on recursion; one in an
+# option word that already spells recursion keeps the block.
+for cmd in 'grep --file=<(sort f) g' 'grep -f<(echo X) f' 'grep --color=$(echo auto) X f' \
+  'grep -m$(echo 1) X f' 'grep --max-count=$(wc -l <f) X g'; do
+  _grep_case "$cmd"
+  _assert_eq "grep substitution in an option value: not blocked: $cmd" "0" "$GREP_EXIT"
+done
+for cmd in 'grep -n$(printf r) X .' 'grep -rn$(echo) X .'; do
+  _grep_blocked "$cmd" "grep substitution in a recursive option word"
+done
+
+# More ways a substitution's end or contents stay in doubt.
+_grep_blocked 'grep X $(: ${x:-{}) -r . $(: })' "grep brace inside a parameter expansion"
+_grep_blocked "grep X \$(echo \${x:-'}'}) -r . ')'\\'" "grep quote inside a parameter expansion"
+_grep_blocked 'grep X $(echo ${x:-${y}(}) -r . ${z:-${w})}' "grep nested parameter expansion"
+_grep_blocked $'grep X $(echo ${x:-$(echo })} # $((\n) -r . <(case a in a) :\nesac)' \
+  "grep substitution inside a parameter expansion"
+_grep_blocked 'grep X $(echo "${x:-"("}") -r . "${y:-")"}"' "grep quoted parameter expansion in a substitution"
+_grep_blocked "grep X \$(echo \"\`echo \")\"\`\") -r . '\`\"'\\'" "grep quoted backtick in a substitution"
+_grep_blocked 'grep X f <(cat <(cat <(grep -r Y >&2)))' "grep -r nested under process substitutions"
+_grep_blocked 'grep X <(cat <(cat <(gr\ep -r Y .)))' "grep -r nested with an escaped name"
+_grep_blocked "grep -n X \$(: \$(: \$(gr\$'e'p -r Y .)))" "grep -r nested with an ANSI-quoted name"
+
+# Every other recursive grep stays blocked, even over plain files.
+for cmd in 'grep -rn X a.py' 'grep -rn X a.py b.py' 'grep -n X -r file.py' 'grep -rn X dir/*.py'; do
+  _grep_blocked "$cmd" "grep -r over files"
+done
+
+# The substitution scanner must agree with the payload extractor on where
+# substitutions are: each masked span is a payload the guards classify. (The
+# extractor also reads `<(` inside double quotes as a substitution; the mask
+# leaving it as grep's text is the stricter reading.)
+# Rebuilding the masked text by replacing each extracted payload's own
+# substitution with the placeholder must give exactly what the mask produced.
+# (The extractor still miscounts a parenthesis inside `${...}` and then
+# extracts nothing; that gap predates the mask, and a grep inside such a
+# substitution keeps the unmasked scan.)
+for cmd in 'grep X <(a -r) $(b -r) `c -r` >(d -r)' 'grep "$(a)" '\''$(b)'\'' \$(c)' \
+  'grep $(a $(b) `c`) x' "grep \$(echo \$'a)' ')') x" 'grep $(echo `a #b` -r) x'; do
+  result=$(
+    bash -c '
+      source "$1" || exit 1
+      _mask_substitutions "$2" m || { echo "mask failed"; exit 0; }
+      rebuilt=$2
+      while IFS= read -r -d "" p; do
+        for open in "\$(" "<(" ">("; do
+          if [[ "$rebuilt" == *"$open$p)"* ]]; then
+            rebuilt=${rebuilt/"$open$p)"/"$_MASKED_SUBSTITUTION"}
+            continue 2
+          fi
+        done
+        rebuilt=${rebuilt/"\`$p\`"/"$_MASKED_SUBSTITUTION"}
+      done < <(_executable_expansion_payloads "$2")
+      [ "$rebuilt" = "$m" ] && echo same || printf "%s | %s\n" "$m" "$rebuilt"
+    ' _ "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" "$cmd" 2>&1
+  )
+  _assert_eq "masked spans match extracted payloads: $cmd" "same" "$result"
+done
+
+# A mask cut short by the deadline fails rather than hiding the rest.
+result=$(
+  bash -c '
+    source "$1" || exit 1
+    _AGENTGUARD_DEADLINE=$SECONDS
+    big=$(printf "x%.0s" $(seq 1 600))
+    _mask_substitutions "grep $big \$(a) -r ." m && echo masked || echo failed
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" 2>&1
+)
+_assert_eq "mask past the deadline fails" "failed" "$result"
 
 # `git absorb` creates fixup commits but leaves the caller to remember the
 # follow-up autosquash rebase. Agents should use the wrapper that performs the

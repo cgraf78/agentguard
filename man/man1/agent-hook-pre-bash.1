@@ -26,6 +26,32 @@ overrides it. Interactive pagers, nonempty
 .BR MANOPT ,
 and unsupported output modes remain blocked.
 .PP
+A recursive
+.B grep
+.RB ( -r ,
+.BR -R ,
+.BR --recursive )
+is blocked in favor of
+.BR rg .
+A
+.B -r
+inside a command or process substitution
+.RB ( $(...) ,
+.BR <(...) ,
+.BR >(...) ,
+backticks) belongs to the command it runs, which is checked on its own, so
+.B grep -n PAT <(sl cat -r REV file)
+is allowed. Masking only clears a block the plain scan would raise; an option
+word built partly from a substitution keeps it. A substitution whose end is in
+doubt (unclosed; holding a comment, a heredoc, a double-quoted nested
+substitution, backtick, or
+.BR ${...} ,
+or a quote, backtick, or substitution inside
+.BR ${...} ;
+or followed by an unclosed quote), or one that holds a
+.BR grep ,
+keeps the block, as before.
+.PP
 It also warns, without blocking, when a command runs a foreground
 .B sleep
 totalling 60 seconds or more (GNU duration operands such as
