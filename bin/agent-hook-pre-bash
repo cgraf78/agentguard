@@ -520,7 +520,7 @@ case "$-" in
           _pre_bash_safe_git_status_command "$text" && return 1
           return 0
           ;;
-        grep | egrep | fgrep | rgrep | find | git-absorb | sl | sley | \
+        grep | find | git-absorb | sl | sley | \
           rm | sudo | doas | kill | pkill | killall | chmod | \
           vim | vi | nvim | view | nano | pico | joe | micro | emacs | \
           man | info | top | htop | btop | atop | gdb | lldb | watch | \
@@ -948,7 +948,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i grep_frag grep_rest grep_recursive grep_dir_value
+      local frag cw word i grep_frag grep_rest grep_recursive
       local -a words=()
 
       while IFS= read -r frag; do
@@ -992,109 +992,47 @@ case "$-" in
 
         case "$cw" in
           # Block grep -r/grep -R — they don't respect .ignore rules and will
-          # crawl into large repos. Use rg instead. egrep and fgrep parse the
-          # same options; rgrep always recurses.
-          grep | */grep | egrep | */egrep | fgrep | */fgrep | rgrep | */rgrep)
+          # crawl into large repos. Use rg instead.
+          grep | */grep)
             if [ "$_GUARD_GREP_RECURSIVE" -eq 0 ]; then
               # Tokenize quote-aware like the sibling guards: naive
               # word-splitting flags `grep "foo -r" file` (the `"foo` / `-r"`
               # fragments trip the recursive test) while the shell passes
               # `foo -r` as one inert operand. Tokens arrive de-quoted, so a
               # bare `grep "-r"` still matches (the shell strips those quotes
-              # too, and grep really receives `-r`). Words inside a
-              # substitution belong to the command it runs
-              # (`grep X <(sl cat -r REV f)`), which is classified as its own
-              # fragment, so they are masked out first; the builtin match
-              # keeps every other fragment off the scanner. The payload
-              # extractor stops at two nesting levels, so a grep inside a
-              # substitution keeps the unmasked scan, which still sees its
-              # flags.
-              grep_frag="$frag"
-              # shellcheck disable=SC2016 # Literal substitution openers.
-              case "$frag" in
-                *'$('* | *'<('* | *'>('* | *'`'*)
-                  if _mask_substitutions "$frag" grep_frag; then
-                    # Compare `grep` counts with quotes, backslashes, and `$`
-                    # removed, so `gr\ep` or `gr$'e'p` inside a substitution
-                    # still counts.
-                    word="${frag//[\'\"\\\$]/}"
-                    grep_rest="${grep_frag//[\'\"\\\$]/}"
-                    i=$((${#word} - ${#grep_rest}))
-                    word="${word//grep/}"
-                    grep_rest="${grep_rest//grep/}"
-                    [ $((${#word} - ${#grep_rest})) -eq "$i" ] || grep_frag="$frag"
-                  else
-                    grep_frag="$frag"
-                  fi
-                  ;;
-              esac
-              grep_recursive=0
-              case "${cw##*/}" in rgrep) grep_recursive=1 ;; esac
-              grep_dir_value=0
+              # too, and grep really receives `-r`).
               words=()
-              _fragment_token_words "$grep_frag" words
-              for word in "${words[@]}"; do
-                [ "$grep_recursive" -eq 0 ] || break
-                # A `-d`/`--directories` value of `recurse` (or ugrep's
-                # `dereference-recurse`, in any unambiguous abbreviation)
-                # recurses too. A redirection in its place counts, since it
-                # leaves the value to the next word, and so does a
-                # substitution, which may spell `recurse`.
-                if [ "$grep_dir_value" -eq 1 ]; then
-                  case "$word" in
-                    [0-9]*[\<\>]* | [\<\>]* | \&[\<\>]* | *"$_MASKED_SUBSTITUTION"*)
-                      grep_recursive=1
-                      ;;
-                    rec* | dereference-r*)
-                      [[ "recurse" == "$word"* || "dereference-recurse" == "$word"* ]] &&
-                        grep_recursive=1
-                      ;;
-                  esac
-                  grep_dir_value=0
-                  continue
-                fi
-                [ "$word" = "--" ] && break
-                [[ "$word" == -* ]] || continue
-                # An option name built partly from a substitution
-                # (`-$(printf r)n`) may spell anything. Only the name part
-                # counts: before `=`, or before a short option that takes the
-                # rest of the word as its value (`-m$(wc -l <f)`); a
-                # substitution in a `-d` value may spell `recurse`.
-                if [[ "$word" == --* ]]; then
-                  grep_rest="${word%%=*}"
-                else
-                  grep_rest="${word%%[ABCDdefm]*}"
-                  [[ "${word#"$grep_rest"}" == d*"$_MASKED_SUBSTITUTION"* ]] && grep_rest="$word"
-                fi
-                if [[ "$grep_rest" == *"$_MASKED_SUBSTITUTION"* ]]; then
-                  grep_recursive=1
-                elif [[ "$word" == --* ]]; then
-                  # GNU grep accepts any unambiguous abbreviation of a long
-                  # option, so match prefixes of the recursive spellings.
-                  word="${word#--}"
-                  case "$word" in
-                    di*=*)
-                      [[ "directories" == "${word%%=*}"* ]] &&
-                        case "${word#*=}" in
-                          rec* | dereference-r* | *"$_MASKED_SUBSTITUTION"*) grep_recursive=1 ;;
-                        esac
-                      ;;
-                    di*)
-                      [[ "directories" == "$word"* ]] && grep_dir_value=1
-                      ;;
-                    rec* | der*)
-                      [[ "recursive" == "${word%%=*}"* || "dereference-recursive" == "${word%%=*}"* ]] &&
-                        grep_recursive=1
-                      ;;
-                  esac
-                elif [[ "${word#-}" == *[rR]* ]]; then
-                  grep_recursive=1
-                elif [ "${word#"$grep_rest"}" = d ]; then
-                  # The cluster ends in `-d` itself, not in the value of an
-                  # earlier option (`-ed` searches for `d`).
-                  grep_dir_value=1
-                fi
-              done
+              _fragment_token_words "$frag" words
+              grep_recursive=0
+              _grep_words_recursive 0 "${words[@]}" && grep_recursive=1
+              # A `-r` inside a substitution belongs to the command it runs
+              # (`grep X <(sl cat -r REV f)`), which is classified as its own
+              # fragment. When the scan above flags one, rescan with the
+              # substitutions masked out; the builtin match keeps every other
+              # fragment off the mask. The rescan can only clear a block,
+              # never add one. The payload extractor stops at two nesting
+              # levels, so a substitution holding a grep keeps the verdict.
+              # shellcheck disable=SC2016 # Literal substitution openers.
+              if [ "$grep_recursive" -eq 1 ]; then
+                case "$frag" in
+                  *'$('* | *'<('* | *'>('* | *'`'*)
+                    if _mask_substitutions "$frag" grep_frag; then
+                      # Compare `grep` counts with quotes, backslashes, and
+                      # `$` removed, so `gr\ep` or `gr$'e'p` still counts.
+                      word="${frag//[\'\"\\\$]/}"
+                      grep_rest="${grep_frag//[\'\"\\\$]/}"
+                      i=$((${#word} - ${#grep_rest}))
+                      word="${word//grep/}"
+                      grep_rest="${grep_rest//grep/}"
+                      if [ $((${#word} - ${#grep_rest})) -eq "$i" ]; then
+                        words=()
+                        _fragment_token_words "$grep_frag" words
+                        _grep_words_recursive 1 "${words[@]}" || grep_recursive=0
+                      fi
+                    fi
+                    ;;
+                esac
+              fi
               [ "$grep_recursive" -eq 0 ] || _GUARD_GREP_RECURSIVE=1
             fi
             ;;

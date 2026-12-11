@@ -3152,6 +3152,29 @@ _fragment_initial_cd_target() {
   _clean_command_word "${words[$i]}"
 }
 
+# Succeed when grep words $2... (de-quoted tokens of one fragment) turn on
+# recursion: a `-r`/`-R` in a short-option cluster or `--recursive`, up to a
+# `--`. With $1 = 1 the words come from _mask_substitutions, and an option
+# word holding its placeholder also counts, since the substitution could
+# spell anything there (`-$(printf r)n`).
+_grep_words_recursive() {
+  local masked="$1" word
+  shift
+  for word in "$@"; do
+    [ "$word" = "--" ] && break
+    [[ "$word" == -* ]] || continue
+    if [ "$masked" = 1 ] && [[ "$word" == *"$_MASKED_SUBSTITUTION"* ]]; then
+      return 0
+    fi
+    if [[ "$word" == --* ]]; then
+      [ "$word" = "--recursive" ] && return 0
+    else
+      [[ "${word#-}" == *[rR]* ]] && return 0
+    fi
+  done
+  return 1
+}
+
 # Placeholder `_mask_substitutions` leaves for each substitution. `$_` keeps
 # the word boundaries, marks the word as an unknown expansion, and cannot
 # start an ANSI-C quote (`$'...'`) in front of a following quote.

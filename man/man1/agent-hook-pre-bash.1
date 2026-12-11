@@ -27,20 +27,10 @@ overrides it. Interactive pagers, nonempty
 and unsupported output modes remain blocked.
 .PP
 A recursive
-.BR grep ,
-.BR egrep ,
-or
-.B fgrep
+.B grep
 .RB ( -r ,
 .BR -R ,
-.BR --recursive ,
-.BR --dereference-recursive ,
-an unambiguous abbreviation of either,
-.BR "-d recurse" ,
-or
-.BR --directories=recurse )
-and any
-.B rgrep
+.BR --recursive )
 is blocked in favor of
 .BR rg .
 A
@@ -51,17 +41,16 @@ inside a command or process substitution
 .BR >(...) ,
 backticks) belongs to the command it runs, which is checked on its own, so
 .B grep -n PAT <(sl cat -r REV file)
-is allowed. An option name built partly from a substitution counts as
-recursive, as does a substitution in a
-.B -d
-value. A substitution whose end is in doubt (unclosed; holding a comment, a
-heredoc, a double-quoted nested substitution, backtick, or
+is allowed. Masking only clears a block the plain scan would raise; an option
+word built partly from a substitution keeps it. A substitution whose end is in
+doubt (unclosed; holding a comment, a heredoc, a double-quoted nested
+substitution, backtick, or
 .BR ${...} ,
 or a quote, backtick, or substitution inside
 .BR ${...} ;
 or followed by an unclosed quote), or one that holds a
 .BR grep ,
-leaves every word to the outer grep, as before.
+keeps the block, as before.
 .PP
 It also warns, without blocking, when a command runs a foreground
 .B sleep
