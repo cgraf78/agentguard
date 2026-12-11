@@ -517,6 +517,53 @@ for _case in \
   _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_rearmed_by "$_cmd")"
 done
 
+# A re-arm that a later merge or close of the same pull request in the same
+# command line ends arms nothing: the agent just merged it. `;` and pipes
+# keep the merge from forgetting (its status is not every command's), so
+# these cases isolate the dropped re-arm.
+for _case in \
+  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash|" \
+  "gh pr ready 12; gh pr merge 12 --squash|" \
+  "gh pr ready https://github.com/o/r/pull/12; gh pr close 12|" \
+  "gh pr ready 12 -R o/r; gh pr close https://github.com/O/R/pull/12|" \
+  "gh pr reopen 12 -R o/r; gh pr close 12 -R o/r|" \
+  "gh pr ready; gh pr merge --rebase|" \
+  "gh pr ready feature/x; gh pr merge feature/x -s|" \
+  "gh pr ready 12 -R o/r; gh pr merge 13 -R o/r --squash|o_r_12 " \
+  "gh pr ready 12 -R o/r; gh pr merge 12 -R x/y --squash|o_r_12 " \
+  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --auto --squash|o_r_12 " \
+  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r|o_r_12 " \
+  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash --help|o_r_12 " \
+  "gh pr merge 12 -R o/r --squash; gh pr ready 12 -R o/r|o_r_12 " \
+  "gh pr ready 12 -R o/r; gh pr ready 13 -R o/r; gh pr merge 12 -R o/r --squash|o_r_13 " \
+  "gh pr ready feature/x; gh pr merge feature/y --squash|o_r_12 o_r_13 x_y_12 "; do
+  _cmd="${_case%%|*}"
+  _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_rearmed_by "$_cmd")"
+done
+# The command that armed a block in the field: pipes and `;`, with --repo.
+_assert_eq "ready | tail; merge | tail: re-arms nothing" "" "$(_rearmed_by \
+  "cd /tmp && gh pr ready 12 --repo o/r 2>&1 | tail -1; gh pr merge 12 --repo o/r --squash --match-head-commit abc 2>&1 | tail -2")"
+_rearmed_by "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash" >/dev/null
+_assert_not_contains "ready then merge: no checks-started reminder" "started checks" "$(_context)"
+_assert_not_contains "ready then merge: no general reminder either" "PR checks gate" "$(_context)"
+
+# The same for a pull request created and then merged or closed in one
+# command: by its number or URL, or with no argument (the current branch's
+# pull request, the one just created). Another pull request's merge, or an
+# auto-merge that waits for checks, still leaves it recorded.
+for _case in \
+  "gh pr create --fill && gh pr merge --squash|" \
+  "gh pr create --fill; gh pr merge 12 --squash|" \
+  "gh pr create --fill; gh pr close $URL|" \
+  "gh pr create --fill; gh pr merge 13 --squash|owner_repo_12" \
+  "gh pr create --fill && gh pr merge --squash --auto|owner_repo_12" \
+  "gh pr merge --squash; gh pr create --fill|owner_repo_12"; do
+  _cmd="${_case%%|*}"
+  _new_sid
+  _run "$POST_BASH" claude "$(_payload "$_cmd" "$URL")"
+  _assert_eq "'$_cmd' records" "${_case#*|}" "$(ls "$(_session_tool)/keys" 2>/dev/null)"
+done
+
 # A merged or closed pull request is skipped by ALL and scope re-arms; only a
 # per-key re-arm (a URL, or -R plus a number, or a bare number) revives it.
 printf '%s merged 2000\n' "$(printf 'a%.0s' {1..40})" >"$PRODUCER/done/o_r_12"
@@ -901,7 +948,8 @@ _assert_not_contains "re-arm two, close both: no labelled reminder" "started che
 _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge --squash $URL" "$URL")"
 _assert_not_contains "create then merge: the reminder names no merged pull request" "started checks on" "$(_context)"
-_assert_eq "create then merge: the key is forgotten" "owner_repo_12" "$(ls "$(_session_tool)/forgotten" 2>/dev/null)"
+_assert_eq "create then merge: the key is never recorded" "" \
+  "$(ls "$(_session_tool)/keys" "$(_session_tool)/forgotten" 2>/dev/null)"
 _assert_eq "reopen then close: the reminder names nothing" "0" "$(
   _forgotten_by "gh pr reopen 13 && gh pr close 13" >/dev/null
   _context | grep -c 'started checks on'
@@ -1436,6 +1484,102 @@ if [ "$(id -u)" != 0 ]; then
   _assert_eq "block: unwritable marker degrades to a reminder" 0 "$HOOK_EXIT"
   _assert_contains "block: unwritable marker still reminds" "KEY_A" "$HOOK_STDERR"
 fi
+
+echo ""
+echo "=== AGENTGUARD_PR_WATCH_UNCHECKED: repositories without checks ==="
+
+# Repositories named here run no checks: a watcher could only stall on "no
+# checks", so their pull requests are never recorded or re-armed and draw no
+# reminder, while a checked repository in the same command still does.
+_unchecked_case() {
+  # $1: list, $2: command, $3: stdout, $4: stderr; prints the recorded keys
+  # and whether the call reminded.
+  local -a WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED="$1")
+  _run "$POST_BASH" claude "$(_payload "$2" "$3" 0 "${4:-}")"
+  local f keys=''
+  for f in "$(_session_tool)"/keys/*; do
+    [ -e "$f" ] && keys="$keys${f##*/} "
+  done
+  printf '%s|' "$keys"
+  if [ -n "$(_context)" ]; then printf 'reminded'; else printf 'quiet'; fi
+}
+_new_sid
+_assert_eq "unchecked: a create there records nothing and reminds nothing" "|quiet" \
+  "$(_unchecked_case "owner/repo" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: owner and repo match case-insensitively" "|quiet" \
+  "$(_unchecked_case "OWNER/Repo" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: one of several entries matches" "|quiet" \
+  "$(_unchecked_case "a/b  owner/repo c/d" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: another repository still records" "owner_repo_12 |reminded" \
+  "$(_unchecked_case "owner/other" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: no globs" "owner_repo_12 |reminded" \
+  "$(_unchecked_case "owner/*" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: no prefix match" "owner_repo_12 |reminded" \
+  "$(_unchecked_case "owner/rep" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: empty keeps today's behavior" "owner_repo_12 |reminded" \
+  "$(_unchecked_case "" "gh pr create --fill" "$URL")"
+_new_sid
+_assert_eq "unchecked: malformed entries are skipped" "owner_repo_12 |reminded" \
+  "$(_unchecked_case "owner repo/ /x a/b/c" "gh pr create --fill" "$URL")"
+# Two creates in one command: the checked one records and reminds by name.
+_new_sid
+_unchecked_case "owner/repo" "gh pr create --fill && gh pr create --fill" \
+  "$URL"$'\n'"https://github.com/o/r/pull/7" >/dev/null
+_assert_eq "unchecked and checked creates: only the checked one records" "o_r_7" \
+  "$(ls "$(_session_tool)/keys" 2>/dev/null)"
+_assert_contains "unchecked and checked creates: the reminder names the checked one" \
+  "https://github.com/o/r/pull/7" "$(_context)"
+_assert_not_contains "unchecked and checked creates: and not the unchecked one" "$URL" "$(_context)"
+# A push to an unchecked repository re-arms none of its keys (a key recorded
+# before the setting named it) and nothing through the repository-name
+# fallback, and reminds nothing even without recorded keys; a push that
+# also updates a checked repository still re-arms that one.
+_new_sid
+_seed_key o_r_12 1000 o_r
+_unchecked_case "o/r" "git push" "" "$_ff" >/dev/null
+_assert_eq "unchecked push: its key is not re-armed" 1000 "$(_key_epoch o_r_12)"
+_assert_eq "unchecked push: no reminder" "" "$(_context)"
+_new_sid
+_seed_key z_r_12 1000 z_r
+_unchecked_case "o/r" "git push" "" "$_ff" >/dev/null
+_assert_eq "unchecked push: no fork fallback to a same-named repository" 1000 "$(_key_epoch z_r_12)"
+_new_sid
+_assert_eq "unchecked push without recorded keys: no reminder" "|quiet" \
+  "$(_unchecked_case "o/r" "git push" "" "$_ff")"
+_new_sid
+_seed_key o_r_12 1000 o_r
+_seed_key x_y_5 1000 x_y
+_unchecked_case "o/r" "git push --all" "" "$_ff"$'\nTo github.com:x/y.git\n   1111111..2222222  main -> main' >/dev/null
+_assert_eq "mixed push: the checked repository re-arms" "1000 x" \
+  "$(_key_epoch o_r_12) $([ "$(_key_epoch x_y_5)" != 1000 ] && echo x)"
+_assert_contains "mixed push: reminds for the checked repository" "x_y_5" "$(_context)"
+_new_sid
+_assert_eq "quiet push: cannot be placed, still reminds" "|reminded" \
+  "$(_unchecked_case "o/r" "git push -q" "" "")"
+# Re-arms: a target named by URL or -R plus a number is placed; a bare
+# number is not, so it keeps today's behavior.
+_new_sid
+_seed_key o_r_12 1000 o_r
+_unchecked_case "o/r" "gh pr ready 12 -R o/r" "" >/dev/null
+_assert_eq "unchecked re-arm by -R: key untouched" 1000 "$(_key_epoch o_r_12)"
+_assert_eq "unchecked re-arm by -R: no reminder" "" "$(_context)"
+_new_sid
+_seed_key o_r_12 1000 o_r
+_unchecked_case "o/r" "gh pr ready https://github.com/o/r/pull/12" "" >/dev/null
+_assert_eq "unchecked re-arm by URL: key untouched" 1000 "$(_key_epoch o_r_12)"
+_new_sid
+_seed_key o_r_12 1000 o_r
+_unchecked_case "o/r" "gh pr ready 12" "" >/dev/null
+_assert_eq "unchecked re-arm by bare number: an unchecked key stays" 1000 "$(_key_epoch o_r_12)"
+_new_sid
+_assert_eq "bare-number re-arm without keys: not placed, still reminds" "|reminded" \
+  "$(_unchecked_case "o/r" "gh pr ready 12" "")"
 
 echo ""
 echo "=== stop: end to end from post-bash ==="
