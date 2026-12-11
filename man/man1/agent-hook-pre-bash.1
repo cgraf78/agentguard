@@ -35,29 +35,46 @@ or
 .BR -R ,
 .BR --recursive ,
 .BR --dereference-recursive ,
-an unambiguous abbreviation of either, or
-.BR "-d recurse" )
+an unambiguous abbreviation of either,
+.BR "-d recurse" ,
+or
+.BR --directories=recurse )
 and any
 .B rgrep
 is blocked in favor of
 .BR rg ,
-except where recursion changes nothing: grep names between 1 and 64 operands
-and every one is an existing regular file. A glob may sit only in the last
-path component and must match between 1 and 256 paths, all regular files,
-with dot-files, case-insensitive matches, and
-.B .
-and
-.B ..
-counted. Only
+except where recursion changes nothing: the first non-option word is the
+pattern, followed by 1 to 64 operands that are all existing regular files.
+That exception takes only a narrow shape. Only
 .I VAR=value
 assignments may precede
-.BR grep ,
-every option must be one whose value handling GNU, BSD, and ugrep agree on
-(or that a grep rejects), an option, its value, and the pattern must not hold
-an unquoted expansion or glob that could change the word count, and a bare
-recursive
-.B grep
-with no operand stays blocked, as do paths under
+.BR grep .
+Options must be ones whose value handling GNU, BSD, and ugrep agree on (or
+that a grep rejects), with any value glued into the option word
+.RB ( -A3 ,
+.BR --include=*.py );
+.BR -e ,
+.BR -f ,
+.BR --regexp ,
+and
+.B --file
+are not accepted. The pattern and option words must not hold an unquoted
+expansion or glob that could change the word count (only an
+.BR --include ,
+.BR --exclude ,
+or
+.B --exclude-dir
+value may hold a glob). Redirections must be glued output ones such as
+.BR 2>/dev/null .
+A quoted operand is tested as written. An unquoted glob may sit only in the
+last path component; its default matches must be non-empty, and its widest
+matches (dot-files, case-insensitive,
+.B .*
+matching
+.B .
+and
+.BR .. )
+must be between 1 and 256 regular files. Paths under
 .B /proc
 or
 .B /dev
@@ -66,7 +83,9 @@ and paths with
 .BR . ,
 or
 .B ..
-components. Relative operands resolve against the hook's working directory
+components (beyond a leading
+.BR ./ )
+stay blocked. Relative operands resolve against the hook's working directory
 (for Codex, the payload's
 .BR cwd ),
 and count only when no
@@ -74,10 +93,13 @@ and count only when no
 .BR pushd ,
 .BR popd ,
 .BR chdir ,
+.BR eval ,
+.BR source ,
+.BR . ,
 or
 .B env -C
 .RB ( --chdir )
-appears in the command, and
+appears in the command;
 .B POSIXLY_CORRECT
 anywhere in the command keeps the block. A
 .B -r

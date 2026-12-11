@@ -190,11 +190,15 @@ done
 
 # Spellings of recursion beyond -r/-R/--recursive.
 for cmd in 'grep --dereference-recursive X .' 'grep --rec X .' 'grep --deref X .' \
-  'grep -d recurse X .' 'grep -d rec X .' 'grep --directories=recurse X .' \
-  'grep --dir=rec X .' 'egrep -rn X .' 'fgrep -r X .' 'rgrep X .' '/usr/bin/rgrep X .'; do
+  'grep -d recurse X .' 'grep -d rec X .' 'grep -d dereference-recurse X .' \
+  'grep -d 2>/dev/null recurse X .' 'grep --directories=recurse X .' \
+  'grep --dir=rec X .' 'grep --di=recurse X .' 'grep --di recurse X .' \
+  'grep --directories recurse X .' 'grep --directories=dereference-recurse X .' \
+  'egrep -rn X .' 'fgrep -r X .' 'rgrep X .' '/usr/bin/rgrep X .'; do
   _grep_blocked "$cmd" "grep recursion spelling"
 done
-for cmd in 'grep -d skip X f' 'grep -d read X f' 'grep --directories=skip X f' 'egrep -n X f'; do
+for cmd in 'grep -d skip X f' 'grep -d read X f' 'grep --directories=skip X f' \
+  'grep --di=skip X f' 'grep --color=auto X f' 'grep --exclude-dir=rec X f' 'egrep -n X f'; do
   _grep_case "$cmd"
   _assert_eq "grep non-recursive spelling: not blocked: $cmd" "0" "$GREP_EXIT"
 done
@@ -211,8 +215,13 @@ mkdir -p "$grep_ws/dir/sub.py" "$grep_ws/only" "$grep_ws/hidden/.git" \
 ln -s "$grep_ws/dir" "$grep_ws/dirlink"
 ln -s "$grep_ws/a.py" "$grep_ws/filelink"
 for i in $(seq 1 257); do : >"$grep_ws/many/f$i.txt"; done
-mkdir -p "$grep_ws/case/Y.PY" "$grep_ws/opt"
+mkdir -p "$grep_ws/case/Y.PY" "$grep_ws/case2" "$grep_ws/opt" "$grep_ws/hidonly" \
+  "$grep_ws/brk/[ab]"
 : >"$grep_ws/case/x.py"
+: >"$grep_ws/case2/x.py"
+: >"$grep_ws/hidonly/.hidden"
+: >"$grep_ws/brk/a"
+: >"$grep_ws/brk/b"
 : >"$grep_ws/opt/-n"
 : >"$grep_ws/opt/-i"
 grep_64="" grep_65=""
@@ -222,17 +231,18 @@ for cmd in "grep -rn X $grep_ws/a.py" \
   "grep -rn X$grep_64" \
   "grep -rn 'foo\$' $grep_ws/a.py" \
   "grep -rn \"a.*b\" $grep_ws/a.py" \
-  "grep -rn -e '[0-9]' $grep_ws/a.py" \
+  "grep -rn '[0-9]' $grep_ws/a.py" \
+  "grep -rn \"\$x\" $grep_ws/a.py" \
   "grep -rn X $grep_ws/a.py $grep_ws/b.py" \
   "grep -n X -r $grep_ws/a.py" \
   "grep -rn X $grep_ws/only/*.py" \
   "grep -rn X $grep_ws/many/f1?.txt" \
   "grep -rn X $grep_ws/filelink" \
   "grep -rn X $grep_ws/a.py 2>/dev/null" \
-  "grep -rn X $grep_ws/a.py > /dev/null" \
-  "grep -rn -e X -e Y $grep_ws/a.py" \
-  "grep -rn -A 3 --include=*.py X $grep_ws/a.py" \
-  "grep -rn --exclude-dir $grep_ws/dir X $grep_ws/a.py" \
+  "grep -rn X $grep_ws/a.py >/dev/null" \
+  "grep -rn -A3 -m5 --include=*.py X $grep_ws/a.py" \
+  "grep -rn --exclude-dir=$grep_ws/dir X $grep_ws/a.py" \
+  "grep -rn --include='*.py' X $grep_ws/a.py" \
   "grep -rln X $grep_ws/a.py | head" \
   "LC_ALL=C grep -rn X $grep_ws/a.py"; do
   _grep_case "$cmd"
@@ -276,6 +286,25 @@ for cmd in "grep -rn X $grep_ws" \
   "grep -rn X /dev/fd/../cwd/a.py" \
   "grep -rn X /dev/stderr 2<$grep_ws/dir" \
   "grep -rn \$PAT $grep_ws/a.py" \
+  "grep -rn X $grep_ws/a.py > /dev/null" \
+  "grep -rn X $grep_ws/a.py <$grep_ws/b.py" \
+  "grep -rn -e X $grep_ws/a.py" \
+  "grep -rn -A 3 X $grep_ws/a.py" \
+  "grep -rn --exclude-dir $grep_ws/dir X $grep_ws/a.py" \
+  "grep -r -e 2>/dev/null $grep_ws/a.py" \
+  "grep -r {a,$grep_ws/dir} $grep_ws/a.py" \
+  "grep -r \`grep\` $grep_ws/a.py" \
+  "grep -r \"\$@\" $grep_ws/a.py" \
+  "grep -rn \"\${p[@]}\" $grep_ws/a.py" \
+  "grep -rn X $grep_ws/case2/*.PY" \
+  "grep -rn X $grep_ws/hidonly/.*" \
+  "grep -rn -A\$N X $grep_ws/a.py" \
+  "grep -rn --context=\$N X $grep_ws/a.py" \
+  "grep -rn --label=* X $grep_ws/a.py" \
+  "grep -r X .//etc/hostname" \
+  "grep X $grep_ws/a.py <(cat <(cat <(grep -r $grep_ws/b.py >&2)))" \
+  "grep X <(cat <(cat <(gr\\ep -r Y .)))" \
+  "grep X \$(: \${x:-{}) -r . \$(: }) $grep_ws/a.py" \
   "grep -r \$(true) $grep_ws/a.py" \
   "grep -r \$(echo hi $grep_ws/dir) $grep_ws/a.py" \
   "grep -r *i* $grep_ws/a.py" \
@@ -311,6 +340,27 @@ done
 _grep_rel_case "env -C only sh -c 'grep -rn X a.py'" 2
 _grep_rel_case "env -i -C only sh -c 'grep -rn X a.py'" 2
 _grep_rel_case "env --chdir=only sh -c 'grep -rn X a.py'" 2
+_grep_rel_case "env --ch=only sh -c 'grep -rn X a.py'" 2
+for prefix in 'source env.sh;' '. env.sh &&' "eval 'cd only';"; do
+  _grep_rel_case "$prefix grep -rn X a.py" 2
+done
+# A quoted operand is literal: `'[ab]'` names the directory `[ab]`, not the
+# files a and b it would match as a glob.
+(cd "$grep_ws/brk" && _grep_case "grep -r X '[ab]'" && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
+_assert_eq "relative grep -r: quoted glob characters are literal" "2" "$(cat "$TEST_TMPDIR/grep-rel")"
+(cd "$grep_ws/brk" && _grep_case "grep -r X [ab]" && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
+_assert_eq "relative grep -r: unquoted glob over files" "0" "$(cat "$TEST_TMPDIR/grep-rel")"
+
+# The per-word expansion flags must line up with the tokenizer's words; a
+# quoted newline splits one shell word into two tokens, so the check refuses.
+result=$(
+  bash -c '
+    source "$1" || exit 1
+    _grep_recursion_is_inert "grep -r PAT '\''a
+b'\'' $2/a.py" "" && echo inert || echo refused
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" "$grep_ws" 2>&1
+)
+_assert_eq "operand check refuses misaligned expansion flags" "refused" "$result"
 # Absolute operands need no directory, so a cd elsewhere does not matter.
 _grep_rel_case "cd only && grep -rn X $grep_ws/a.py" 0
 # A Codex hook runs in the payload's cwd, so relative operands follow it.
@@ -330,15 +380,16 @@ _grep_codex_case "$grep_ws/cwd-dir" "$grep_ws" "a.py is a file there" 0
 # The operand check globs in the hook's own shell; it must leave the shell
 # options as it found them.
 for opts in "" "shopt -s nullglob" "shopt -s failglob" "shopt -s dotglob nocaseglob" "set -f" \
-  "shopt -s nullglob failglob dotglob nocaseglob; set -f"; do
+  "shopt -s nullglob failglob dotglob nocaseglob; set -f" "shopt -u globskipdots 2>/dev/null"; do
   result=$(
     bash -c '
       source "$1" || exit 1
       eval "$3"
-      before="$(shopt -p nullglob failglob dotglob nocaseglob) $-"
-      _grep_operand_is_regular_file "" "$2/only/*.py"
-      _grep_operand_is_regular_file "" "$2/only/*.none"
-      after="$(shopt -p nullglob failglob dotglob nocaseglob) $-"
+      state() { echo "$(shopt -p nullglob failglob dotglob nocaseglob) $(shopt -p globskipdots 2>/dev/null) $-"; }
+      before=$(state)
+      _grep_operand_is_regular_file "" "$2/only/*.py" 1
+      _grep_operand_is_regular_file "" "$2/only/*.none" 1
+      after=$(state)
       [ "$before" = "$after" ] && echo same || printf "%s\n%s\n" "$before" "$after"
     ' _ "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" "$grep_ws" "$opts" 2>&1
   )

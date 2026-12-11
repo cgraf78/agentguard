@@ -948,7 +948,8 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i grep_frag grep_rest grep_recursive grep_dir_value grep_moves_shell=''
+      local frag cw word i grep_frag grep_rest grep_masked grep_recursive grep_dir_value
+      local grep_moves_shell=''
       local -a words=()
 
       while IFS= read -r frag; do
@@ -1010,16 +1011,25 @@ case "$-" in
               # substitution keeps the unmasked scan, which still sees its
               # flags.
               grep_frag="$frag"
+              grep_masked=1
               # shellcheck disable=SC2016 # Literal substitution openers.
               case "$frag" in
                 *'$('* | *'<('* | *'>('* | *'`'*)
                   if _mask_substitutions "$frag" grep_frag; then
-                    word="${frag//grep/}"
-                    grep_rest="${grep_frag//grep/}"
-                    [ $((${#frag} - ${#word})) -eq $((${#grep_frag} - ${#grep_rest})) ] ||
+                    # Compare `grep` counts with quotes and backslashes
+                    # removed, so `gr\ep` inside a substitution still counts.
+                    word="${frag//[\'\"\\]/}"
+                    grep_rest="${grep_frag//[\'\"\\]/}"
+                    i=$((${#word} - ${#grep_rest}))
+                    word="${word//grep/}"
+                    grep_rest="${grep_rest//grep/}"
+                    [ $((${#word} - ${#grep_rest})) -eq "$i" ] || {
                       grep_frag="$frag"
+                      grep_masked=0
+                    }
                   else
                     grep_frag="$frag"
+                    grep_masked=0
                   fi
                   ;;
               esac
@@ -1030,10 +1040,21 @@ case "$-" in
               _fragment_token_words "$grep_frag" words
               for word in "${words[@]}"; do
                 [ "$grep_recursive" -eq 0 ] || break
-                # `-d recurse` (any unambiguous abbreviation) recurses too.
+                # A `-d`/`--directories` value of `recurse` (or ugrep's
+                # `dereference-recurse`, in any unambiguous abbreviation)
+                # recurses too. A redirection in its place counts, since it
+                # leaves the value to the next word.
                 if [ "$grep_dir_value" -eq 1 ]; then
+                  case "$word" in
+                    [0-9]*[\<\>]* | [\<\>]* | \&[\<\>]*)
+                      grep_recursive=1
+                      ;;
+                    rec* | dereference-r*)
+                      [[ "recurse" == "$word"* || "dereference-recurse" == "$word"* ]] &&
+                        grep_recursive=1
+                      ;;
+                  esac
                   grep_dir_value=0
-                  [[ "${#word}" -ge 3 && "recurse" == "$word"* ]] && grep_recursive=1
                   continue
                 fi
                 [ "$word" = "--" ] && break
@@ -1047,12 +1068,17 @@ case "$-" in
                   # option, so match prefixes of the recursive spellings.
                   word="${word#--}"
                   case "$word" in
-                    ???*=*)
-                      [[ "directories" == "${word%%=*}"* && "${word#*=}" == rec* ]] &&
-                        grep_recursive=1
+                    di*=*)
+                      [[ "directories" == "${word%%=*}"* ]] &&
+                        case "${word#*=}" in
+                          rec* | dereference-r*) grep_recursive=1 ;;
+                        esac
                       ;;
-                    ???*)
-                      [[ "recursive" == "$word"* || "dereference-recursive" == "$word"* ]] &&
+                    di*)
+                      [[ "directories" == "$word"* ]] && grep_dir_value=1
+                      ;;
+                    rec* | der*)
+                      [[ "recursive" == "${word%%=*}"* || "dereference-recursive" == "${word%%=*}"* ]] &&
                         grep_recursive=1
                       ;;
                   esac
@@ -1063,13 +1089,15 @@ case "$-" in
                 fi
               done
               # Recursion changes nothing when every operand is an existing
-              # regular file. A relative operand counts only when nothing in
-              # the command could move the shell first, judged once per
-              # command and only when needed; POSIXLY_CORRECT anywhere in the
-              # command (options after an operand become operands) keeps the
-              # block.
+              # regular file, judged only on fully masked text (an unmasked
+              # fallback would read a substitution's words as grep's
+              # operands). A relative operand counts only when nothing in the
+              # command could move the shell first, judged once per command
+              # and only when needed; POSIXLY_CORRECT anywhere in the command
+              # (options after an operand become operands) keeps the block.
               if [ "$grep_recursive" -eq 1 ]; then
-                if [[ "$AGENTGUARD_CMD_TRIMMED" == *POSIXLY_CORRECT* ]] ||
+                if [ "$grep_masked" -eq 0 ] ||
+                  [[ "$AGENTGUARD_CMD_TRIMMED" == *POSIXLY_CORRECT* ]] ||
                   ! _grep_recursion_is_inert "$grep_frag" "$PWD"; then
                   _GUARD_GREP_RECURSIVE=1
                 elif [ "$_GREP_RELATIVE_OPERAND" -eq 1 ]; then

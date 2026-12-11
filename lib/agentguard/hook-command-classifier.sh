@@ -3169,7 +3169,8 @@ _MASKED_SUBSTITUTION='$_'
 # never closes, or it holds a comment, a heredoc, a quoted nested
 # substitution, or a quote inside `${...}`, any of which could hide a
 # parenthesis. An unclosed quote fails too. Callers then scan the unmasked
-# text, which reads more words as options, never fewer.
+# text, exactly as before masking existed, and skip the regular-file
+# exception.
 _mask_substitutions() {
   local quote="" inner="" escaped=0 depth=0 tick=0 brace=0 _ms_out="" prev=" "
   local ch next next2 i
@@ -3188,13 +3189,19 @@ _mask_substitutions() {
       # what can hide a parenthesis (quotes, escapes, nested backticks,
       # parameter expansions).
       if [ "$brace" -gt 0 ]; then
-        if _scan_skip_inert "{}\\\\'\""; then
+        # Bash closes `${` at the first `}`; only another `${` nests.
+        if _scan_skip_inert "\$}\\\\'\"\`"; then
           continue
         fi
         case "$ch" in
           \\) escaped=1 ;;
-          "'" | '"') return 1 ;;
-          "{") brace=$((brace + 1)) ;;
+          "'" | '"' | '`') return 1 ;;
+          '$')
+            if [ "$next" = "{" ]; then
+              brace=$((brace + 1))
+              ((i++))
+            fi
+            ;;
           "}") brace=$((brace - 1)) ;;
         esac
         prev="$ch"
@@ -3356,13 +3363,20 @@ _mask_substitutions() {
 }
 
 # Store in the variable named by $2 one flag character per shell word of
-# fragment $1, split exactly where _fragment_token_words splits it: 2 when
-# the word holds an unquoted expansion (`$`, a backtick, `{`, or a leading
-# `~`), 1 when it holds only unquoted glob characters (`*`, `?`, `[`), else
-# 0. Either may turn the word into zero or several words. An ANSI-C `$'...'`
-# is a quote, not an expansion. Fails when the deadline cut the scan short.
+# fragment $1, split exactly where _fragment_tokens_scan splits it (the two
+# quote machines must stay identical; callers compare the word counts):
+#   2  the word may expand to zero or several words, or to text the
+#      de-quoted token does not show: an unquoted `$`, backtick, `{`, or
+#      leading `~`, a quoted `"$@"` or `"${a[@]}"`, or a glob character
+#      in a word that also holds quoting or escapes (its quoted glob
+#      characters stay literal, so expanding the de-quoted token would
+#      match a different set);
+#   1  an unquoted glob (`*`, `?`, `[`) in a word with no quoting at all;
+#   0  a literal word.
+# An ANSI-C `$'...'` is a quote, not an expansion. Fails when the deadline
+# cut the scan short.
 _shell_word_expansion_flags() {
-  local quote="" escaped=0 started=0 flag=0 _swef_out="" ch next next2 i
+  local quote="" escaped=0 started=0 flag=0 quoted=0 _swef_out="" ch next next2 i
   local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_len _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
@@ -3374,6 +3388,7 @@ _shell_word_expansion_flags() {
     if [ "$ch" = "\\" ] && [ "$quote" != "'" ]; then
       escaped=1
       started=1
+      quoted=1
       continue
     fi
     case "$quote" in
@@ -3386,35 +3401,48 @@ _shell_word_expansion_flags() {
         continue
         ;;
       '"')
-        [ "$ch" = '"' ] && quote=""
+        case "$ch" in
+          '"') quote="" ;;
+          '$') [ "$next" = "@" ] && flag=2 ;;
+          '[') [ "$next" = "@" ] && flag=2 ;;
+        esac
         continue
         ;;
     esac
     case "$ch" in
       [[:space:]])
         if [ "$started" -eq 1 ]; then
+          [ "$flag" = 1 ] && [ "$quoted" -eq 1 ] && flag=2
           _swef_out+="$flag"
           started=0
           flag=0
+          quoted=0
         fi
         continue
         ;;
       '$')
         if [ "$next" = "'" ]; then
           quote=ansi
+          quoted=1
           ((i++))
         else
           flag=2
         fi
         ;;
-      "'" | '"') quote="$ch" ;;
+      "'" | '"')
+        quote="$ch"
+        quoted=1
+        ;;
       '`' | '{') flag=2 ;;
       '~') [ "$started" -eq 1 ] || flag=2 ;;
       '*' | '?' | '[') [ "$flag" = 2 ] || flag=1 ;;
     esac
     started=1
   done
-  [ "$started" -eq 1 ] && _swef_out+="$flag"
+  if [ "$started" -eq 1 ]; then
+    [ "$flag" = 1 ] && [ "$quoted" -eq 1 ] && flag=2
+    _swef_out+="$flag"
+  fi
   _agentguard_deadline_ok || return 1
   printf -v "$2" '%s' "$_swef_out"
 }
@@ -3423,12 +3451,14 @@ _shell_word_expansion_flags() {
 # same value handling in every common grep (GNU, BSD, ugrep) or is rejected by
 # a grep that lacks it (BSD has no -T or -P), and a rejected option cannot
 # crawl. Short options that never take a value, short options that always take
-# one (glued or as the next word), and long options, where a trailing `=` marks
-# a value and `?` a value that must be glued because a separate word is its
-# value in some greps but an operand in others. Anything else makes the
-# operand list unknown.
+# one, and long options, where a trailing `=` marks one that takes a value and
+# `?` one whose value is optional in some greps. The operand check accepts a
+# value only glued into the option word (`-A3`, `--include=*.py`): a separate
+# value word could be a redirection or an expansion. -e, -f, --regexp, and
+# --file (another pattern source) are not accepted either. Anything else makes
+# the operand list unknown.
 _GREP_SHORT_FLAG_OPTIONS='abcEFGhHiIlLnoPqrRsTUuvVwxyz0123456789'
-_GREP_SHORT_VALUE_OPTIONS='ABCDdefm'
+_GREP_SHORT_VALUE_OPTIONS='ABCDdm'
 _GREP_LONG_OPTIONS=(
   after-context= basic-regexp before-context= binary binary-files=
   byte-offset color colour context? count dereference-recursive devices=
@@ -3440,47 +3470,30 @@ _GREP_LONG_OPTIONS=(
   with-filename word-regexp
 )
 
-# Whether grep path operand $2 (a de-quoted word), resolved against directory
-# $1, names only existing regular files. Sets _GREP_RELATIVE_OPERAND to 1 when
-# it resolved a relative path, so the caller can check that nothing in the
-# command moves the shell first. Fails whenever the answer is unknowable
-# before the shell runs: expansions, braces, operators, `~user`, characters
-# another shell may treat as glob syntax (zsh `**`, `^`, `#`, `~`), paths
-# under `/proc` or `/dev` (`/proc/self/cwd` and `/dev/stderr` resolve in the
-# hook, not the command), and `//`, `.`, or `..` components (beyond a leading
-# `./`), which could route a path through such a link.
-#
-# A glob may only sit in the last path component, so it costs one directory
-# read on the hook path, never a tree walk or an automount. It must match
-# between 1 and 256 paths, all regular files (the cap bounds the stat calls),
-# and no relative match may start with `-`, where grep would read it as an
-# option. Globbing runs in this shell, with no subprocess, under dotglob and
-# nocaseglob and without globskipdots, so its matches are a superset of what
-# an agent shell might pass (dot-files, case-insensitive globbing, `.*`
-# matching `.` and `..`); the caller's shell options are restored.
 # Whether any executable fragment of the cached command may move the shell's
 # working directory: a `cd`, `pushd`, `popd`, or zsh `chdir` command word
-# (wrappers and quoting see through, as for every guard), or an `env` prefix
-# with `-C` or `--chdir`. Reads the fragment cache filled by
-# _hook_cache_executable_fragments, so it costs no new tokenization for
-# fragments the guards already scanned; a builtin prefilter on the
-# quote-stripped text skips the rest. Fails closed (succeeds) when the scan
-# passes the deadline.
+# (wrappers and quoting see through, as for every guard), `eval`, `source`,
+# or `.` (which may run a `cd` the text does not show), or an `env` prefix
+# with `-C` or `--chdir` (any abbreviation GNU env accepts). Reads the
+# fragment cache filled by _hook_cache_executable_fragments; a regex on each
+# fragment's quote-stripped text skips the fragments that cannot match before
+# any tokenizing. Fails closed (succeeds) when the scan passes the deadline.
 _command_may_move_shell() {
-  local frag text cw i j word env_seen
+  local frag text cw i j word name env_seen
+  local word_re='(^|[^[:alnum:]_.-])(cd|pushd|popd|chdir|eval|source|\.)($|[^[:alnum:]_.-])'
+  local env_re='(^|[^[:alnum:]_.-])env($|[^[:alnum:]_.-])'
   local -a words=()
   while IFS= read -r frag; do
     [ -n "$frag" ] || continue
     _agentguard_deadline_ok || return 0
     text="${frag//[\'\"\\]/}"
-    case "$text" in
-      *cd* | *pushd* | *popd* | *chdir* | *-*C*) ;;
-      *) continue ;;
-    esac
-    _fragment_command_word "$frag" cw || continue
-    case "${cw##*/}" in
-      cd | pushd | popd | chdir) return 0 ;;
-    esac
+    if [[ "$text" =~ $word_re ]]; then
+      _fragment_command_word "$frag" cw || continue
+      case "${cw##*/}" in
+        cd | pushd | popd | chdir | eval | source | .) return 0 ;;
+      esac
+    fi
+    [[ "$text" =~ $env_re ]] || continue
     words=()
     _fragment_token_words "$frag" words
     _fragment_command_index "$frag" i || continue
@@ -3492,8 +3505,11 @@ _command_may_move_shell() {
       fi
       _clean_command_word "${words[$j]}" word
       case "$word" in
-        --chdir | --chdir=*) return 0 ;;
-        --*) ;;
+        --?*)
+          name="${word#--}"
+          name="${name%%=*}"
+          [[ "chdir" == "$name"* ]] && return 0
+          ;;
         -*C*) return 0 ;;
       esac
     done
@@ -3501,26 +3517,72 @@ _command_may_move_shell() {
   return 1
 }
 
+# Expand glob $1 in this shell, with no subprocess, into _GREP_GLOB_MATCHES,
+# under nullglob plus the extra `shopt -s` options given as $2..., then
+# restore the caller's options. failglob, dotglob, nocaseglob (unless asked
+# for), globskipdots (Bash 5.2+), and noglob are off for the expansion.
+_GREP_GLOB_MATCHES=()
+_grep_glob() {
+  local _gg_word="$1" _gg_opt _gg_skipdots=0 _gg_noglob=0
+  local -a _gg_on=() _gg_off=()
+  shift
+  for _gg_opt in nullglob failglob dotglob nocaseglob; do
+    if shopt -q "$_gg_opt"; then
+      _gg_on+=("$_gg_opt")
+    else
+      _gg_off+=("$_gg_opt")
+    fi
+  done
+  shopt -q globskipdots 2>/dev/null && _gg_skipdots=1
+  [[ "$-" == *f* ]] && _gg_noglob=1
+  shopt -u failglob dotglob nocaseglob
+  [ "$_gg_skipdots" -eq 0 ] || shopt -u globskipdots
+  shopt -s nullglob ${1+"$@"}
+  set +f
+  local IFS=
+  # shellcheck disable=SC2206 # Deliberate in-shell pathname expansion.
+  _GREP_GLOB_MATCHES=($_gg_word)
+  [ "${#_gg_on[@]}" -eq 0 ] || shopt -s "${_gg_on[@]}"
+  [ "${#_gg_off[@]}" -eq 0 ] || shopt -u "${_gg_off[@]}"
+  [ "$_gg_skipdots" -eq 0 ] || shopt -s globskipdots
+  [ "$_gg_noglob" -eq 0 ] || set -f
+}
+
+# Whether grep path operand $2 (a de-quoted word whose expansion flag, from
+# _shell_word_expansion_flags, is $3), resolved against directory $1, names
+# only existing regular files. Sets _GREP_RELATIVE_OPERAND to 1 when it
+# resolved a relative path, so the caller can check that nothing in the
+# command moves the shell first. Fails whenever the answer is unknowable
+# before the shell runs: an expansion (flag 2), paths under `/proc` or `/dev`
+# (`/proc/self/cwd` and `/dev/stderr` resolve in the hook, not the command),
+# and `//`, `.`, or `..` components (beyond a leading `./`), which could route
+# a path through such a link. A literal word (flag 0) is tested as written,
+# glob characters included.
+#
+# A glob (flag 1) may only sit in the last path component, so it costs one
+# directory read on the hook path, never a tree walk or an automount, and
+# must avoid syntax another shell may read differently (zsh `**`, `^`, `#`,
+# `~`, parentheses). Its default matches (case-sensitive, no dot-files) must
+# be non-empty, so a nullglob shell cannot drop the word; and its widest
+# matches (dot-files, case-insensitive, `.*` matching `.` and `..`), which
+# cover what any agent shell might pass, must number at most 256 (bounding
+# the stat calls), all regular files, none relative and starting with `-`,
+# where grep would read it as an option.
 _GREP_RELATIVE_OPERAND=0
 _grep_operand_is_regular_file() {
-  local dir="$1" word="$2" path prefix=""
-  local nullglob=0 failglob=0 dotglob=0 nocaseglob=0 skipdots=0 noglob=0
-  local -a matches=()
-  # shellcheck disable=SC2088 # Matching a literal leading `~/`, then expanding it.
-  case "$word" in
-    "~/"*) word="${HOME:-}/${word#"~/"}" ;;
+  local dir="$1" word="$2" flag="$3" path prefix=""
+  [ "$flag" != 2 ] || return 1
+  case "/${word#/}/" in
+    */../* | *//*) return 1 ;;
   esac
   while [[ "$word" == ./?* ]]; do
     word="${word#./}"
   done
-  case "$word" in
-    "" | *[\$\`\<\>\(\)\{\}\|\&\;\~#^\'\"\\]* | *'**'* | *$'\n'*) return 1 ;;
-  esac
   case "/${word#/}/" in
-    *//* | */./* | */../*) return 1 ;;
+    *//* | */./*) return 1 ;;
   esac
   case "$word" in
-    /proc | /proc/* | /dev | /dev/*) return 1 ;;
+    "" | *$'\n'* | /proc | /proc/* | /dev | /dev/*) return 1 ;;
   esac
   if [[ "$word" != /* ]]; then
     [ -n "$dir" ] || return 1
@@ -3528,63 +3590,48 @@ _grep_operand_is_regular_file() {
     word="$prefix$word"
     _GREP_RELATIVE_OPERAND=1
   fi
+  if [ "$flag" = 0 ]; then
+    [ -f "$word" ]
+    return
+  fi
   case "$word" in
-    *[\*\?\[]*) ;;
-    *)
-      [ -f "$word" ]
-      return
-      ;;
+    *[\(\)\~#^]* | *'**'*) return 1 ;;
   esac
   case "${word%/*}" in
     *[\*\?\[]*) return 1 ;;
   esac
-  shopt -q nullglob && nullglob=1
-  shopt -q failglob && failglob=1
-  shopt -q dotglob && dotglob=1
-  shopt -q nocaseglob && nocaseglob=1
-  # Bash 5.2 added globskipdots (on by default); older releases lack it.
-  shopt -q globskipdots 2>/dev/null && skipdots=1
-  [[ "$-" == *f* ]] && noglob=1
-  shopt -s nullglob dotglob nocaseglob
-  shopt -u failglob
-  [ "$skipdots" -eq 1 ] && shopt -u globskipdots
-  set +f
-  local IFS=
-  # shellcheck disable=SC2206 # Deliberate in-shell pathname expansion.
-  matches=($word)
-  [ "$nullglob" -eq 1 ] || shopt -u nullglob
-  [ "$dotglob" -eq 1 ] || shopt -u dotglob
-  [ "$nocaseglob" -eq 1 ] || shopt -u nocaseglob
-  [ "$failglob" -eq 1 ] && shopt -s failglob
-  [ "$skipdots" -eq 1 ] && shopt -s globskipdots
-  [ "$noglob" -eq 1 ] && set -f
-  [ "${#matches[@]}" -ge 1 ] && [ "${#matches[@]}" -le 256 ] || return 1
-  for path in "${matches[@]}"; do
+  _grep_glob "$word"
+  [ "${#_GREP_GLOB_MATCHES[@]}" -ge 1 ] || return 1
+  _grep_glob "$word" dotglob nocaseglob
+  [ "${#_GREP_GLOB_MATCHES[@]}" -le 256 ] || return 1
+  for path in "${_GREP_GLOB_MATCHES[@]}"; do
     [[ "${path#"$prefix"}" == -* ]] && return 1
     [ -f "$path" ] || return 1
   done
 }
 
 # Whether recursion cannot matter for grep fragment $1 (substitutions already
-# masked): it names at least one path operand and every one is an existing
-# regular file, which `-r` leaves alone. Relative operands resolve against
-# directory $2 (an empty $2 rejects them), and _GREP_RELATIVE_OPERAND reports
-# whether any did. Fails, so the caller blocks as before, whenever the
-# operands are not known for sure: a command prefix before grep other than
-# VAR=value assignments (xargs, env, sudo add operands or change directory),
-# an option outside the tables above, a redirection operator the tokenizer
-# may have de-quoted, an unquoted expansion or glob in an option, its value,
-# or the pattern (it may expand to no word or several and shift the
-# operands), no operand at all (recursive grep then searches the working
-# directory), or more than 64 operands (each one costs filesystem calls on the
-# hook path). Without -e or -f, the first non-option word is the pattern; with
-# either, every non-option word must be a file, which also covers a value the
-# tables cannot place.
+# masked): the first non-option word is the pattern, and every later one is an
+# existing regular file, which `-r` leaves alone. Relative operands resolve
+# against directory $2 (an empty $2 rejects them), and _GREP_RELATIVE_OPERAND
+# reports whether any did. The accepted shape is deliberately narrow, and
+# anything else fails so the caller blocks as before:
+#   - only VAR=value assignments may precede grep (xargs, env, sudo add
+#     operands or change directory);
+#   - options come from the tables above, with any value glued into the
+#     option word, and hold no expansion; only an --include, --exclude, or
+#     --exclude-dir value may hold a glob, since a shell that drops the
+#     unmatched word loses just that filter;
+#   - the pattern holds no expansion or glob, so it stays one word;
+#   - redirections are glued output ones (`2>/dev/null`, `>out`, `2>&1`):
+#     a separate operator or an input redirection could take a word the
+#     shell gives elsewhere, and a quote next to `<` or `>` may hide one;
+#   - 1 to 64 operands (each one costs filesystem calls on the hook path; no
+#     operand means recursive grep searches the working directory).
 _grep_recursion_is_inert() {
-  local fragment="$1" dir="$2" i j word name ch entry arity pending=0 known
-  local pattern_given=0 options_done=0 flags="" redirect_target=0
-  local redirect_re='^[0-9]*(<<<|<<-?|<>|<|>>|>\||>|&>>|&>|>&)$'
-  local glued_redirect_re='^[0-9]*(<|>|&>)'
+  local fragment="$1" dir="$2" i j word name ch entry arity known flag
+  local options_done=0 flags=""
+  local glued_out_re='^[0-9]*(>|>>|>\||&>|&>>)[^<>&|()]|^[0-9]*>&[0-9]+$'
   local quoted_redirect_re='["'\''\\][0-9]*[<>]'
   local -a words=() operands=() operand_flags=()
   _GREP_RELATIVE_OPERAND=0
@@ -3601,31 +3648,23 @@ _grep_recursion_is_inert() {
   done
   for ((i = i + 1; i < ${#words[@]}; i++)); do
     word="${words[$i]}"
-    if [ "$pending" -eq 1 ]; then
-      pending=0
-      # An option value must stay one word; a redirection target may not.
-      [ "$redirect_target" -eq 1 ] || [ "${flags:i:1}" = 0 ] || return 1
-      redirect_target=0
-      continue
-    fi
-    if [[ "$word" =~ $redirect_re ]]; then
-      pending=1
-      redirect_target=1
-      continue
-    fi
-    [[ "$word" =~ $glued_redirect_re ]] && continue
+    flag="${flags:i:1}"
+    case "$word" in
+      [0-9]*[\<\>]* | [\<\>]* | \&[\<\>]*)
+        [ "$flag" = 0 ] && [[ "$word" =~ $glued_out_re ]] || return 1
+        continue
+        ;;
+    esac
     if [ "$options_done" -eq 1 ] || [[ "$word" != -?* ]]; then
       operands+=("$word")
-      operand_flags+=("${flags:i:1}")
+      operand_flags+=("$flag")
       continue
     fi
-    # An option word's glob would need a file named like the option to
-    # match, so only a real expansion makes it unknown.
-    [ "${flags:i:1}" != 2 ] || return 1
     if [ "$word" = -- ]; then
       options_done=1
       continue
     fi
+    [ "$flag" != 2 ] || return 1
     if [[ "$word" == --* ]]; then
       name="${word#--}"
       name="${name%%=*}"
@@ -3637,35 +3676,34 @@ _grep_recursion_is_inert() {
         break
       done
       [ "$known" -eq 1 ] || return 1
-      case "$name" in
-        regexp | file) pattern_given=1 ;;
+      case "$name:$arity" in
+        regexp:* | file:*) return 1 ;;
+        *:=) [[ "$word" == *=* ]] || return 1 ;;
+        *:\?) [[ "$word" == *=* ]] || return 1 ;;
       esac
-      case "$arity" in
-        "?") [[ "$word" == *=* ]] || return 1 ;;
-        "=") [[ "$word" == *=* ]] || pending=1 ;;
-      esac
+      if [ "$flag" = 1 ]; then
+        case "$name" in
+          include | exclude | exclude-dir) ;;
+          *) return 1 ;;
+        esac
+      fi
       continue
     fi
+    [ "$flag" = 0 ] || return 1
     for ((j = 1; j < ${#word}; j++)); do
       ch="${word:j:1}"
       if [[ "$_GREP_SHORT_VALUE_OPTIONS" == *"$ch"* ]]; then
-        case "$ch" in
-          e | f) pattern_given=1 ;;
-        esac
-        [ $((j + 1)) -lt "${#word}" ] || pending=1
+        [ $((j + 1)) -lt "${#word}" ] || return 1
         break
       fi
       [[ "$_GREP_SHORT_FLAG_OPTIONS" == *"$ch"* ]] || return 1
     done
   done
-  if [ "$pattern_given" -eq 0 ]; then
-    [ "${#operands[@]}" -gt 0 ] && [ "${operand_flags[0]}" = 0 ] || return 1
-    operands=("${operands[@]:1}")
-  fi
-  [ "${#operands[@]}" -gt 0 ] && [ "${#operands[@]}" -le 64 ] || return 1
-  for word in "${operands[@]}"; do
+  [ "${#operands[@]}" -ge 2 ] && [ "${#operands[@]}" -le 65 ] || return 1
+  [ "${operand_flags[0]}" = 0 ] || return 1
+  for ((j = 1; j < ${#operands[@]}; j++)); do
     _agentguard_deadline_ok || return 1
-    _grep_operand_is_regular_file "$dir" "$word" || return 1
+    _grep_operand_is_regular_file "$dir" "${operands[$j]}" "${operand_flags[$j]}" || return 1
   done
 }
 
