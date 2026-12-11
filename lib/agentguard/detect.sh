@@ -49,7 +49,10 @@
 # now answers from /proc instead of falling back as if no agent ran.
 #
 # _AGENTGUARD_PROC_ROOT overrides /proc for tests: point it at a fake tree,
-# or at a missing directory to exercise the `ps` fallback on Linux.
+# or at a missing directory to exercise the `ps` fallback on Linux. It is
+# honored in production too, so the environment can fake the ancestry; that
+# is the same class as a `ps` earlier on PATH (or AGENTGUARD_NAME), which
+# the guardrail threat model already accepts.
 
 # Fill _AGENT_PROCESS_SNAPSHOT from /proc. Returns 1, leaving the snapshot
 # untouched, when this process's own stat entry is missing, unreadable, or
@@ -60,7 +63,7 @@ _agent_proc_ancestry() {
   local root="${_AGENTGUARD_PROC_ROOT:-/proc}" pid="$$" stat rest state ppid name
   # $'\n' in a variable, not inside "${...}": that form depends on the
   # caller's `shopt extquote`.
-  local chain='' seen=' ' nl=$'\n'
+  local chain='' seen=' ' nl=$'\n' depth=0
   while :; do
     # -d '' reads the whole entry: a comm containing a newline must not cut
     # the line short. read fails at EOF without a NUL, so test the content.
@@ -114,10 +117,16 @@ _agent_proc_ancestry() {
       0 | "$pid") break ;;
     esac
     # A pid already in the chain (a pid-reuse race) ends it, as it ended the
-    # old awk walk, so the loop always terminates without a depth cap.
+    # old awk walk.
     case "$seen" in
       *" $ppid "*) break ;;
     esac
+    # Real chains are a few dozen deep at most. The cap bounds the quadratic
+    # seen-list scan on a pathological (or faked) tree; stopping there reads
+    # as incomplete, so detection takes its per-pid fallback and only an
+    # agent more than 256 levels up goes unkeyed.
+    depth=$((depth + 1))
+    [ "$depth" -lt 256 ] || break
     pid="$ppid"
   done
   _AGENT_PROCESS_SNAPSHOT="${chain%"$nl"}"

@@ -267,8 +267,10 @@ _case() {
     printf '%s (%s) S %s %s %s 0 -1 4194560 0\n' "$pid" "$comm" "$ppid" "$pid" "$pid" >"$root/$pid/stat"
     printf '%7s %7s %s\n' "$pid" "$ppid" "$(_ps_comm "$comm")" >>"$table"
   done
+  # Bounded: a regression in a loop guard (cycles, self-parents) must fail
+  # fast instead of hanging the suite.
   _probe() {
-    env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
+    _with_timeout 60 env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
       -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
       -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT \
       AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
@@ -485,6 +487,33 @@ CASE_REPORT="$_broken"
 _assert_eq "broken ps: the reader still finds codex" "0:codex-$A" "$(_field ancestor)"
 _assert_eq "broken ps: managed codex keys on the codex pid" "codex-$A" "$(_field key)"
 _assert_eq "broken ps: no ps call at all" "" "$(tr '\n' ' ' <"$_broken_root.calls")"
+
+# The reader stops after 256 processes (a pathological or faked tree would
+# otherwise cost a quadratic scan), so a Codex 300 levels up reads as
+# incomplete rather than found: detection takes its per-pid fallback.
+_deep_root="$(_tmpdir)/proc"
+_p=9300000
+while [ "$_p" -lt 9300300 ]; do
+  mkdir -p "$_deep_root/$_p"
+  printf '%s (bash) S %s 1 1 0 -1\n' "$_p" "$((_p + 1))" >"$_deep_root/$_p/stat"
+  _p=$((_p + 1))
+done
+mkdir -p "$_deep_root/$_p" "$_deep_root/1"
+printf '%s (codex) S 1 1 1 0 -1\n' "$_p" >"$_deep_root/$_p/stat"
+printf '1 (init) S 0 1 1 0 -1\n' >"$_deep_root/1/stat"
+CASE_REPORT=$(
+  _with_timeout 60 env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID \
+    -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE -u CLAUDE_CODE_CURRENT_SESSION_ID \
+    -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR -u GROK_SESSION_ID \
+    -u MUSE_SESSION_ID -u AGENT AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
+    XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+    PATH="$_mock_ps_dir:$PATH" MOCK_PS_CALLS="$_deep_root.calls" \
+    MOCK_PS_TABLE='' CASE_TABLE=/dev/null FAKE_ROOT="$_deep_root" \
+    FAKE_SELF_PPID=9300000 REF_LIB="$REF_LIB" NEW_REPORT="$NEW_REPORT" \
+    HELPERS="$HELPERS" "$PROBE" proc 2>/dev/null
+)
+_assert_eq "depth cap: a codex 300 levels up is incomplete" "2:" "$(_field codex)"
+_assert_eq "depth cap: no ancestor key" "1:" "$(_field ancestor)"
 
 echo "=== ancestry: walker guards ==="
 
