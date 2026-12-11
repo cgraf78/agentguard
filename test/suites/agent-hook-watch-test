@@ -542,13 +542,13 @@ for _case in \
   _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_rearmed_by "$_cmd")"
 done
 
-# A re-arm that a later merge or close of the same pull request in the same
-# command line ends arms nothing: the agent just merged it. With `&&` the
-# status proves the merge, so the re-arm simply goes. With `;` or a pipe a
-# refused merge would still exit 0, so only a re-arm naming one recorded
-# pull request goes (for a one-shot check, below); a branch, no argument,
-# or an ambiguous number keeps today's re-arm. Keys carry URL labels, as
-# real records do. Prints the keys re-armed, then forgotten ones.
+# A re-arm that a later merge or close of the same pull request (the same
+# key: a URL, or -R plus a number) in the same command line ends arms
+# nothing when the status proves the merge (`&&`). With `;` or a pipe a
+# refused merge would still exit 0, so the re-arm stays (and gets a
+# one-shot check, below). A bare number, a branch, or no argument never
+# matches, so they keep today's re-arm. Keys carry URL labels, as real
+# records do. Prints the keys re-armed, then forgotten ones.
 _ended_by() {
   local key
   _new_sid
@@ -570,7 +570,7 @@ URL_O_R_12=https://github.com/o/r/pull/12
 for _case in \
   "gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash|forgot-o_r_12 " \
   "gh pr ready $URL_O_R_12 && gh pr close 12 -R O/R|forgot-o_r_12 " \
-  "gh pr ready 12 && gh pr merge 12 --squash|" \
+  "gh pr ready 12 && gh pr merge 12 --squash|o_r_12 x_y_12 " \
   "gh pr ready 12 -R o/r 2>/dev/null && gh pr merge 12 -R o/r --squash 2>&1|forgot-o_r_12 " \
   "gh pr ready 12 -R o/r > log && gh pr merge 12 -R o/r --squash > log|forgot-o_r_12 " \
   "gh pr ready && gh pr merge --rebase|$_all" \
@@ -657,45 +657,13 @@ _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r && gh pr merge 12 -R
 _assert_eq "proven merge: no reminder at all" "" "$(_context)"
 _assert_file_exists "proven merge: the key is forgotten" "$(_session_tool)/forgotten/o_r_12"
 
-# The same for a pull request created and then merged or closed in one
-# command, but only when the status proves the merge or close succeeded
-# (`&&` only) and it surely named the created pull request: by its URL, by
-# repository and number, or by its bare number in the same checkout. A
-# branch or no argument never counts, and neither does an unproven end,
-# another pull request, an auto-merge, or a merge before the create.
-_two_urls="$URL"$'\n'"https://github.com/Owner/Repo/pull/13"
-for _case in \
-  "gh pr create --fill && gh pr merge 12 --squash|$URL|" \
-  "gh pr create --fill && gh pr close $URL|$URL|" \
-  "gh pr create --fill && gh pr merge 12 -R owner/repo --squash|$URL|" \
-  "gh pr create --fill && gh pr merge --squash|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge -R owner/repo --squash|$URL|owner_repo_12" \
-  "gh pr create --fill; gh pr merge 12 --squash|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge 13 --squash|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge 12 --squash --auto|$URL|owner_repo_12" \
-  "gh pr merge 13 --squash && gh pr create --fill|$URL|owner_repo_12" \
-  "gh pr create --fill && gh pr merge 12 -R x/y --squash|$URL|owner_repo_12" \
-  "git pr-submit && gh pr merge 13 --squash|$_two_urls|owner_repo_12"; do
-  _cmd="${_case%%|*}"
-  _rest="${_case#*|}"
-  _new_sid
-  _run "$POST_BASH" claude "$(_payload "$_cmd" "${_rest%|*}")"
-  _assert_eq "'$_cmd' records" "${_rest##*|}" "$(_recorded_keys)"
-done
+# A create the same command then merges or closes is still recorded (and a
+# proven merge forgets it, as on main), so a later reopen can revive it.
 _new_sid
-_run "$POST_BASH" claude "$(_payload "gh pr create --fill 2>&1 | tail -1; gh pr merge --squash" "$URL")"
-_assert_eq "create | tail; merge: unproven, records" "owner_repo_12" "$(_recorded_keys)"
-_new_sid
-_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge $URL --squash" "$URL")"
-_assert_eq "proven create then merge: no reminder" "" "$(_context)"
-_assert_eq "proven create then merge: nothing recorded or forgotten" "" \
-  "$(ls "$(_session_tool)/keys" "$(_session_tool)/forgotten" 2>/dev/null)"
-# A create in another repository (-R) with a bare-number merge in the
-# checkout is not skipped as the same pull request: it records (and the
-# merge's own forget rules apply), so the command is not silent.
-_new_sid
-_run "$POST_BASH" claude "$(_payload "gh pr create -R x/y --fill && gh pr merge 7 --squash" "https://github.com/x/y/pull/7")"
-_assert_contains "create -R, bare merge: still reminds" "PR checks gate" "$(_context)"
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr close $URL" "$URL")"
+_assert_file_exists "create then close: recorded, then forgotten" "$(_session_tool)/forgotten/owner_repo_12"
+_run "$POST_BASH" claude "$(_payload "gh pr reopen $URL")"
+_assert_file_exists "create then close: a later reopen revives it" "$(_session_tool)/keys/owner_repo_12"
 
 # A merged or closed pull request is skipped by ALL and scope re-arms; only a
 # per-key re-arm (a URL, or -R plus a number, or a bare number) revives it.
@@ -1081,8 +1049,7 @@ _assert_not_contains "re-arm two, close both: no labelled reminder" "started che
 _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge --squash $URL" "$URL")"
 _assert_not_contains "create then merge: the reminder names no merged pull request" "started checks on" "$(_context)"
-_assert_eq "create then merge: the key is never recorded" "" \
-  "$(ls "$(_session_tool)/keys" "$(_session_tool)/forgotten" 2>/dev/null)"
+_assert_eq "create then merge: the key is forgotten" "owner_repo_12" "$(ls "$(_session_tool)/forgotten" 2>/dev/null)"
 _assert_eq "reopen then close: the reminder names nothing" "0" "$(
   _forgotten_by "gh pr reopen 13 && gh pr close 13" >/dev/null
   _context | grep -c 'started checks on'
@@ -1708,8 +1675,8 @@ WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED=z/u)
 _run "$POST_BASH" claude "$(_bg_payload "gh pr create --fill && gh pr ready 3 -R z/u")"
 WATCH_ENV=()
 _assert_contains "background create beside an unchecked re-arm: reminds" "PR checks gate" "$(_context)"
-# A re-arm dropped behind an unproven merge in an unchecked repository gets
-# no one-shot check either: there is nothing to confirm.
+# A re-arm behind an unproven merge in an unchecked repository is not made
+# (the repository is listed) and gets no one-shot check: nothing to confirm.
 _new_sid
 _seed_key o_r_12 1000 o_r https://github.com/o/r/pull/12
 _unchecked_case "o/r" "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash" "" >/dev/null

@@ -618,51 +618,32 @@ _hook_gh_pr_ending() {
 
 # Store in the variable named by $1 the key target $2 ("<repo|-> <arg|->",
 # as _hook_gh_pr_target stores it) names: its URL's, or its repository's
-# plus its number; `#<n>` for a bare number; empty for a branch or nothing.
-_hook_gh_target_id() {
-  local _ti_repo="${2%% *}" _ti_arg="${2#* }" _ti_name _ti_owner _ti_out=''
-  _ti_arg="${_ti_arg#\#}"
-  if _hook_gh_pr_key_scope "$_ti_arg" >/dev/null; then
-    _ti_out="$_HOOK_GH_PR_KEY"
-  elif [[ "$_ti_arg" =~ ^[1-9][0-9]*$ ]]; then
-    if [ "$_ti_repo" = - ]; then
-      _ti_out="#$_ti_arg"
-    else
-      _ti_name="${_ti_repo##*/}"
-      _ti_owner="${_ti_repo%/*}"
-      _ti_owner="${_ti_owner##*/}"
-      ! _hook_gh_owner_repo_ok "$_ti_owner" "$_ti_name" ||
-        _hook_gh_lower _ti_out "${_ti_owner}_${_ti_name}_$_ti_arg"
-    fi
+# plus its number; empty for a bare number, a branch, or nothing, which name
+# a pull request only relative to wherever gh runs.
+_hook_gh_target_key() {
+  local _tk_repo="${2%% *}" _tk_arg="${2#* }" _tk_name _tk_owner _tk_out=''
+  _tk_arg="${_tk_arg#\#}"
+  if _hook_gh_pr_key_scope "$_tk_arg" >/dev/null; then
+    _tk_out="$_HOOK_GH_PR_KEY"
+  elif [ "$_tk_repo" != - ] && [[ "$_tk_arg" =~ ^[1-9][0-9]*$ ]]; then
+    _tk_name="${_tk_repo##*/}"
+    _tk_owner="${_tk_repo%/*}"
+    _tk_owner="${_tk_owner##*/}"
+    ! _hook_gh_owner_repo_ok "$_tk_owner" "$_tk_name" ||
+      _hook_gh_lower _tk_out "${_tk_owner}_${_tk_name}_$_tk_arg"
   fi
-  printf -v "$1" '%s' "$_ti_out"
+  printf -v "$1" '%s' "$_tk_out"
 }
 
 # Whether targets $1 and $2 surely name the same pull request: the same key
-# (each a URL, or a repository plus a number), or the same bare number when
-# _HOOK_GH_W_SAME_CHECKOUT says both ran in one checkout and repository (gh
-# resolves a bare number wherever it runs). A branch or no argument never
-# matches: which pull request it means depends on the checked-out branch.
+# on both sides (each a URL, or a repository plus a number). A bare number,
+# a branch, or no argument never matches: what it names depends on the
+# checkout and branch gh runs in, which a command can change in between.
 _hook_gh_same_target() {
-  local id1 id2
-  _hook_gh_target_id id1 "$1"
-  _hook_gh_target_id id2 "$2"
-  [ -n "$id1" ] && [ "$id1" = "$id2" ] || return 1
-  [ "${id1#\#}" = "$id1" ] || [ -n "${_HOOK_GH_W_SAME_CHECKOUT:-}" ]
-}
-
-# Store in _HOOK_GH_W_SAME_CHECKOUT 1 when command text $1 cannot move gh to
-# another checkout or repository between its commands: no `cd`, `pushd`,
-# `popd`, `git switch`, `git checkout`, or `GH_REPO` anywhere in it, and
-# none inherited. A plain substring check; a false alarm only keeps a
-# re-arm a bare number would have dropped.
-_hook_gh_same_checkout() {
-  _HOOK_GH_W_SAME_CHECKOUT=''
-  [ -z "${GH_REPO:-}" ] || return 0
-  case "$1" in
-    *cd[[:space:]]* | *pushd* | *popd* | *switch* | *checkout* | *GH_REPO*) return 0 ;;
-  esac
-  _HOOK_GH_W_SAME_CHECKOUT=1
+  local key1 key2
+  _hook_gh_target_key key1 "$1"
+  _hook_gh_target_key key2 "$2"
+  [ -n "$key1" ] && [ "$key1" = "$key2" ]
 }
 
 # Whether the target _hook_gh_pr_target last stored names a pull request
@@ -722,18 +703,15 @@ _hook_gh_git_runs() {
 # see _hook_gh_pr_ending), _HOOK_GH_W_ENDS when a forget was found, and
 # _HOOK_GH_W_STARTS when anything else was. A re-arm that a later merge or
 # close of the same pull request may end is marked
-# (_hook_gh_mark_ended_arms) for the watch pass to drop, and
-# _HOOK_GH_W_CREATE_ENDS lists the targets of merges and closes after a
-# create (_hook_gh_record_output). Succeeds when any of them was.
+# (_hook_gh_mark_ended_arms) for the watch pass to drop. Succeeds when any
+# of them was.
 _hook_gh_classify() {
   local fragment found=1
   local -a ends=()
   _HOOK_GH_W_CREATES='' _HOOK_GH_W_PUSH='' _HOOK_GH_W_PUSH_FRAGMENT=''
   _HOOK_GH_W_STARTS='' _HOOK_GH_W_ENDS=''
   _HOOK_GH_W_TARGETS=()
-  _HOOK_GH_W_CREATE_ENDS=()
   _HOOK_GH_W_ENDED_ARMS=' '
-  _hook_gh_same_checkout "$1"
   _hook_load_command_classifier || return 1
   while IFS= read -r fragment; do
     if _git_subcommand_is "$fragment" push; then
@@ -749,8 +727,6 @@ _hook_gh_classify() {
         merge | close)
           _hook_gh_pr_ending "$fragment" || continue
           ends+=("${#_HOOK_GH_W_TARGETS[@]} $_HOOK_GH_W_TARGET")
-          [ -z "$_HOOK_GH_W_CREATES" ] ||
-            _HOOK_GH_W_CREATE_ENDS+=("$_HOOK_GH_W_TARGET")
           _hook_gh_pr_target_named || continue
           _HOOK_GH_W_TARGETS+=("forget $_HOOK_GH_W_TARGET")
           _HOOK_GH_W_ENDS=1
@@ -933,40 +909,21 @@ _hook_gh_add_labels() {
 # Record each pull request whose bare URL line output $1 holds, with hint
 # $2. Only with `git pr-watch` installed: without the producer the
 # obligation could never be met. A repository without checks
-# (_hook_gh_scope_unchecked) records nothing. Neither does a pull request a
-# later merge or close in the same command ended (_HOOK_GH_W_CREATE_ENDS),
-# but only when $3, the watch pass's forget level, proves that merge or
-# close succeeded, and it named this pull request by its URL or by
-# repository and number. A bare number, a branch, or no argument never
-# counts: the create may have targeted another repository (`-R`, `git -C`).
-# An unproven end records as usual.
+# (_hook_gh_scope_unchecked) records nothing. A create the same command then
+# merges or closes is still recorded, so a proven forget can move it to
+# forgotten/ and a later reopen can revive it.
 _hook_gh_record_output() {
-  local line end level="${3:-0}" urls=0 ended=0
-  local -a ends=()
-  _HOOK_GH_W_ENDED_ONLY=''
+  local line
   command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1 || return 0
-  if [ "$level" -ge 1 ]; then
-    ends=(${_HOOK_GH_W_CREATE_ENDS[@]+"${_HOOK_GH_W_CREATE_ENDS[@]}"})
-  fi
   while IFS= read -r line; do
     [[ "$line" =~ ^$_HOOK_GH_PR_URL_RE ]] || continue
     line="${line%%[[:space:]]*}"
-    urls=$((urls + 1))
-    for end in ${ends[@]+"${ends[@]}"}; do
-      # The created URL is a key, so only a key on the other side matches.
-      _hook_gh_same_target "- $line" "$end" || continue
-      ended=$((ended + 1))
-      continue 2
-    done
     _hook_gh_pr_key_scope "$line" >/dev/null || continue
     ! _hook_gh_scope_unchecked "$_HOOK_GH_PR_SCOPE" || continue
     _hook_watch_record "$_HOOK_GH_PR_TOOL_DIR" "$_HOOK_GH_PR_KEY" "$_HOOK_GH_PR_SCOPE" \
       "$_HOOK_GH_PR_WATCH_ARGV" "$line" "$2" &&
       _HOOK_GH_W_LABELS="$_HOOK_GH_W_LABELS $line"
   done <<<"$1"
-  # Every created pull request was ended in the same command: the watch
-  # pass gives no checks reminder for such a create.
-  [ "$ended" = 0 ] || [ "$ended" != "$urls" ] || _HOOK_GH_W_ENDED_ONLY=1
 }
 
 # Whether everything the classified command started checks for belongs to a
@@ -1311,9 +1268,9 @@ _hook_gh_checks_reminder() {
 # recommends one-shot producer reconciliation for unambiguous recorded keys,
 # and so does a re-arm the command then merged or closed without a status
 # that proves it, beside its usual re-arm and reminder
-# (_hook_gh_drop_ended_arms). A create or re-arm a proven
-# merge or close ended, and checks started only in repositories without
-# checks (AGENTGUARD_PR_WATCH_UNCHECKED), get no reminder.
+# (_hook_gh_drop_ended_arms). A re-arm a proven merge or close of the same
+# pull request ended, and checks started only in repositories without checks
+# (AGENTGUARD_PR_WATCH_UNCHECKED), get no reminder.
 # AGENTGUARD_WATCH=0 turns recording, re-arming, and forgetting
 # off; AGENTGUARD_PR_WATCH_HINT replaces the advice,
 # its `<labels>` token filled in. Needs Bash 4 (the command classifier).
@@ -1338,7 +1295,6 @@ _hook_gh_watch_pass() {
   local -a classified=(${_HOOK_GH_W_TARGETS[@]+"${_HOOK_GH_W_TARGETS[@]}"})
   local classified_creates="$_HOOK_GH_W_CREATES"
   _HOOK_GH_W_PUSH_TEXT=''
-  _HOOK_GH_W_ENDED_ONLY=''
   _HOOK_GH_W_DROPPED_IDX=' '
   # Merge/close-only calls do not start checks. Without existing obligations
   # there is nothing to forget or reconcile, so no reason to read the status.
@@ -1387,7 +1343,7 @@ _hook_gh_watch_pass() {
       [ -z "${GH_REPO:-}" ] || forget=1
       case "$text ${AGENTGUARD_CMD_TRIMMED:-}" in *GH_REPO*) forget=1 ;; esac
     fi
-    [ -z "$_HOOK_GH_W_CREATES" ] || _hook_gh_record_output "$output" "$hint" "$forget"
+    [ -z "$_HOOK_GH_W_CREATES" ] || _hook_gh_record_output "$output" "$hint"
     [ -d "$_HOOK_STATE_DIR/watch" ] || _HOOK_GH_W_TARGETS=()
     # How far a target may be resolved without a proven status: GH_REPO
     # (set in the command or inherited) points gh at another repository
@@ -1395,8 +1351,8 @@ _hook_gh_watch_pass() {
     level=2
     [ -z "${GH_REPO:-}" ] || level=1
     case "$text ${AGENTGUARD_CMD_TRIMMED:-}" in *GH_REPO*) level=1 ;; esac
-    # Re-arms the command then merged or closed; an unproven merge turns
-    # them into one-shot checks where it can.
+    # Re-arms the command then merged or closed: a proven merge drops them,
+    # an unproven one keeps them and adds a one-shot check.
     _hook_gh_drop_ended_arms "$forget" "$level"
     # A standalone merge/close with no status needs the producer's final
     # state instead. Reuse exactly the conservative target resolver above;
@@ -1415,8 +1371,8 @@ _hook_gh_watch_pass() {
   fi
   _HOOK_GH_WATCH_LABELS="${_HOOK_GH_W_LABELS# }"
   # One-shot final-state checks: for a merge or close with no status, and
-  # for re-arms dropped behind a merge or close the status does not prove,
-  # even when the command also started other checks.
+  # beside a re-arm the command then merged or closed without a status that
+  # proves it, even when the command also started other checks.
   if [ -n "$_HOOK_GH_W_RECONCILE_LABELS" ] &&
     command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1; then
     key="pr-reconcile-$(printf '%s' "$_HOOK_GH_W_RECONCILE_LABELS" | cksum | tr -d ' ')"
@@ -1438,24 +1394,10 @@ _hook_gh_watch_pass() {
     fi
   fi
   if [ -z "$_HOOK_GH_W_STARTS" ]; then
-    # The only start was a re-arm the command then ended: its reminder is
-    # handled (the one-shot check above, or none due), so post-bash's
-    # output evidence must not stand in for it.
+    # The only start was a re-arm a proven merge or close then ended:
+    # nothing is due, so post-bash's output evidence must not stand in.
     [ "$_HOOK_GH_W_DROPPED_IDX" = ' ' ] || _HOOK_GH_WATCH_REMINDED=1
     return 0
-  fi
-  # A create whose every pull request a proven merge or close in the same
-  # command ended, with nothing else started: nothing is left to watch, as
-  # for a dropped re-arm (_hook_gh_drop_ended_arms).
-  if [ -z "$_HOOK_GH_WATCH_LABELS" ] && [ -n "${_HOOK_GH_W_ENDED_ONLY:-}" ] &&
-    [ -z "$_HOOK_GH_W_PUSH" ]; then
-    for key in ${classified[@]+"${classified[@]}"}; do
-      [ "${key%% *}" = forget ] || break
-    done
-    if [ "${#classified[@]}" -eq 0 ] || [ "${key%% *}" = forget ]; then
-      _HOOK_GH_WATCH_REMINDED=1
-      return 0
-    fi
   fi
   # Checks started only in repositories that run none: nothing to watch, and
   # a watcher would only stall on "no checks". Marked handled so post-bash's

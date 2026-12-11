@@ -712,13 +712,11 @@ To add a new managed agent runtime:
   records it as a watch obligation for the session, a later push or
   `gh pr ready|reopen|update-branch` re-arms it, a successful `gh pr close`
   or `gh pr merge` (with a merge method, without `--auto`) naming it
-  forgets it (a reopen revives it; see the watch protocol's gaps), a create
-  or re-arm that the same command line then merges or closes (the same URL
-  or `-R` and number; for a re-arm, also the same bare number with no `cd`,
-  branch switch, or `GH_REPO` in between) is not made when the exit status
-  proves that merge or close (when it does not, the re-arm stays and the
-  reminder adds a one-shot `git pr-watch <url>` check), and the reminder
-  recommends
+  forgets it (a reopen revives it; see the watch protocol's gaps), a re-arm
+  that the same command line then merges or closes by the same URL or `-R`
+  and number is not made when the exit status proves that merge or close
+  (when it does not, the re-arm stays and the reminder adds a one-shot
+  `git pr-watch <url>` check), and the reminder recommends
   `git pr-watch --wait <pull requests>`; with nothing recorded, the general
   reminder recommends `git pr-watch --wait <pr>` too, falling back to
   `gh pr checks --watch` only without `git pr-watch`

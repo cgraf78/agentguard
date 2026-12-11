@@ -274,29 +274,27 @@ missed one, and the producer's push-race guard covers an early check).
   leaves the key recorded, and a pull request the same command recorded or
   re-armed and then ended is left out of the labelled reminder (a command
   that also started checks may still get the general one once per prompt).
-  A create or re-arm that a later merge or close of the same pull request in
-  the same command ends is not made when the status proves that merge or
-  close succeeded (the forget conditions above). "Ends" means a
-  `gh pr close`, or a `gh pr merge` with a merge method and without
-  `--auto`, `--disable-auto`, or `--help`. "The same" means the same key on
-  both sides (a URL, or `-R` plus a number); for a re-arm, also the same
-  bare number on both sides when nothing in the command can move gh to
-  another checkout or repository in between (no `cd`, `pushd`, `popd`,
-  `git switch`, `git checkout`, or `GH_REPO`). A branch, no argument, or a
-  bare number against a key never matches, and a create matches only by
-  key. So `gh pr ready 12 && gh pr merge 12 --squash` and
-  `gh pr create && gh pr merge <its url> --squash` arm and remind nothing.
-  When the status does not prove the end (`gh pr ready 12 | tail -1;
-  gh pr merge 12 --squash`, where a refused merge still exits 0, or a
-  runtime that reports no status), everything is recorded and re-armed as
-  usual, and a re-arm naming one recorded pull request (by URL, `-R` plus a
-  number, or a bare number that matches one key of the session, without
-  `GH_REPO`) also gets the one-shot `git pr-watch <url>` advice described
-  below, once per prompt, even beside the checks reminder: if the merge
-  went through, that publishes the merged result and the obligation is met
-  without a waiting watcher. None is due when the producer already reports
-  the pull request ended after it was recorded (except after a reopen) or
-  its repository runs no checks.
+  A re-arm that a later merge or close of the same pull request in the same
+  command ends is not made when the status proves that merge or close
+  succeeded (the forget conditions above). "Ends" means a `gh pr close`, or
+  a `gh pr merge` with a merge method and without `--auto`,
+  `--disable-auto`, or `--help`. "The same" means the same key on both sides
+  (a URL, or `-R` plus a number); a bare number, a branch, or no argument
+  never matches, since what it names depends on the checkout and branch gh
+  runs in, which the command can change in between. So
+  `gh pr ready 12 -R o/r && gh pr merge 12 -R o/r --squash` arms and
+  reminds nothing. A create is always recorded (a proven merge or close
+  then forgets it, so a later reopen can revive it). When the status does
+  not prove the end (`gh pr ready 12 -R o/r | tail -1; gh pr merge 12 -R
+  o/r --squash`, where a refused merge still exits 0, or a runtime that
+  reports no status), the re-arm stays with its reminder, and a re-arm
+  naming one recorded pull request (by URL, `-R` plus a number, or a bare
+  number that matches one key of the session, without `GH_REPO`) also gets
+  the one-shot `git pr-watch <url>` advice described below, once per
+  prompt: if the merge went through, that publishes the merged result and
+  the obligation is met without a waiting watcher. None is due when the
+  producer already reports the pull request ended after it was recorded
+  (except after a reopen) or its repository runs no checks.
 
   Redirection words (`2>&1`, `>log`) are never read as a target. A command
   that only merges or closes gives no checks-started reminder. When its
@@ -374,6 +372,10 @@ Other repositories in the same command are handled as usual. The list is
 not checked against GitHub: a repository that gains checks must be removed
 from it, or its pull requests go unwatched. A key recorded before its
 repository was listed stays recorded until it is satisfied or forgotten.
+List only repositories whose own pull requests run no checks: a fork whose
+branches back pull requests upstream should stay off the list, since a push
+to it with no upstream pull request recorded in the session would get no
+reminder.
 
 ## API for hook extensions
 
@@ -394,7 +396,7 @@ clean; all but the classifier-based ones (marked Bash 4) run under Bash 3.2.
 | `_hook_watch_claim_block <tool-dir> <key>` | claims the one Stop block per record or re-arm |
 | `_hook_watch_launch <option>[\|<option>...] <command> [<subcommand>]` | pre-bash only (needs the command classifier): whether the command runs a watcher with one of the options; sets `_HOOK_WATCH_DETACHED` |
 | `_hook_gh_pr_key_scope <url>` | prints `<key> <scope>` for a pull-request URL and sets `_HOOK_GH_PR_KEY`, `_HOOK_GH_PR_SCOPE`, `_HOOK_GH_PR_NUMBER` |
-| `_hook_gh_watch_pass <command-text> <output> <status\|-> <background\|-> [<watch-command>]` | Bash 4. The post-bash watch pass, the same code post-bash runs on the agent's own command: judges `<command-text>` (lines of shell) and, for a successful command, records created pull requests from the bare URL lines in `<output>`, re-arms after `gh pr ready\|reopen\|update-branch` and pushes (a push is also parsed with the hook payload's stderr), forgets after `gh pr merge\|close` under the conditions above (`AGENTGUARD_CMD_TRIMMED` must pass the same command-text check as `<command-text>`), and reminds as described above. `<status>` and `<background>` (`1` or `0`) may be `-` to read them from the hook payload. A `<status>` the caller passes counts as known, so a `0` lets a merge or close forget: pass `-` unless you know the unwrapped command's own exit status. `<watch-command>` (default `git pr-watch --wait`) is what the reminders and the stored hint recommend; recording still needs `git-pr-watch` on `PATH`. Fails, doing nothing, when the text runs no command that starts checks and none that ends a pull request it names (see Forget); such a merge or close alone gives no checks-started reminder, but unknown or unproven status may produce the one-shot reconciliation advice described above. Skips the general reminder when `_HOOK_GH_WATCH_REMINDED` is already set. Sets `_HOOK_GH_WATCH_LABELS` (labels recorded or re-armed), `_HOOK_GH_WATCH_PASS_REMINDED` (this call reminded; reset at entry), and `_HOOK_GH_WATCH_REMINDED` after any reminder and when it decided none is due (checks started only in `AGENTGUARD_PR_WATCH_UNCHECKED` repositories, or only by creates or re-arms the command then ended) |
+| `_hook_gh_watch_pass <command-text> <output> <status\|-> <background\|-> [<watch-command>]` | Bash 4. The post-bash watch pass, the same code post-bash runs on the agent's own command: judges `<command-text>` (lines of shell) and, for a successful command, records created pull requests from the bare URL lines in `<output>`, re-arms after `gh pr ready\|reopen\|update-branch` and pushes (a push is also parsed with the hook payload's stderr), forgets after `gh pr merge\|close` under the conditions above (`AGENTGUARD_CMD_TRIMMED` must pass the same command-text check as `<command-text>`), and reminds as described above. `<status>` and `<background>` (`1` or `0`) may be `-` to read them from the hook payload. A `<status>` the caller passes counts as known, so a `0` lets a merge or close forget: pass `-` unless you know the unwrapped command's own exit status. `<watch-command>` (default `git pr-watch --wait`) is what the reminders and the stored hint recommend; recording still needs `git-pr-watch` on `PATH`. Fails, doing nothing, when the text runs no command that starts checks and none that ends a pull request it names (see Forget); such a merge or close alone gives no checks-started reminder, but unknown or unproven status may produce the one-shot reconciliation advice described above. Skips the general reminder when `_HOOK_GH_WATCH_REMINDED` is already set. Sets `_HOOK_GH_WATCH_LABELS` (labels recorded or re-armed), `_HOOK_GH_WATCH_PASS_REMINDED` (this call reminded; reset at entry), and `_HOOK_GH_WATCH_REMINDED` after any reminder and when it decided none is due (checks started only in `AGENTGUARD_PR_WATCH_UNCHECKED` repositories, or only by re-arms a proven merge or close in the same command then ended) |
 | `_hook_gh_watch_chain <variable>` | pre-bash only (needs the command classifier): stores in the named variable the first command in the hook's command that records or re-arms a pull request (`git push`, `git pr-open\|pr-submit\|pr-restack\|pr-sync-stack`, `gh pr create\|new\|ready\|reopen\|update-branch`) and succeeds; fails when there is none. Lets an extension advise against chaining a watcher behind such a command |
 | `_hook_gh_checks_reminder [<watch-command>]` | the general reminder alone (hint, else the watch command when it can run, else `gh pr checks`); sets `_HOOK_GH_WATCH_REMINDED`; callers de-duplicate (see the contract below) |
 | `_hook_gh_push_scopes <output> <command>` | prints the recorded scopes a successful push re-arms, `ALL`, or nothing. `<command>` decides two things: a dry-run, delete, `--no-push`, or help word means nothing re-arms, and only a command with a `push` word re-arms `ALL` when it printed output but no `To` block (blank output re-arms `ALL` for any command). Its words are split on whitespace without honoring quotes, so `-o 'x -n'` reads as `-n`. Recorded scopes of `AGENTGUARD_PR_WATCH_UNCHECKED` repositories are never printed |

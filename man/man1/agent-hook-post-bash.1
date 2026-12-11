@@ -53,13 +53,12 @@ or
 (with a merge method and without
 .BR \-\-auto )
 that names a recorded pull request by URL or number forgets it, so nothing
-waits for a watcher; a later reopen revives it. A creation or re-arm that a
-later merge or close of the same pull request (by the same URL or repository
-and number; for a re-arm, also the same bare number when nothing in between
-can change the checkout or repository) in the same command line ends is not
-made when the exit status proves that merge or close succeeded. When it does
-not, everything is recorded and re-armed as usual, and the reminder also
-suggests checking the pull request's final state once with
+waits for a watcher; a later reopen revives it. A re-arm that a later merge
+or close of the same pull request (by the same URL, or repository and
+number) in the same command line ends is not made when the exit status
+proves that merge or close succeeded. When it does not, the re-arm stays,
+and the reminder also suggests checking the pull request's final state once
+with
 .BR "git pr-watch" .
 .BR agent-hook-stop (1)
 checks the obligations. The rules, including when a merge or close forgets
