@@ -160,6 +160,35 @@ for _fc_case in missing partial undefined; do
   done
 done
 
+# The grep guard's substitution mask loads only for a grep with a
+# substitution that already looks recursive. Without its module that grep
+# blocks as an internal error instead of being allowed; other greps never
+# need it.
+_fc_mask_grep='grep -n X <(sl cat -r 1 f)'
+for _fc_case in missing partial undefined; do
+  _fc_install
+  case "$_fc_case" in
+    missing) rm -f "$_fc_root/lib/agentguard/hook-grep-mask.sh" ;;
+    partial) printf '%s\n' '# cut short' >"$_fc_root/lib/agentguard/hook-grep-mask.sh" ;;
+    undefined)
+      printf '%s\n' '# defines nothing' '_HOOK_GREP_MASK_MODULE_READY=1' \
+        >"$_fc_root/lib/agentguard/hook-grep-mask.sh"
+      ;;
+  esac
+  _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload "$_fc_mask_grep")"
+  _fc_assert_internal_block "$_fc_case grep mask module"
+done
+_fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'grep -rn X .')"
+_assert_eq "broken grep mask module: recursive grep keeps its own block" "2" "$HOOK_EXIT"
+_assert_not_contains "broken grep mask module: recursive grep is no internal error" \
+  "internal error" "$HOOK_STDERR"
+_fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'grep -n X <(cat f) | head')"
+_assert_eq "broken grep mask module: non-recursive grep with a substitution allowed" "0:{}" \
+  "$HOOK_EXIT:$HOOK_STDOUT"
+_fc_install
+_fc_run agent-hook-pre-bash claude "$(_fc_bash_payload "$_fc_mask_grep")"
+_assert_eq "grep mask module present: substitution -r allowed" "0:{}" "$HOOK_EXIT:$HOOK_STDOUT"
+
 echo ""
 echo "=== guard hooks: healthy runs are unchanged ==="
 
