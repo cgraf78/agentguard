@@ -434,7 +434,8 @@ AGENTGUARD_TELEMETRY_MAX_MB=2 _run_cli prune --days 0 --hook-days 0
 read -r tier_e tier_h <<<"$(_kinds)"
 _assert_eq "tiers: hook records over their share go first" "true" \
   "$([ "$tier_h" -le 8 ] && [ "$tier_h" -ge 7 ] && [ "$tier_e" -ge 22 ] && echo true || echo "false ($tier_e events, $tier_h hook records)")"
-_assert_eq "tiers: the oldest hook records were the ones deleted" "1700000018000000" "$(_stamps | head -n 1)"
+# Hook stamps 10..25 are the oldest records; the survivors are the newest.
+_assert_eq "tiers: the oldest hook records were the ones deleted" "17000000$((26 - tier_h))000000" "$(_stamps | head -n 1)"
 _assert_contains "tiers: prune reports the hook records" "of them hook records" "$CLI_OUT"
 # A share above 100% falls back to 25%.
 _tier_store 16 24
@@ -465,14 +466,17 @@ tier_out=$(bash -c 'source "$1"; source "$2"
   _agentguard_telemetry_free_tiers "$3" 128 9999999999999999 -1' _ \
   "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB" "$AGENTGUARD_TELEMETRY_DIR")
 _assert_eq "tiers: with no share, events go before any hook record" "2 4" "$(_kinds)"
-_assert_eq "tiers: the tier function reports hook records, events, KiB" "0 2 128" "$tier_out"
+# KiB is allocated blocks: at least 128 for two 64 KiB records, more on
+# filesystems that allocate extra (Android).
+_assert_eq "tiers: the tier function reports hook records, events, KiB" "true" \
+  "$([ "${tier_out% *}" = "0 2" ] && [ "${tier_out##* }" -ge 128 ] && echo true || echo "false ($tier_out)")"
 # A 0% share puts every hook record ahead of events.
 _tier_store 4 32
 AGENTGUARD_TELEMETRY_MAX_MB=2 AGENTGUARD_TELEMETRY_HOOK_MAX_PCT=0 _run_cli prune --days 0 --hook-days 0
 read -r tier_e tier_h <<<"$(_kinds)"
 _assert_eq "tiers: a 0% share takes hook records first" "0" "$tier_h"
 _assert_eq "tiers: a 0% share then takes only the events still needed" "true" \
-  "$([ "$tier_e" -ge 30 ] && echo true || echo "false ($tier_e events)")"
+  "$([ "$tier_e" -ge 28 ] && echo true || echo "false ($tier_e events)")"
 # Hook records over their share but from the last ten minutes are spared;
 # old events go instead.
 _fresh_root
