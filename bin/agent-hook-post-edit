@@ -141,16 +141,18 @@ _post_edit_lint_dir() {
     if [ "${#guard[@]}" -eq 0 ]; then
       SLEY_CALLER="$caller" NO_COLOR=1 exec sley hook lint --stdin <<<"$files" 2>&1
     fi
+    # A signal to the hook's process group reaches this subshell but not the
+    # linter, which the guard keeps in its own group: relay it to the guard
+    # as TERM, which stops the linter's group, keep waiting, and reap as
+    # after a timeout. Without the trap the signal would kill this reaper
+    # and leave a surviving helper holding the lint output. The trap is set
+    # before the guard starts, so no signal falls between the two.
+    forwarded='' guard_pid=''
+    trap 'forwarded=1; [ -z "$guard_pid" ] || kill -TERM "$guard_pid" 2>/dev/null' TERM HUP INT
     SLEY_CALLER="$caller" NO_COLOR=1 "${guard[@]}" sley hook lint --stdin <<<"$files" 2>&1 &
     guard_pid=$!
+    [ -z "$forwarded" ] || kill -TERM "$guard_pid" 2>/dev/null
     guard_status=0
-    # A signal to the hook's process group reaches this subshell but not the
-    # linter, which the guard keeps in its own group: forward it to the
-    # guard, which stops the linter's group, keep waiting, and reap as after
-    # a timeout. Without the trap the signal would kill this reaper and
-    # leave a surviving helper holding the lint output.
-    forwarded=''
-    trap 'forwarded=1; kill -TERM "$guard_pid" 2>/dev/null' TERM HUP INT
     while :; do
       guard_status=0
       wait "$guard_pid" || guard_status=$?
@@ -233,15 +235,17 @@ _post_edit_lint_budget() {
   printf -v "$1" '%s' "$_lint_left"
 }
 
-# After a timed-out GNU guard ($1, whose pid is its process-group id because
-# GNU timeout makes itself a group leader): give the rest of the group the
-# 2 s grace to finish cleaning up after the TERM timeout already sent, then
+# After a GNU guard ($1, whose pid is its process-group id because
+# GNU timeout makes itself a group leader) timed out or was sent a relayed
+# signal: give the rest of the group the 2 s grace to finish cleaning up
+# after the TERM timeout already sent, then
 # KILL whatever is left. GNU timeout skips that KILL when sley itself exited
 # on TERM, and a surviving helper would hold the lint output open. The
 # portable guard KILLs its group itself, and its pid is not a group id, so it
 # is left alone. Probing the group (kill -0) right before the KILL keeps the
 # id from naming a reused group: an id stays reserved while it has members.
-# Runs only after a timeout, so its sleeps cost nothing on the normal path.
+# Runs only after a timeout or a signal, so its sleeps cost nothing on the
+# normal path.
 _post_edit_lint_reap() {
   local group="$1" tick=0
   case "${_HOOK_TIMEOUT_BACKEND:-}" in
