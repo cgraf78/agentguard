@@ -36,7 +36,13 @@ unset XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CACHE_HOME
 # default behavior against repo defaults; individual tests set custom values
 # where that contract is under test.
 unset AGENTGUARD_EDIT_CHURN_WARN AGENTGUARD_EDIT_CHURN_BLOCK \
-  AGENTGUARD_EDIT_CHURN_BYPASS
+  AGENTGUARD_EDIT_CHURN_BYPASS AGENTGUARD_EDIT_CHURN_WINDOW_MIN
+# Edit-churn counter files start with this format tag, then one epoch per
+# edit. Fixtures write it literally rather than reading the library's
+# _HOOK_EDIT_CHURN_TAG so a format change must update the tests (and think
+# about migration); agent-hook-helpers-test pins the two together.
+# shellcheck disable=SC2034 # consumed by the suites that source this file.
+CHURN_TAG='agentguard-edit-churn-v2'
 # The hooks under test are Bash scripts, so a non-interactive Bash sources the
 # caller's BASH_ENV (ENV under sh) at startup. A dotfiles env file there
 # re-exports the churn thresholds scrubbed above, and anything else it sets,

@@ -2,7 +2,8 @@
 # agentguard-churn-bypass — opt the current agent session out of (or back
 # into) the edit-churn guard for a deliberate multi-edit pass.
 #
-# The churn guard counts per-file edits in the session state dir. Hook
+# The churn guard counts each file's recent edits (the last
+# AGENTGUARD_EDIT_CHURN_WINDOW_MIN minutes) in the session state dir. Hook
 # processes inherit their environment from the agent process, so an `export
 # AGENTGUARD_EDIT_CHURN_BYPASS=1` in a tool shell never reaches them. This
 # command writes (or removes) a bypass marker file in the session state dir
@@ -71,8 +72,9 @@ Manage the edit-churn guard bypass for the current agent session.
                    exists yet, plants the marker under every plausible state
                    root so the first hook to run finds it.
   off              Remove this session's bypass marker (all roots).
-  status           Show whether the bypass is active and current churn totals.
-                   Exits 0 when bypassed, 1 when not.
+  status           Show whether the bypass is active and the churn counts in
+                   the window (AGENTGUARD_EDIT_CHURN_WINDOW_MIN minutes,
+                   default 30). Exits 0 when bypassed, 1 when not.
 
 The bypass is session-scoped and deliberate: it only exists after an
 explicit `on`, and a new session starts un-bypassed (every SessionStart
@@ -81,21 +83,31 @@ containing `/` or `..` are rejected.
 EOF
 }
 
-# Highest per-file edit count and tracked-file total for a session dir.
-# Counters are keyed by path checksum, so only magnitudes are reported.
+# Highest per-file edit count inside the churn window, and how many files
+# have any edit there, for a session dir. Counters are keyed by path
+# checksum, so only magnitudes are reported. The window comes from this
+# shell's AGENTGUARD_EDIT_CHURN_WINDOW_MIN, which matches the hooks' only
+# when both inherit the same value (or the default).
 _churn_bypass_summary() {
-  local dir="$1" file count max=0 tracked=0
-  if [ -d "$dir/edit-churn" ]; then
+  local dir="$1" file now='' minutes='' span='' max=0 recent=0
+  _hook_edit_churn_window minutes
+  _hook_edit_churn_span span "$minutes"
+  if [ -d "$dir/edit-churn" ] && _hook_now now; then
     for file in "$dir/edit-churn"/*; do
+      # A `~` name is a write a killed hook left half done
+      # (_hook_write_atomic's temporary), not a file's counter.
+      case "${file##*/}" in *~*) continue ;; esac
       [ -f "$file" ] || continue
-      tracked=$((tracked + 1))
-      count=$(_hook_counter_read "$file")
-      if [ "$count" -gt "$max" ]; then
-        max="$count"
+      _hook_edit_churn_scan "$file" "$now" "$((minutes * 60))"
+      [ "$_HOOK_EDIT_CHURN_COUNT" -gt 0 ] || continue
+      recent=$((recent + 1))
+      if [ "$_HOOK_EDIT_CHURN_COUNT" -gt "$max" ]; then
+        max="$_HOOK_EDIT_CHURN_COUNT"
       fi
     done
   fi
-  printf '%s tracked files, highest per-file count %s\n' "$tracked" "$max"
+  printf 'files edited in the last %s: %s, highest per-file count %s\n' \
+    "$span" "$recent" "$max"
 }
 
 # <root>/<primary-key>/edit-churn-bypass paths across tiers. Single-key: only

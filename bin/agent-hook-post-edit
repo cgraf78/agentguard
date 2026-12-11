@@ -182,12 +182,21 @@ $abs_fp"
 
 _post_edit_format_all || exit $?
 
-# Track edit churn per file
-if [ -n "$AGENTGUARD_EDIT_FILES" ]; then
+# Track edit churn per file: one timestamp per edit, pruned to the window
+# agent-hook-pre-edit counts (see _hook_edit_churn_record). One clock read
+# serves every file; without a clock the edit goes unrecorded (fail open).
+# Edits made under the bypass are not recorded: a deliberate pass would
+# otherwise block the first edit after `agentguard-churn-bypass off` for up
+# to a window, pushing agents back into toggling the bypass on and off.
+_churn_now='' _churn_min='' _churn_cap=''
+if [ -n "$AGENTGUARD_EDIT_FILES" ] && ! _hook_edit_churn_bypassed &&
+  _hook_now _churn_now; then
+  _hook_edit_churn_window _churn_min
+  _hook_edit_churn_cap _churn_cap
   while IFS= read -r _fp; do
     [ -n "$_fp" ] || continue
     _churn_file=$(_hook_edit_churn_file "$_fp")
-    _hook_counter_increment "$_churn_file"
+    _hook_edit_churn_record "$_churn_file" "$_churn_now" "$_churn_min" "$_churn_cap"
   done <<<"$AGENTGUARD_EDIT_FILES"
 fi
 

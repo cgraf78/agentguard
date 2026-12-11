@@ -433,9 +433,9 @@ _hook_state_tier_ok() {
 # Durable-tier session state outlives logout, so session start removes
 # session dirs with nothing written for AGENTGUARD_STATE_PRUNE_DAYS (default
 # 30). There is deliberately no SessionEnd removal: Claude --resume, Codex
-# resume, and Grok reuse the session key and expect their markers (the Hive
-# Memory context marker, churn counters, the bypass) to survive. A session
-# idle past the window loses them, as a runtime-tier session does at logout.
+# resume, and Grok reuse the session key and expect their markers (such as
+# the Hive Memory context marker) to survive. A session idle past the window
+# loses them, as a runtime-tier session does at logout.
 # Counter rewrites do not bump a session dir's mtime, so a dir is stale only
 # when nothing inside it is recent either. A live session that writes
 # nothing for the whole window is pruned too; it starts over, as a
@@ -2063,6 +2063,168 @@ _hook_counter_reset() {
   rm -f "$1" 2>/dev/null || true
 }
 
+# --- Edit churn: per-file edit stamps in a rolling window ---
+#
+# Each edited path has one counter file under <state>/edit-churn (named by
+# _hook_edit_churn_file). Line one is the format tag; every later line is the
+# epoch of one recorded edit, oldest first. Only stamps from the last
+# AGENTGUARD_EDIT_CHURN_WINDOW_MIN minutes count. A lifetime count never
+# recovered: orchestrator sessions run for days with subagents filing under
+# the parent's key, so busy files stayed blocked and agents routed around the
+# guard (and post-edit format/lint) with shell writes. The writer prunes on
+# every record, so a file never holds more than one window of edits.
+#
+# A file whose first line is not the tag (the old bare lifetime count, or a
+# truncated or corrupt record) reads as no recent edits, and the next record
+# rewrites it in this format. Migration therefore needs no separate step.
+_HOOK_EDIT_CHURN_TAG='agentguard-edit-churn-v2'
+
+# Store $2 in the variable named by $1 when it is a positive whole number,
+# capped at 999999, else default $3. The churn knobs (window, warn, block)
+# share this so a typo can neither disable the guard nor raise a Bash error
+# that fails the pre-edit hook closed on every edit. A huge value still means
+# "practically never" (a hook-env way to loosen the guard), so it is capped,
+# not reset; the cap keeps `minutes * 60` far from overflow. The digits are
+# spelled out because a `[0-9]` range also matches non-ASCII digits in some
+# UTF-8 locales, which `$((10#...))` then rejects. A value longer than six
+# digits is capped only when a nonzero digit precedes its last six, so
+# leading zeros never count; checking that prefix in one pattern match keeps
+# the cost linear even for a pathological env value (stripping zeros one at
+# a time copies the string per zero). Forced base 10 keeps `08` from
+# reading as octal.
+_hook_edit_churn_number() {
+  local _hook_ecn_value="$2" _hook_ecn_len
+  case "$_hook_ecn_value" in
+    '' | *[!0123456789]*) _hook_ecn_value="$3" ;;
+    *)
+      _hook_ecn_len=${#_hook_ecn_value}
+      if [ "$_hook_ecn_len" -gt 6 ]; then
+        case "${_hook_ecn_value:0:_hook_ecn_len-6}" in
+          *[123456789]*) _hook_ecn_value=999999 ;;
+          *) _hook_ecn_value="${_hook_ecn_value:_hook_ecn_len-6}" ;;
+        esac
+      fi
+      _hook_ecn_value=$((10#$_hook_ecn_value))
+      [ "$_hook_ecn_value" -gt 0 ] || _hook_ecn_value="$3"
+      ;;
+  esac
+  printf -v "$1" '%s' "$_hook_ecn_value"
+}
+
+# Store the churn window length in minutes (AGENTGUARD_EDIT_CHURN_WINDOW_MIN,
+# default 30) in the variable named by $1.
+_hook_edit_churn_window() {
+  _hook_edit_churn_number "$1" "${AGENTGUARD_EDIT_CHURN_WINDOW_MIN:-}" 30
+}
+
+# Store the window as message text ("30 minutes", or "minute" for one) in the
+# variable named by $1, for minutes $2, so every message reads the same.
+_hook_edit_churn_span() {
+  if [ "$2" = 1 ]; then
+    printf -v "$1" 'minute'
+  else
+    printf -v "$1" '%s minutes' "$2"
+  fi
+}
+
+# Store the warn and block thresholds (AGENTGUARD_EDIT_CHURN_WARN, default 5;
+# AGENTGUARD_EDIT_CHURN_BLOCK, default 10) in the variables named by $1 and
+# $2. The guard and the writer's cap both read them here.
+_hook_edit_churn_thresholds() {
+  _hook_edit_churn_number "$1" "${AGENTGUARD_EDIT_CHURN_WARN:-}" 5
+  _hook_edit_churn_number "$2" "${AGENTGUARD_EDIT_CHURN_BLOCK:-}" 10
+}
+
+# The fewest stamps a counter file keeps, so reported counts stay
+# informative when the thresholds are small.
+_HOOK_EDIT_CHURN_MIN_KEEP=64
+
+# Store in the variable named by $1 how many stamps a counter file keeps:
+# the larger of the thresholds and _HOOK_EDIT_CHURN_MIN_KEEP. Counts past
+# the block threshold change no verdict, and capping the file bounds every
+# later read and rewrite (a bypassed pass, or many agents on one file, could
+# otherwise grow it for a whole window).
+_hook_edit_churn_cap() {
+  local _hook_ecc_cap="$_HOOK_EDIT_CHURN_MIN_KEEP" _hook_ecc_warn _hook_ecc_block
+  _hook_edit_churn_thresholds _hook_ecc_warn _hook_ecc_block
+  [ "$_hook_ecc_warn" -le "$_hook_ecc_cap" ] || _hook_ecc_cap="$_hook_ecc_warn"
+  [ "$_hook_ecc_block" -le "$_hook_ecc_cap" ] || _hook_ecc_cap="$_hook_ecc_block"
+  printf -v "$1" '%s' "$_hook_ecc_cap"
+}
+
+# Count the stamps in counter file $1 inside the window that ends at epoch $2
+# and spans $3 seconds: newer than $2 - $3 and not after $2. A future stamp can
+# only come from a clock step backwards; counting it would hold the guard shut
+# until the clock caught up, so it is dropped (fail open, like every churn
+# read). Sets _HOOK_EDIT_CHURN_COUNT instead of printing, so the pre-edit hot
+# path pays no `$(...)` fork. With $4 = N > 0 it also sets the array
+# _HOOK_EDIT_CHURN_KEPT to the newest N counted stamps, oldest first, for the
+# writer. They go through a ring of N slots, so a long file costs one pass
+# and N slots of memory instead of a string that is copied on every append.
+# Readers pass nothing and build no list. Builtins only; stderr is muted so
+# an unreadable or binary file reads as empty rather than as noise.
+_hook_edit_churn_scan() {
+  local file="$1" now="$2" cutoff=$(($2 - $3)) keep="${4:-0}" stamp='' start
+  _HOOK_EDIT_CHURN_COUNT=0
+  _HOOK_EDIT_CHURN_KEPT=()
+  [ -f "$file" ] || return 0
+  {
+    IFS= read -r stamp && [ "$stamp" = "$_HOOK_EDIT_CHURN_TAG" ] || return 0
+    # `|| [ -n ... ]` keeps a final stamp written without its newline.
+    while IFS= read -r stamp || [ -n "$stamp" ]; do
+      # Spelled-out digits as in _hook_edit_churn_number; more than 15
+      # digits would overflow the arithmetic below.
+      case "$stamp" in '' | *[!0123456789]* | ????????????????*) continue ;; esac
+      stamp=$((10#$stamp))
+      [ "$stamp" -gt "$cutoff" ] && [ "$stamp" -le "$now" ] || continue
+      [ "$keep" -le 0 ] ||
+        _HOOK_EDIT_CHURN_KEPT[_HOOK_EDIT_CHURN_COUNT % keep]="$stamp"
+      _HOOK_EDIT_CHURN_COUNT=$((_HOOK_EDIT_CHURN_COUNT + 1))
+    done
+  } 2>/dev/null <"$file"
+  # Once the ring wrapped, its oldest slot follows the newest write.
+  if [ "$keep" -gt 0 ] && [ "$_HOOK_EDIT_CHURN_COUNT" -gt "$keep" ]; then
+    start=$((_HOOK_EDIT_CHURN_COUNT % keep))
+    _HOOK_EDIT_CHURN_KEPT=("${_HOOK_EDIT_CHURN_KEPT[@]:start}" "${_HOOK_EDIT_CHURN_KEPT[@]:0:start}")
+  fi
+  return 0
+}
+
+# Record one edit at epoch $2 in counter file $1, for a window of $3 minutes,
+# keeping at most $4 stamps (see _hook_edit_churn_cap): drop stamps that left
+# the window or the cap, append $2, and replace the file atomically, so a
+# concurrent pre-edit sees the old list or the new one, never a truncated
+# one. The caller reads the clock and knobs once per hook, since on Bash
+# before 4.2 every clock read is a date(1) fork. Two post-edits recording the
+# same file at once can lose one stamp (last writer wins); that undercounts,
+# which fails open, and needs no lock tool that macOS or BusyBox may lack.
+_hook_edit_churn_record() {
+  local file="$1" dir content=''
+  dir="${file%/*}"
+  if [ "$dir" != "$file" ] && [ ! -d "$dir" ]; then
+    _hook_mkstate "$dir" || return 0
+  fi
+  _hook_edit_churn_scan "$file" "$2" "$(($3 * 60))" "$(($4 - 1))"
+  # One printf builds the whole record; `+` keeps an empty list from
+  # tripping `set -u` on Bash before 4.4.
+  printf -v content '%s\n' "$_HOOK_EDIT_CHURN_TAG" \
+    ${_HOOK_EDIT_CHURN_KEPT[@]+"${_HOOK_EDIT_CHURN_KEPT[@]}"} "$2"
+  _hook_write_atomic "$file" "${content%?}" || true
+}
+
+# Forget every churn counter for this session. Compaction drops the edits
+# from the model's context, so they should not keep warning or blocking it. A
+# session start clears them too, matching the bypass-marker clear: a reused
+# session key starts fresh, and a resume starts a new window. Counters live
+# only in the tier hooks resolve (_HOOK_STATE_DIR). A tier change mid-session
+# can strand counters in another tier, but they expire with the window.
+_hook_edit_churn_clear() {
+  [ -n "${_HOOK_STATE_DIR:-}" ] || return 0
+  _hook_session_key_safe "${_HOOK_SESSION_KEY:-}" || return 0
+  [ -d "$_HOOK_STATE_DIR/edit-churn" ] || return 0
+  rm -rf -- "$_HOOK_STATE_DIR/edit-churn" 2>/dev/null || true
+}
+
 # --- Edit-churn bypass: hook predicate plus agent-shell resolver ---
 #
 # The churn guard counts per-file edits in the session state dir. The bypass
@@ -2081,7 +2243,9 @@ _hook_edit_churn_bypass_file() {
 
 _hook_edit_churn_bypassed() {
   _hook_flag_enabled "${AGENTGUARD_EDIT_CHURN_BYPASS:-}" && return 0
-  [ -f "$(_hook_edit_churn_bypass_file)" ]
+  # Same path as _hook_edit_churn_bypass_file, spelled inline: both edit
+  # hooks ask on every edit, and a `$(...)` would fork each time.
+  [ -f "$_HOOK_STATE_DIR/edit-churn-bypass" ]
 }
 
 # Remove this session's bypass marker from every root tier. Called from
@@ -3717,7 +3881,7 @@ _hook_hm_emitted_context() {
 # Forget every recorded tail and overflow count (a new context epoch).
 _hook_hm_forget_tail() {
   # An empty state dir would aim the glob at the filesystem root.
-  [ -n "$_HOOK_STATE_DIR" ] || return 0
+  [ -n "${_HOOK_STATE_DIR:-}" ] || return 0
   # shellcheck disable=SC2115 # Guarded non-empty just above.
   rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_TAIL_PREFIX"* 2>/dev/null || true
 }

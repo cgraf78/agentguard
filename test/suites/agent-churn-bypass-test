@@ -142,6 +142,65 @@ _assert_exit "off with state: exit 0" 0 "$CLI_EXIT"
 _run_hook "$PRE_EDIT" '{"tool_input":{"file_path":"/tmp/test/f.py"}}'
 _assert_eq "un-bypassed edit: blocked again" "2" "$HOOK_EXIT"
 
+echo "=== churn-bypass: status counts only the window ==="
+
+_run_cli "$TEST_SID" status
+_assert_contains "status: names the window" \
+  "files edited in the last 30 minutes: 1, highest per-file count 10" "$CLI_STDOUT"
+
+# A temporary a killed post-edit left behind (`<counter>~<pid>`) is not a
+# second file.
+_churn_counter=$(printf '%s\n' "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID/edit-churn"/*)
+cp "$_churn_counter" "$_churn_counter~12345"
+_run_cli "$TEST_SID" status
+_assert_contains "status: ignores a leftover temporary" \
+  "files edited in the last 30 minutes: 1," "$CLI_STDOUT"
+rm -f "$_churn_counter~12345"
+
+# Only the counter's own name is checked for `~`: a session key (or state
+# root) containing one must not hide every counter.
+_tilde_sid="agent-churn~tilde-$$"
+_run_hook_tilde() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$_tilde_sid"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="agent"
+    CODEX_THREAD_ID=
+  )
+  _run_hook_env "$@"
+}
+_run_hook_tilde "$POST_EDIT" '{"tool_input":{"file_path":"/tmp/test/t.py"}}'
+_run_cli "$_tilde_sid" status
+_assert_contains "status: a session key with ~ still counts its files" \
+  "files edited in the last 30 minutes: 1," "$CLI_STDOUT"
+
+# The shell's own window knob sets the span it reports.
+_RUN_CLI_ENV=(AGENTGUARD_EDIT_CHURN_WINDOW_MIN=1)
+_run_cli "$TEST_SID" status
+_RUN_CLI_ENV=()
+_assert_contains "status: follows a custom window" \
+  "files edited in the last minute:" "$CLI_STDOUT"
+
+# Age every stamp past the window: status reports nothing recent, matching
+# what the guard would decide.
+_old=$(($(date +%s) - 7200))
+{
+  printf '%s\n' "$CHURN_TAG"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do printf '%s\n' "$_old"; done
+} >"$_churn_counter"
+_run_cli "$TEST_SID" status
+_assert_contains "status: expired edits are not recent" \
+  "files edited in the last 30 minutes: 0, highest per-file count 0" "$CLI_STDOUT"
+_run_hook "$PRE_EDIT" '{"tool_input":{"file_path":"/tmp/test/f.py"}}'
+_assert_eq "status agrees with the guard: expired edits pass" "0" "$HOOK_EXIT"
+
+# An old bare lifetime count is not recent either.
+printf '25\n' >"$_churn_counter"
+_run_cli "$TEST_SID" status
+_assert_contains "status: an old-format counter is not recent" \
+  "files edited in the last 30 minutes: 0," "$CLI_STDOUT"
+
 echo "=== churn-bypass: hook reads a different tier than the shell ==="
 
 _run_hook_no_runtime() {

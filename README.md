@@ -167,12 +167,23 @@ if you use it.
 - `share/agentguard/integrations/` contains canonical native hook fragments for
   Claude Code, Codex, Gemini CLI, Grok, and Muse, plus the OpenCode runtime adapter.
 - `agent-hook-pre-edit` warns after `AGENTGUARD_EDIT_CHURN_WARN` edits to a
-  file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits. Defaults are `5`
-  and `10`. Run `agentguard-churn-bypass on` for a deliberate mid-session edit
+  file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits, counting only
+  edits from the last `AGENTGUARD_EDIT_CHURN_WINDOW_MIN` minutes. Defaults are
+  `5`, `10`, and `30`; a value that is not a positive whole number uses the
+  default, and values above `999999` are capped there. Every session start,
+  and context compaction where the runtime wires `agent-hook-compact`
+  (PreCompact: Claude Code, Codex, and Muse), clears the session's counts,
+  except in Hive Memory backend jobs, which share their parent's session.
+  Older counter files from the lifetime-count format read as no recent edits
+  and are rewritten on the next edit. Run
+  `agentguard-churn-bypass on` for a deliberate mid-session edit
   pass (writes a session-scoped marker the agent itself can manage);
   `AGENTGUARD_EDIT_CHURN_BYPASS=1` in the hook/launcher environment bypasses
   the same guard at launch time. An `export` in an agent tool shell cannot
-  reach hook processes, so it never bypasses the guard.
+  reach hook processes, so it never bypasses the guard. Edits made under
+  either bypass are not recorded, so turning it off does not block the next
+  edit for the pass just finished. Each counter keeps at most the larger of
+  the thresholds and 64 edits.
 - Guard hooks (`agent-hook-pre-*`) fail closed. Hosts block a tool call only
   on exit status 2 (OpenCode's adapter on any nonzero status) and treat every
   other status as a non-blocking hook error that runs the tool unguarded, so
@@ -543,7 +554,15 @@ knob gate before anything else runs.
   `_hook_hm_tool_complete`, `_hook_hm_stop`
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
-- state helpers: `_hook_edit_churn_file`, `_hook_counter_read`,
+- state helpers: `_hook_edit_churn_file <path>`,
+  `_hook_edit_churn_record <counter> <epoch> <window-minutes> <cap>`,
+  `_hook_edit_churn_scan <counter> <epoch> <window-seconds> [keep-n]` (sets
+  `_HOOK_EDIT_CHURN_COUNT`, and with `keep-n` the array
+  `_HOOK_EDIT_CHURN_KEPT` of the newest stamps), `_hook_edit_churn_window
+  <var>`, `_hook_edit_churn_thresholds <warn-var> <block-var>`,
+  `_hook_edit_churn_cap <var>`, `_hook_edit_churn_number <var> <value>
+  <default>`, `_hook_edit_churn_span <var> <minutes>`,
+  `_hook_edit_churn_clear`, `_hook_counter_read`,
   `_hook_counter_increment`, `_hook_counter_reset`, `_hook_now` (current
   epoch), `_hook_write_atomic`
 - child lifecycle: `_hook_child_working <agent-id>` succeeds while that child
@@ -703,7 +722,8 @@ To add a new managed agent runtime:
   `.netrc`), reminds once per user prompt on
   code/config edits to apply AGENTS.md design/workflow/code-style guidance plus
   any loaded language-specific rule fragments, warns or blocks repeated edits to
-  the same file unless bypassed (`agentguard-churn-bypass on`, or
+  the same file within the churn window unless bypassed
+  (`agentguard-churn-bypass on`, or
   `AGENTGUARD_EDIT_CHURN_BYPASS` in the hook environment), and leaves
   room for environment-specific generated-file or readonly-file guards.
 
@@ -740,13 +760,16 @@ To add a new managed agent runtime:
 
 - `agent-hook-session-start` detects repo type in `sl`, `git`, then `jj` order,
   reports uncommitted changes, warns on high disk usage, and injects Hive Memory
-  startup context when `hm` is installed and configured.
+  startup context when `hm` is installed and configured. Outside Hive Memory
+  backend jobs, it also clears the session's edit-churn bypass marker and
+  churn counts.
 
 - `agent-hook-session-end` parses session metadata for agent-specific naming or
   sync extensions.
 
 - `agent-hook-compact` handles PreCompact: it tells Hive Memory the host is
-  about to drop earlier context (see delivery tracking below).
+  about to drop earlier context (see delivery tracking below) and clears the
+  session's edit-churn counts, which no longer describe what the model sees.
 
 - `agent-hook-permission-request` (PermissionRequest) does nothing, not even
   an audit record, unless `AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` is set in

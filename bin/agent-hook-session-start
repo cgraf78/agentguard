@@ -75,12 +75,15 @@ fi
 _hook_hm_session_start
 # A reused session key (pid-derived fallbacks repeat after logout/reboot)
 # must not inherit a previous session's churn bypass: the marker persists in
-# the state-home tiers, so drop it at every session start. Runs after input
+# the state-home tiers, so drop it at every session start. The churn counters
+# go with it, by the same rule: every start, including Claude's after
+# compaction, clear, or resume, opens a fresh churn window. Runs after input
 # is read (above) so a JSON-only session id already refreshed the state dir.
 # A memory backend may inherit the live parent's session key. Its startup is
 # not a new user session and must not reset that parent's safety or UI state.
 if ! _hook_hm_backend; then
   _hook_edit_churn_bypass_clear
+  _hook_edit_churn_clear
   _hook_muse_child_reap
 fi
 _hook_state_prune
