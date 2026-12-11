@@ -161,7 +161,10 @@ their JSON payload, so their richer session-state precedence remains in
   batch CLI (falling back to `sley hook format-file` per file on older
   sley installs without the batch entry), then `sley hook lint --stdin` on
   every edited file, the same checks the commit gate runs, and returns findings
-  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off).
+  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
+  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
+  which the linter's process group is stopped and the agent is told lint was
+  skipped).
   Commit readiness belongs in native VCS hooks so human and agent workflows
   share one path; edit-time lint only reports earlier, and also covers files
   that no commit checks.
@@ -329,7 +332,25 @@ knob gate before anything else runs.
 - phase timings (docs/telemetry.md, "Phase timings"): `_hook_phase <name>`
   closes the open phase and opens `<name>`; `_hook_timed <name> <cmd...>` runs
   a command in phase `<name>`, then reopens the previous phase, keeping the
-  command's status. Both are no-ops without Bash 5's `EPOCHREALTIME`.
+  command's status; `_hook_phase_rename <name>` renames the open phase (a
+  lint run that hit its budget becomes `lint_timeout`). All are no-ops
+  without Bash 5's `EPOCHREALTIME`.
+- time budgets: `_hook_timeout_prefix <seconds> [<grace>]` sets
+  `_HOOK_TIMEOUT_PREFIX` to a guard that stops the command's process group
+  with status 124 (GNU `timeout`/`gtimeout`, else a Bash fallback);
+  `<grace>` is the TERM-to-KILL delay, after which GNU timeout exits 137.
+  GNU timeout sends that KILL only while its direct child lives, so a caller
+  that must outlast a surviving helper KILLs the group itself
+  (`_post_edit_lint_reap` in agent-hook-post-edit). The backend probe runs once per
+  session and PATH (cached as `timeout-backend` in the session state dir).
+  Record a budget that ran out with
+  `_hook_telemetry_note _HOOK_TELEMETRY_TIMEOUTS <name>` (the record's
+  `timeouts`).
+- host signals: `_hook_trap_signals` (opt-in) records a TERM, INT, or HUP
+  as outcome `killed` with `signal`; a hook that uses it should wait on long
+  children with `cmd & wait $!`, since Bash runs a trap only after the
+  foreground command returns. Hooks without it keep Bash's immediate exit
+  trap, which the Stop hook relies on.
   Extensions may add their own phase keys with `_hook_timed`; prefix them
   `ext:` and keep to `[A-Za-z0-9._:-]` (other characters become `_`). A key
   an extension adds is charged instead of the extension's own `ext:` phase,

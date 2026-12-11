@@ -178,7 +178,8 @@ normal finish path.
 | `cwd` | all | Payload `cwd`, else the hook's working directory. |
 | `host`, `pid`, `ppid` | all | Where the hook process ran. |
 | `exit_status` | all | The status the host received. |
-| `outcome` | all | `ok` (0), `blocked` (2), or `error` (anything else). |
+| `outcome` | all | `ok` (0), `blocked` (2), `error` (anything else), or `killed` when a signal ended the hook (see `signal`). |
+| `signal` | hook | `TERM`, `INT`, or `HUP` when that signal ended the hook, with `exit_status` 143, 130, or 129. Recorded by post-edit, the hook whose 60 s host timeout lint can approach; Claude Code sends TERM at its hook timeout, so `killed` with `TERM` there is usually a host timeout. Other hooks keep Bash's default: the exit trap runs at once on a signal but sees a stale status, so their records cannot tell a kill from a normal exit. A host that sends SIGKILL (OpenCode kills the process group) leaves no record at all. |
 | `duration_ms` | all | Hook wall time, including session resolution. |
 | `blocked`, `warnings`, `reminders` | hook | Messages the hook emitted, in order. |
 | `context` | hook | Model-visible context the hook injected. |
@@ -189,6 +190,7 @@ normal finish path.
 | `phases` | hook | Milliseconds (microsecond precision) per hook phase; see [Phase timings](#phase-timings). Bash 5 only. |
 | `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
 | `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
+| `timeouts` | hook | Names of AgentGuard time budgets that ran out in this hook: `lint` when post-edit stopped a lint run at `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` (the outcome stays `ok`; see agent-hook-post-edit(1)). |
 | `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 UTF-8 bytes on a character boundary (bytes that are not UTF-8 count as U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. The byte budget goes to that kept error first, then the last line, then the rest newest first, so long earlier output is trimmed before an error is. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
 | `payload` | event | The host payload (parsed JSON, or `{"unparsed": "..."}`), with oversized tool output, tool input, and prompt strings trimmed (see [Size limits](#size-limits)). |
 | `payload_trimmed` | event | One `{path, chars}` entry per trimmed tool output, tool input, or prompt string: its path within `payload` (a jq path array, usable with `getpath`) and its original length in characters. If the payload was then also cut to a prefix, the paths describe the parsed payload that prefix came from. |
@@ -222,6 +224,7 @@ timing to see them.
 | `policy` | all | The hook's own logic outside every narrower phase. |
 | `classify` | pre-bash | Loading the command classifier and splitting the command into fragments, for commands that need the full classifier. |
 | `format`, `lint` | post-edit | Formatting and linting the edited files, summed over directories. |
+| `lint_timeout` | post-edit | A lint run stopped at its time budget, in place of `lint` for that run; `timeouts` then lists `lint`. |
 | `hm` | hooks that call Hive Memory | The whole Hive Memory exchange: the timeout-guarded `hm hook` call and applying its response. Its status is `hm_exit`. |
 | `ext:<file>` | hooks with extensions | Each sourced extension, keyed by its file name (`ext:agent-hook-pre-bash-work`). Characters outside `[A-Za-z0-9._:-]` become `_`. An extension may add its own `ext:`-prefixed keys with `_hook_timed` (lib/agentguard/README.md); their time is not counted again under the extension's key. |
 | `finish` | hooks that reach their normal finish | Writing the response, and the exit trap's work before the record is taken. A hook that exits early leaves that time in the phase that was open. |

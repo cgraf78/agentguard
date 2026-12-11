@@ -332,6 +332,38 @@ _assert_eq "post-edit: two dirs cost two batches" "2" "$batch_calls"
 grep -q "CWD=$_batch_dir_a" "$_count_sley_log" && grep -q "CWD=$_batch_dir_b" "$_count_sley_log"
 _assert_exit "post-edit: each batch runs from its own dir" 0 "$?"
 
+# The lint budget's timeout guard must not probe its backend on every edit:
+# the probe forks, and its answer is kept per session and PATH. A shim
+# `timeout` counts probes and runs the real guard otherwise.
+_guard_dir=$(_tmpdir)
+_guard_probes="$_guard_dir/probes"
+_real_timeout=$(command -v timeout || true)
+if [ -n "$_real_timeout" ]; then
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--help" ]; then echo probe >>"$GUARD_PROBES"; fi' \
+    "exec $_real_timeout \"\$@\"" >"$_guard_dir/timeout"
+  chmod +x "$_guard_dir/timeout"
+  _run_hook_guard() {
+    # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+    local _RUN_HOOK_ENV=(
+      "PATH=$_guard_dir:$_count_sley_dir:$PATH"
+      "COUNT_SLEY_LOG=$_count_sley_log"
+      "GUARD_PROBES=$_guard_probes"
+      AGENTGUARD_SESSION_ID="$TEST_SID-guard"
+      TMPDIR="$TEST_TMPDIR"
+      AGENTGUARD_NAME="agent"
+      CODEX_THREAD_ID=
+    )
+    _run_hook_env "$@"
+  }
+  : >"$_guard_probes"
+  for _guard_run in 1 2 3; do
+    _run_hook_guard "$POST_EDIT" "$(_batch_input "$_batch_dir_a/a.py")"
+  done
+  _assert_eq "post-edit: lint guard probes its backend once per session" "1" \
+    "$(grep -c probe "$_guard_probes")"
+fi
+
 echo "=== perf-regression: tokenizer and subcommand memos ==="
 
 _memo_state_for() {

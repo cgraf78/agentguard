@@ -35,6 +35,7 @@ maps each phase
 .BR classify ,
 .BR format ,
 .BR lint ,
+.BR lint_timeout ,
 .BR hm ,
 .BR ext: \fIFILE\fR
 per sourced extension, and
@@ -53,6 +54,23 @@ is the status of the hook's last Hive Memory call when one ran, and a guard
 hook that failed internally keeps the last three lines of its stderr (the
 first internal error among them), at most 1024 bytes, as
 .BR error_tail .
+.PP
+When a signal ends
+.BR agent-hook-post-edit (1)
+(TERM when the host's hook timeout runs out, INT, or HUP), its record says
+.B outcome
+.B killed
+and names the signal in
+.BR signal ,
+with the matching status (143, 130, 129). Other hooks keep Bash's default,
+which runs the exit trap at once with a stale status.
+.B timeouts
+lists AgentGuard budgets that ran out, such as
+.B lint
+for
+.BR AGENTGUARD_POST_EDIT_LINT_TIMEOUT
+(see
+.BR agent-hook-post-edit (1)).
 .PP
 Hive Memory backend jobs set
 .BR HIVE_MEMORY_HOOK_ACTIVE=1 .
