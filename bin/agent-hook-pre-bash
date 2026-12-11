@@ -932,6 +932,7 @@ case "$-" in
     # fails to load or define the function makes _hook_lazy_call report an
     # internal error and fail: the block stays and the hook fails closed.
     _HOOK_GREP_MASK_LOADED=''
+    # shellcheck disable=SC2329 # Called by name through _hook_lazy_call.
     _hook_load_grep_mask() {
       _hook_load_module _HOOK_GREP_MASK_LOADED hook-grep-mask.sh _HOOK_GREP_MASK_MODULE_READY
     }
