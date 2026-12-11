@@ -184,3 +184,6 @@ _hook_timeout_prefix() {
     *) _HOOK_TIMEOUT_PREFIX=(bash -c "$_HOOK_PORTABLE_TIMEOUT_SCRIPT" _ "$seconds") ;;
   esac
 }
+
+# Last line: the whole file was read (see _hook_load_module).
+_HOOK_TIMEOUT_MODULE_READY=1

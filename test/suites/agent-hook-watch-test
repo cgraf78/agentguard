@@ -1869,9 +1869,10 @@ _hook_body_forks() {
 }
 if command -v strace >/dev/null 2>&1 &&
   strace -f -qq -e trace=clone -o /dev/null true >/dev/null 2>&1; then
-  _assert_eq "pre-bash, non-matching fast path: exact body process creations" 13 \
+  # Telemetry is off in this suite, so the EXIT trap forks no record subshell.
+  _assert_eq "pre-bash, non-matching fast path: exact body process creations" 12 \
     "$(_hook_body_forks 'ls -la')"
-  _assert_eq "pre-bash, non-matching classifier path: exact body process creations" 17 \
+  _assert_eq "pre-bash, non-matching classifier path: exact body process creations" 16 \
     "$(_hook_body_forks 'rg -n foo src | head')"
 else
   echo "  SKIP: pre-bash process counts (no usable strace)"

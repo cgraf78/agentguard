@@ -49,7 +49,17 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `_hook_load_hive_memory` and `_hook_load_timeout`; their entry points in
   `hook-helpers.sh` are stubs that load the module and call again. Bash parses
   a whole file on every source, so code most hook calls never run stays out
-  of `hook-helpers.sh`.
+  of `hook-helpers.sh`. Extensions may call the stubbed entry points
+  (`_hook_hm_session_start`, `_hook_hm_prompt_submit`,
+  `_hook_hm_context_reset`, `_hook_hm_project_hint`, and
+  `_hook_timeout_prefix`) and the Hive Memory helpers that stay in
+  `hook-helpers.sh` (`_hook_hm_tool_complete`, `_hook_hm_tool_status`,
+  `_hook_hm_prompt_text`, `_hook_hm_stop`). Every other function in these
+  modules and in `hook-record.sh` (for example `_hook_hm_delivery_policy`,
+  `_hook_hm_track`, `_hook_telemetry_key`) is internal and undefined until
+  its module loads, and a load replaces any same-named function an
+  extension defined before it, so extensions cannot override module
+  functions.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,
@@ -292,9 +302,8 @@ knob gate before anything else runs.
   output string, and Muse's JSON envelope string, unwrapped only when the
   detected runtime is Muse)
 - Hive Memory adapters: `_hook_hm_session_start`, `_hook_hm_prompt_submit`,
-  `_hook_hm_tool_complete`, `_hook_hm_stop`, `_hook_hm_context_reset`
-  (delivery-tracking policy per runtime lives in `_hook_hm_delivery_policy`,
-  in `hook-hive-memory.sh`)
+  `_hook_hm_tool_complete`, `_hook_hm_stop`, `_hook_hm_context_reset`; the
+  delivery-tracking policy per runtime is internal to `hook-hive-memory.sh`
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
 - state helpers: `_hook_edit_churn_file <path>`,

@@ -658,3 +658,6 @@ _hook_hm_context_reset() {
   _HOOK_HM_QUIET=''
   [ "$_HOOK_HM_LAST_RC" -eq 0 ] || _hook_hm_mark_dirty
 }
+
+# Last line: the whole file was read (see _hook_load_module).
+_HOOK_HM_MODULE_READY=1

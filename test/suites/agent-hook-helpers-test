@@ -3475,12 +3475,12 @@ echo ""
 echo "=== hook-helpers: lazy modules ==="
 
 # Each stub in hook-helpers.sh that loads a module and calls itself again
-# (`_hook_load_x && <same function> "$@"`), as "function loader" lines.
+# (`_hook_lazy_call <loader> <same function>`), as "function loader" lines.
 lazy_stubs=$(awk '
   /^_hook_[a-z_]*\(\) *\{/ { fn = $1; sub(/\(\).*/, "", fn) }
-  fn != "" && match($0, /_hook_load_[a-z_]+ && /) {
-    loader = substr($0, RSTART, RLENGTH - 4)
-    if (index($0, "&& " fn " \"$@\"")) print fn, loader
+  fn != "" && match($0, /_hook_lazy_call _hook_load_[a-z_]+ _hook_[a-z_]+/) {
+    split(substr($0, RSTART, RLENGTH), w, " ")
+    if (w[3] == fn) print fn, w[2]
   }
   /^}/ { fn = "" }' "$HELPERS")
 _assert_eq "lazy modules: stub list found" "true" \
@@ -3543,6 +3543,34 @@ lazy_missing_err=$(
 )
 _assert_not_contains "lazy modules: missing module does not recurse" "nesting" "$lazy_missing_err"
 _assert_not_contains "lazy modules: missing module fails the call" "unexpected success" "$lazy_missing_err"
+
+# A module that loads but lacks a stub's function: the stub fails with 127
+# on its second entry instead of recursing until Bash crashes. No FUNCNEST
+# here, so a regression would show as a crash (139), not a nesting error.
+lazy_gap=$(_tmpdir)
+_install_hook_fixture "$lazy_gap" agent-hook-stop
+sed 's/^_hook_hm_session_start() {/_hook_hm_session_start_gone() {/' \
+  "$AGENTGUARD_ROOT/lib/agentguard/hook-hive-memory.sh" >"$lazy_gap/lib/agentguard/hook-hive-memory.sh"
+lazy_gap_rc=0
+lazy_gap_err=$(
+  {
+    source "$lazy_gap/lib/agentguard/hook-helpers.sh"
+    _hook_hm_session_start
+  } </dev/null 2>&1 >/dev/null
+) || lazy_gap_rc=$?
+_assert_eq "lazy modules: undefined module function fails with 127" "127" "$lazy_gap_rc"
+_assert_contains "lazy modules: undefined module function is named" \
+  "_hook_hm_session_start: command not found" "$lazy_gap_err"
+
+# A module cut short (its last-line ready variable never set) counts as not
+# loaded, so a stub fails rather than calling whatever half the file defined.
+sed '$d' "$AGENTGUARD_ROOT/lib/agentguard/hook-hive-memory.sh" >"$lazy_gap/lib/agentguard/hook-hive-memory.sh"
+lazy_gap_rc=0
+(
+  source "$lazy_gap/lib/agentguard/hook-helpers.sh"
+  _hook_hm_project_hint
+) </dev/null >/dev/null 2>&1 || lazy_gap_rc=$?
+_assert_eq "lazy modules: partial module fails the call" "127" "$lazy_gap_rc"
 
 # Which hooks load which module: each fixture module touches a marker named
 # after it, then sources the real file.

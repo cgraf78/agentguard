@@ -263,9 +263,11 @@ _hook_exit() {
     # Subshell for the same reason as telemetry: never replace the status.
     (_hook_stop_settle_exit) >/dev/null 2>&1 || :
   fi
-  if declare -F _hook_load_record >/dev/null; then
-    (_agentguard_telemetry_enabled && _hook_load_record &&
-      _hook_telemetry_exit "$status") 2>/dev/null || :
+  # The enabled check runs here, a builtin test, so telemetry off forks no
+  # subshell; its stderr is dropped, like the subshell's, should telemetry.sh
+  # never have loaded.
+  if declare -F _hook_load_record >/dev/null && _agentguard_telemetry_enabled 2>/dev/null; then
+    (_hook_load_record && _hook_telemetry_exit "$status") 2>/dev/null || :
   fi
   exit "$status"
 }
@@ -2766,11 +2768,14 @@ _hook_fits_environment() {
 # reads every value in the stream, so a second one could carry a command past
 # a skip decided by the first.
 _hook_codex_code_mode_call() {
-  [[ "${_HOOK_INPUT:-}" == *'exec"'* ]] || return 1
-  [[ "$_HOOK_INPUT" == *write_stdin* ]] && return 1
   local _cm_agent _cm_tool
+  # The agent first: the substring tests walk the whole payload (about 30M
+  # instructions for 200 KB), while the agent answer is cached and every hook
+  # resolves it anyway.
   _hook_agent_name _cm_agent
   [ "$_cm_agent" = codex ] || return 1
+  [[ "${_HOOK_INPUT:-}" == *'exec"'* ]] || return 1
+  [[ "$_HOOK_INPUT" == *write_stdin* ]] && return 1
   _cm_tool=$(printf '%s' "$_HOOK_INPUT" |
     jq -rs 'select(length == 1) | .[0].tool_name? | strings' 2>/dev/null) || return 1
   case "$_cm_tool" in
@@ -3308,25 +3313,55 @@ _hook_hm_read_input() {
   _hook_read_input || return 0
 }
 
+# --- Lazy modules ---
+#
+# hook-hive-memory.sh, hook-timeout.sh, and hook-record.sh hold code most hook
+# calls never run: Bash parses a whole file on every source, so it stays out
+# of this one. Each module sets its ready variable on its last line, so a
+# partial source (a syntax error, a file cut short mid-update) counts as not
+# loaded. A load is recorded in a flag reset each time this file is sourced,
+# not by testing for a module function: sourcing this file again, or a
+# function imported from the environment, cannot make a load look done.
+#
+# Load sibling module $2 unless the flag variable named by $1 is set; the
+# module must set the variable named by $3.
+_hook_load_module() {
+  [ -z "${!1}" ] || return 0
+  printf -v "$3" '%s' ''
+  # shellcheck disable=SC1090 # $2 is one of the fixed sibling modules above.
+  source "$_AGENTGUARD_LIB_DIR/$2" || return 1
+  [ -n "${!3}" ] || return 1
+  printf -v "$1" '%s' 1
+}
+
+# Body of a stub: load through loader $1, then call function $2 (with the
+# remaining arguments), which the load defined over the stub. A module that
+# loaded without defining $2 leaves the stub in place; its second entry stops
+# here instead of recursing until Bash crashes (a crash is a non-blocking
+# exit, so a guard hook would let the call run unguarded). Either failure,
+# an unloadable module or a missing function, is reported exactly as Bash
+# reports a missing private helper, which guard hooks already block on
+# (_hook_bash_error_is_internal), even from inside a `$(...)`.
+_hook_lazy_call() {
+  local _lazy_loader="$1" _lazy_fn="$2"
+  shift 2
+  if [ "${_HOOK_LAZY_CALL-}" = "$_lazy_fn" ] || ! "$_lazy_loader"; then
+    printf '%s: line %s: %s: command not found\n' "${BASH_SOURCE[0]}" "$LINENO" "$_lazy_fn" >&2
+    return 127
+  fi
+  local _HOOK_LAZY_CALL="$_lazy_fn"
+  "$_lazy_fn" "$@"
+}
+
 # The exchange with `hm` and delivery tracking live in hook-hive-memory.sh,
 # sourced on first use (see its header). Each entry point below loads it and
 # calls again; loading defines the real function under the same name. An
 # event only reaches the exchange once Hive Memory is available, and delivery
 # state exists only once the module tracked something, so the finish-time
 # helpers load it only then.
-#
-# A stub whose module did not replace it would call itself forever, so the
-# load is recorded in a flag reset each time this file is sourced, not by
-# testing for a module function: sourcing this file again (redefining the
-# stubs) or a function imported from the environment cannot make a stub
-# skip the load.
 _HOOK_HM_LOADED=''
 _hook_load_hive_memory() {
-  [ -z "$_HOOK_HM_LOADED" ] || return 0
-  # shellcheck source=hook-hive-memory.sh
-  # shellcheck disable=SC1091 # sibling module resolved from this file's dir.
-  source "$_AGENTGUARD_LIB_DIR/hook-hive-memory.sh" || return 1
-  _HOOK_HM_LOADED=1
+  _hook_load_module _HOOK_HM_LOADED hook-hive-memory.sh _HOOK_HM_MODULE_READY
 }
 _hook_hm_event() {
   # 125 until hm actually ran: a context reset that could not reach `hm` must
@@ -3338,18 +3373,18 @@ _hook_hm_event() {
   # backend adds to the hook.
   _hook_timed hm _hook_hm_exchange "$@"
 }
-_hook_hm_exchange() { _hook_load_hive_memory && _hook_hm_exchange "$@"; }
-_hook_hm_project_hint() { _hook_load_hive_memory && _hook_hm_project_hint "$@"; }
-_hook_hm_session_start() { _hook_load_hive_memory && _hook_hm_session_start "$@"; }
-_hook_hm_prompt_submit() { _hook_load_hive_memory && _hook_hm_prompt_submit "$@"; }
-_hook_hm_context_reset() { _hook_load_hive_memory && _hook_hm_context_reset "$@"; }
+_hook_hm_exchange() { _hook_lazy_call _hook_load_hive_memory _hook_hm_exchange "$@"; }
+_hook_hm_project_hint() { _hook_lazy_call _hook_load_hive_memory _hook_hm_project_hint; }
+_hook_hm_session_start() { _hook_lazy_call _hook_load_hive_memory _hook_hm_session_start; }
+_hook_hm_prompt_submit() { _hook_lazy_call _hook_load_hive_memory _hook_hm_prompt_submit; }
+_hook_hm_context_reset() { _hook_lazy_call _hook_load_hive_memory _hook_hm_context_reset; }
 _hook_hm_finalize_delivery() {
   [ -n "$_HOOK_HM_TRACKED" ] || return 0
-  _hook_load_hive_memory && _hook_hm_finalize_delivery "$@"
+  _hook_lazy_call _hook_load_hive_memory _hook_hm_finalize_delivery
 }
 _hook_hm_undelivered() {
   [ -n "$_HOOK_HM_TRACKED" ] || return 0
-  _hook_load_hive_memory && _hook_hm_undelivered "$@"
+  _hook_lazy_call _hook_load_hive_memory _hook_hm_undelivered
 }
 
 _hook_hm_prompt_text() {
@@ -3454,17 +3489,12 @@ _hook_tool_status_known() {
 }
 
 # _hook_timeout_prefix lives in hook-timeout.sh, sourced on first use (see its
-# header); loading defines the real function under this name. A flag records
-# the load, as for _hook_load_hive_memory.
+# header); loading defines the real function under this name.
 _HOOK_TIMEOUT_LOADED=''
 _hook_load_timeout() {
-  [ -z "$_HOOK_TIMEOUT_LOADED" ] || return 0
-  # shellcheck source=hook-timeout.sh
-  # shellcheck disable=SC1091 # sibling module resolved from this file's dir.
-  source "$_AGENTGUARD_LIB_DIR/hook-timeout.sh" || return 1
-  _HOOK_TIMEOUT_LOADED=1
+  _hook_load_module _HOOK_TIMEOUT_LOADED hook-timeout.sh _HOOK_TIMEOUT_MODULE_READY
 }
-_hook_timeout_prefix() { _hook_load_timeout && _hook_timeout_prefix "$@"; }
+_hook_timeout_prefix() { _hook_lazy_call _hook_load_timeout _hook_timeout_prefix "$@"; }
 
 # Optional $1 overrides the derived status, for hooks that already know
 # whether the tool call failed in a runtime-specific shape.
@@ -3517,12 +3547,11 @@ _hook_telemetry_note() {
 # The record writer lives in hook-record.sh, sourced only by the EXIT trap
 # when telemetry is enabled (see its header). Defined where the writer used to
 # be, so a crash while this file loads leaves the trap exactly as unable to
-# write a record as before. Called once, in the record subshell, so it always
-# sources: the file's definitions win, as they did when they lived here.
+# write a record as before. Called once, in the record subshell, so the file's
+# definitions win, as they did when they lived here.
+_HOOK_RECORD_LOADED=''
 _hook_load_record() {
-  # shellcheck source=hook-record.sh
-  # shellcheck disable=SC1091 # sibling module resolved from this file's dir.
-  source "$_AGENTGUARD_LIB_DIR/hook-record.sh"
+  _hook_load_module _HOOK_RECORD_LOADED hook-record.sh _HOOK_RECORD_MODULE_READY
 }
 
 # --- Agent identification ---

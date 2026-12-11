@@ -369,3 +369,6 @@ _hook_telemetry_exit() {
   [ -e "$tmp" ] && rm -f "$tmp" 2>/dev/null
   return 0
 }
+
+# Last line: the whole file was read (see _hook_load_module).
+_HOOK_RECORD_MODULE_READY=1

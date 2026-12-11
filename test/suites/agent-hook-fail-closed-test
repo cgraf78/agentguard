@@ -139,6 +139,27 @@ for _fc_hook in agent-hook-pre-bash agent-hook-pre-edit agent-hook-pre-mcp agent
     "cannot load AgentGuard hook helpers" "$HOOK_STDERR"
 done
 
+# A lazily loaded module that is missing, cut short (no ready line), or
+# lacks the function a stub stands for must block, never crash: a crash
+# (exit 139) is a non-blocking error that runs the call unguarded. The
+# extension calls the stub directly and inside `$(...)`.
+for _fc_case in missing partial undefined; do
+  for _fc_call in '_hook_timeout_prefix 1' 'x=$(_hook_timeout_prefix 1)'; do
+    _fc_install
+    case "$_fc_case" in
+      missing) rm -f "$_fc_root/lib/agentguard/hook-timeout.sh" ;;
+      partial) printf '%s\n' '# cut short' >"$_fc_root/lib/agentguard/hook-timeout.sh" ;;
+      undefined)
+        printf '%s\n' '# defines nothing' '_HOOK_TIMEOUT_MODULE_READY=1' \
+          >"$_fc_root/lib/agentguard/hook-timeout.sh"
+        ;;
+    esac
+    printf '%s\n' "$_fc_call" >"$_fc_root/bin/agent-hook-pre-bash-claude"
+    _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'ls -la')"
+    _fc_assert_internal_block "$_fc_case lazy module, $_fc_call"
+  done
+done
+
 echo ""
 echo "=== guard hooks: healthy runs are unchanged ==="
 
@@ -182,7 +203,7 @@ fi
 # allocate the spare descriptor for it. That failed open must not leave an
 # orphan behind: nothing else ever removes it. Sweep the limits around the
 # hook's own descriptor use so the failing window is hit on any Bash build.
-rm -f "$_fc_capture_dir"/* 2>/dev/null
+rm -f "${_fc_capture_dir:?}"/* 2>/dev/null
 for _fc_nofile in 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   (
     ulimit -n "$_fc_nofile" 2>/dev/null || exit 0

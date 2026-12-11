@@ -556,7 +556,7 @@ knob gate before anything else runs.
   output string, and Muse's JSON envelope string, unwrapped only when the
   detected runtime is Muse)
 - Hive Memory adapters: `_hook_hm_session_start`, `_hook_hm_prompt_submit`,
-  `_hook_hm_tool_complete`, `_hook_hm_stop`
+  `_hook_hm_tool_complete`, `_hook_hm_stop`, `_hook_hm_context_reset`
 - once markers: `_hook_prompt_cycle_reset`, `_hook_once_per_prompt`,
   `_hook_once_per_session`
 - state helpers: `_hook_edit_churn_file <path>`,
