@@ -401,8 +401,11 @@ _run_cli prune --days abc
 _assert_eq "prune: invalid days is a usage error" "2" "$CLI_EXIT"
 
 # SessionStart triggers a background prune with the configured retention.
+# The manual prunes above recorded a due time; clear it so the start forks.
+rm -f "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due"
 touch -t 202001010000 "$old"
-AGENTGUARD_TELEMETRY_RETENTION_DAYS=30 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
+AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 AGENTGUARD_TELEMETRY_RETENTION_DAYS=30 \
+  _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"SessionStart","session_id":"s"}'
 _assert_eq "session start: hook returns at once" "0" "$HOOK_EXIT"
 deadline=$((SECONDS + 10))
 while [ -d "$old" ] && [ "$SECONDS" -lt "$deadline" ]; do
@@ -427,10 +430,18 @@ _now_ms() {
     printf '%s000\n' "$(date +%s)"
   fi
 }
+# The pass above records its next due time as its last step; wait for it
+# (and for its lock to go), then clear it so this start forks a pass.
+deadline=$((SECONDS + 10))
+while { [ ! -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] ||
+  [ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.lock" ]; } && [ "$SECONDS" -lt "$deadline" ]; do
+  sleep 0.1
+done
+rm -f "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due"
 start=$(_now_ms)
 printf '%s' '{"hook_event_name":"SessionStart","session_id":"s"}' |
   PATH="$slow_bin:$PATH" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent \
-    "$TELEMETRY_HOOK" | cat >/dev/null
+    AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$TELEMETRY_HOOK" | cat >/dev/null
 elapsed=$(($(_now_ms) - start))
 _assert_eq "session start: background prune does not hold the host pipe" "true" \
   "$([ "$elapsed" -lt 2500 ] && echo true || echo "false (${elapsed}ms)")"
@@ -551,7 +562,8 @@ if [ "$_env_bash_major" -ge 5 ]; then
   fi
 
   # Hive Memory: its own phase and its exit status. The stub fails so the
-  # status is distinguishable from a default.
+  # status is distinguishable from a default. A generous hm timeout: under a
+  # loaded CI host the default 2 s guard once fired first and recorded 124.
   _fresh_root
   hm_home="$(_tmpdir)"
   mkdir -p "$hm_home/bin"
@@ -559,7 +571,7 @@ if [ "$_env_bash_major" -ge 5 ]; then
   printf '#!/bin/sh\nprintf "hm %%s\\n" "$*" >>"%s/calls"\nexit 3\n' "$hm_home" >"$hm_home/bin/hm"
   chmod +x "$hm_home/bin/hm"
   _RUN_HOOK_ENV=(-u XDG_CONFIG_HOME AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR"
-    AGENTGUARD_NAME=agent AGENTGUARD_HIVE_MEMORY_HOOKS=1
+    AGENTGUARD_NAME=agent AGENTGUARD_HIVE_MEMORY_HOOKS=1 AGENTGUARD_HIVE_MEMORY_TIMEOUT=30
     HIVE_MEMORY_CONFIG="$hm_home/config.toml" PATH="$hm_home/bin:$PATH")
   _run_hook_env "$BIN_DIR/agent-hook-post-bash" \
     '{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"x"}}'
@@ -644,13 +656,35 @@ if [ -n "$_bash3" ]; then
   rec=$(_records)
   _assert_eq "phases unavailable (bash 3): flagged" "true" "$(jq -r .phases_unavailable <<<"$rec")"
   _assert_eq "phases unavailable (bash 3): no phases object" "false" "$(jq 'has("phases")' <<<"$rec")"
+  # The maintenance trigger under Bash 3: a session start still starts a
+  # pass (the background job checks the due file), a turn end starts none,
+  # and neither prints anything or changes the response.
+  _fresh_root
+  mkdir -p "$AGENTGUARD_TELEMETRY_DIR/sessions"
+  b3_out=$(printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$_bash3" "$TELEMETRY_HOOK" 2>&1)
+  _assert_eq "maintain trigger (bash 3): a turn end responds normally" "{}" "$b3_out"
+  sleep 1
+  _assert_eq "maintain trigger (bash 3): a turn end starts no pass" "false" \
+    "$([ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && echo true || echo false)"
+  b3_out=$(printf '%s' '{"hook_event_name":"SessionStart","session_id":"s"}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 "$_bash3" "$TELEMETRY_HOOK" 2>&1)
+  _assert_eq "maintain trigger (bash 3): a session start responds normally" "{}" "$b3_out"
+  deadline=$((SECONDS + 20))
+  while [ ! -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.1
+  done
+  _assert_eq "maintain trigger (bash 3): a session start runs a pass" "true" \
+    "$([ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && echo true || echo false)"
 fi
 
 # Every literal phase name in the code is documented in the schema doc's
 # phase table and in agent-hook-telemetry(1), so neither can drift.
 _phase_names=$(cd "$AGENTGUARD_ROOT" &&
   cat bin/agent-hook-* lib/agentguard/*.sh |
-  sed -nE '/^[[:space:]]*#/d; s/.*_hook_(phase|timed) ([a-z][a-z_-]*).*/\2/p' | sort -u)
+  sed -nE '/^[[:space:]]*#/d; s/.*_hook_(phase|timed|phase_rename) ([a-z][a-z_-]*).*/\2/p' | sort -u)
 _assert_contains "phase drift: code names phases" "classify" "$_phase_names"
 # First cell of each phase-table row, one backticked name per line.
 _phase_doc_names=$(sed -n '/^### Phase timings/,/^```/p' "$AGENTGUARD_ROOT/docs/telemetry.md" |
@@ -838,6 +872,56 @@ else
   echo "  SKIP: error_tail: pre-bash's Bash cannot capture hook stderr (needs Bash 4.1+)"
 fi
 unset _RUN_HOOK_ENV
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== hook records: killed by a signal ==="
+
+# A host stops a hook that outlives its hook timeout with a signal (TERM from
+# Claude Code). Without a trap Bash's EXIT trap sees the stale `$?` and the
+# record said `ok`; post-edit, whose 60 s timeout matters, opts in with
+# _hook_trap_signals and records the signal. The extension holds the hook in
+# a foreground child after signalling readiness.
+# Runs post-edit from a fixture with a slow extension, sends signal $1 once
+# the extension started, and sets SIG_EXIT.
+_signal_post_edit() {
+  local sig="$1" home ready pid deadline
+  home="$(_tmpdir)"
+  _install_hook_fixture "$home" agent-hook-post-edit
+  ready="$home/bin/agent-hook-post-edit-work.ready"
+  printf '%s\n' ': >"${BASH_SOURCE[0]}.ready"' 'sleep 1' >"$home/bin/agent-hook-post-edit-work"
+  printf '%s' '{"hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{},"session_id":"s"}' >"$home/in"
+  AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+    "$home/bin/agent-hook-post-edit" <"$home/in" >/dev/null 2>&1 &
+  pid=$!
+  deadline=$((SECONDS + 20))
+  while [ ! -e "$ready" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+  kill "-$sig" "$pid" 2>/dev/null
+  SIG_EXIT=0
+  wait "$pid" || SIG_EXIT=$?
+}
+
+_fresh_root
+_signal_post_edit TERM
+rec=$(_records)
+_assert_eq "signal: TERM exit status" "143" "$SIG_EXIT"
+_assert_eq "signal: recorded as killed" "killed TERM 143" \
+  "$(jq -r '"\(.outcome) \(.signal) \(.exit_status)"' <<<"$rec")"
+
+# HUP rather than INT: a test shell starts background jobs with INT ignored,
+# and a signal ignored at startup cannot be trapped.
+_fresh_root
+_signal_post_edit HUP
+_assert_eq "signal: HUP exit status" "129" "$SIG_EXIT"
+_assert_eq "signal: HUP recorded as killed" "killed HUP" \
+  "$(_records | jq -r '"\(.outcome) \(.signal)"')"
+
+# Without a signal nothing changes, and hooks that did not opt in record no
+# signal field.
+_fresh_root
+_run_hook "$BIN_DIR/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+_assert_eq "signal: a normal exit has no signal field" "ok false" \
+  "$(_records | jq -r '"\(.outcome) \(has("signal"))"')"
 
 # ---------------------------------------------------------------------------
 echo ""

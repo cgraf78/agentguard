@@ -37,7 +37,7 @@ is opinionated, so read it before you install.
 | **Block (opinionated)** | `grep -r` (use `rg`), tree-walking `find` (use `fd`), and raw `git absorb` (use [`git absorb-and-rebase`](https://github.com/cgraf78/git-tools)) |
 | **Warn** | other `rm -rf`, `kill -9`, `killall`, `pkill`, world-writable `chmod`, a foreground `sleep` of 60 seconds or more (suggests `wait-until`, which ships with AgentGuard), credentials in command output, and repeated edits to one file (blocked after 10) |
 | **Remind** | review the diff before committing; commit-message format and public-repo leak checks on `git commit`; after a push or `gh pr create`, the pull request is not done until its checks pass (suggests [`git pr-watch`](https://github.com/cgraf78/git-tools) when it is installed) |
-| **After edits** | format and lint edited files with sley and return findings to the agent (`AGENTGUARD_POST_EDIT_LINT=0` turns lint off) |
+| **After edits** | format and lint edited files with sley and return findings to the agent (`AGENTGUARD_POST_EDIT_LINT=0` turns lint off; `AGENTGUARD_POST_EDIT_LINT_TIMEOUT`, default 20 s, caps lint per edit) |
 | **Record** | every hook event in the [audit log](#audit-telemetry) (`AGENTGUARD_TELEMETRY=0` turns it off) |
 | **Approve (opt-in)** | Claude Code's Bash and Monitor permission prompts in a `bypassPermissions` session, such as one for an `rm` whose target Claude cannot rule out (`AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` turns it on) |
 
@@ -253,9 +253,11 @@ agentguard-telemetry show <key> --json | jq ...
 register for every event and tool; the other hooks add decision records.
 Set `AGENTGUARD_TELEMETRY=0` to disable recording. The store is bounded:
 tool output, tool input, and prompt strings longer than 64 KiB keep their
-head and tail, records older than 90 days are deleted, and the oldest
-records go first once the store passes 2 GiB (`AGENTGUARD_TELEMETRY_MAX_MB`)
-or, for records older than a day, while the disk runs short of free space.
+head and tail, event records older than 90 days and hook (decision) records
+older than 30 days are deleted, and the oldest records go first once the
+store passes 8 GiB (`AGENTGUARD_TELEMETRY_MAX_MB`; hook records keep a 25%
+share) or, for records older than a day, while the disk runs short of free
+space.
 `agentguard-telemetry du` shows disk use. Location, schema, retention and
 size limits, runtime coverage, and audit recipes are in
 [`docs/telemetry.md`](docs/telemetry.md).
@@ -351,7 +353,10 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   batch CLI (falling back to `sley hook format-file` per file on older
   sley installs without the batch entry), then `sley hook lint --stdin` on
   every edited file, the same checks the commit gate runs, and returns findings
-  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off).
+  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
+  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
+  which the linter's process group is stopped and the agent is told lint was
+  stopped).
   Commit readiness belongs in native VCS hooks so human and agent workflows
   share one path; edit-time lint only reports earlier, and also covers files
   that no commit checks.
@@ -708,13 +713,22 @@ To add a new managed agent runtime:
   records it as a watch obligation for the session, a later push or
   `gh pr ready|reopen|update-branch` re-arms it, a successful `gh pr close`
   or `gh pr merge` (with a merge method, without `--auto`) naming it
-  forgets it (a reopen revives it; see the watch protocol's gaps), and the
-  reminder recommends
+  forgets it (a reopen revives it; see the watch protocol's gaps), a re-arm
+  that the same command line then merges or closes by the same URL or `-R`
+  and number is not made when the exit status proves that merge or close
+  (when it does not, the re-arm stays and the reminder adds a one-shot
+  `git pr-watch <url>` check), and the reminder recommends
   `git pr-watch --wait <pull requests>`; with nothing recorded, the general
   reminder recommends `git pr-watch --wait <pr>` too, falling back to
   `gh pr checks --watch` only without `git pr-watch`
   (`AGENTGUARD_PR_WATCH_HINT` replaces that advice everywhere;
-  `AGENTGUARD_WATCH=0` turns obligations off). Hook extensions that unwrap
+  `AGENTGUARD_WATCH=0` turns obligations off). `AGENTGUARD_PR_WATCH_UNCHECKED`
+  lists repositories that run no checks (space-separated `owner/repo`,
+  matched whole and case-insensitively): their pull requests are not
+  recorded or re-armed, and a command that started checks only there draws
+  no reminder, since a watcher could only report "no checks" (see the watch
+  protocol for what counts as placed there). Remove a repository from the list once it gains
+  checks, or its pull requests go unwatched. Hook extensions that unwrap
   commands run the same pass through `_hook_gh_watch_pass`. See
   [`docs/watch-protocol.md`](docs/watch-protocol.md). Output extraction is
   centralized so agent-specific payload names do not leak into the base hook:
@@ -745,8 +759,12 @@ To add a new managed agent runtime:
   (about 0.2 s per batch, more for large shell scripts, where shellcheck
   dominates); set `AGENTGUARD_POST_EDIT_LINT=0` in the
   hook/launcher environment to turn it off for all file types. Formatting still
-  runs, and the commit gate still lints. Like the churn knobs, an `export` in
-  an agent tool shell cannot reach hook processes.
+  runs, and the commit gate still lints. Lint past
+  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` seconds per edit (default 20, `0` for
+  no limit) is stopped, TERM then KILL to the linter's process group, so lint
+  cannot run the hook into the host's 60 s hook timeout (formatting has no
+  budget). Like the churn knobs, an `export` in an agent tool shell cannot
+  reach hook processes.
 
 - `agent-hook-pre-mcp` guards MCP calls: it blocks a server after three
   consecutive failures, warns on exact `search_files` leaf-tool calls without

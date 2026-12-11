@@ -192,34 +192,40 @@ _agentguard_telemetry_enabled || {
   exit 0
 }
 
-# Store maintenance (retention and the size cap) runs around session start
-# and in the background: a full-tree scan must never delay the host's first
-# turn, and no other hook ever walks the tree. The background job itself
-# returns at once unless the last pass is over an hour old, and a lock keeps
-# concurrent session starts from running two passes. The substring prefilter
-# avoids a jq parse on every tool call; a false positive (a command that
-# merely mentions SessionStart) only costs one stamp check.
-#
-# The redirections apply to the whole background job, not just an inner
-# subshell: hosts read hook stdout until EOF, so any background process still
-# holding the hook's stdout or stderr would stall the session start for the
-# length of the scan.
+# Background store maintenance, started at a session start or (Bash 5 only)
+# a turn end, and only when the due file says a pass is due: on Bash 5 that
+# check is builtins only, so a trigger that is not due starts no process
+# (see telemetry-due.sh, which this sources only for a matching payload).
+# The turn-end match looks at the first 4096 characters, where the event
+# name sits; `[ -v ]` avoids copying the payload just to test it. The
+# redirections cover the whole background job: hosts read hook stdout until
+# EOF, so a job holding it would stall the hook.
+_telemetry_trigger=''
 case "${_HOOK_INPUT:-}" in
-  *SessionStart* | *sessionStart* | *session_start*)
-    _telemetry_root=''
-    if _agentguard_telemetry_root _telemetry_root 2>/dev/null; then
-      # The store library is parsed only here, inside the background job, so
-      # no hook pays for it on its hot path.
-      (
-        # shellcheck source=../lib/agentguard/telemetry-store.sh
-        # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
-        source "$_HOOK_BIN_DIR/../lib/agentguard/telemetry-store.sh" &&
-          _agentguard_telemetry_maintain "$_telemetry_root" \
-            "$(_agentguard_telemetry_retention_days)" auto
-      ) </dev/null >/dev/null 2>&1 &
-    fi
-    ;;
+  *SessionStart* | *sessionStart* | *session_start*) _telemetry_trigger=1 ;;
 esac
+if [ -z "$_telemetry_trigger" ] && ((BASH_VERSINFO[0] >= 5)) && [ -v _HOOK_INPUT ]; then
+  case "${_HOOK_INPUT:0:4096}" in
+    *'"'[Ss]top'"'*) _telemetry_trigger=1 ;;
+  esac
+fi
+if [ -n "$_telemetry_trigger" ]; then
+  _telemetry_root=''
+  # shellcheck source=../lib/agentguard/telemetry-due.sh
+  # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
+  if source "$_HOOK_BIN_DIR/../lib/agentguard/telemetry-due.sh" 2>/dev/null &&
+    _agentguard_telemetry_auto_maintain &&
+    _agentguard_telemetry_root _telemetry_root 2>/dev/null &&
+    _agentguard_telemetry_due "$_telemetry_root" nofork; then
+    (
+      # shellcheck source=../lib/agentguard/telemetry-store.sh
+      # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
+      source "$_HOOK_BIN_DIR/../lib/agentguard/telemetry-store.sh" &&
+        _agentguard_telemetry_maintain "$_telemetry_root" \
+          "$(_agentguard_telemetry_retention_days)" auto
+    ) </dev/null >/dev/null 2>&1 &
+  fi
+fi
 
 _hook_source_extensions
 # Deliberately discard anything an extension accumulated: this hook's

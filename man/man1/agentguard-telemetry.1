@@ -1,4 +1,4 @@
-.TH AGENTGUARD-TELEMETRY 1 "2026-12-10" "agentguard" "User Commands"
+.TH AGENTGUARD-TELEMETRY 1 "2026-12-11" "agentguard" "User Commands"
 .SH NAME
 agentguard-telemetry \- find, read, and prune AgentGuard audit records
 .SH SYNOPSIS
@@ -20,6 +20,8 @@ agentguard-telemetry \- find, read, and prune AgentGuard audit records
 .br
 .B agentguard-telemetry prune
 .RB [ \-\-days
+.IR N ]
+.RB [ \-\-hook\-days
 .IR N ]
 .br
 .B agentguard-telemetry du
@@ -55,24 +57,31 @@ print the raw records as JSONL for
 Print a session's record directory.
 .TP
 .B prune
-Run a maintenance pass now: delete records older than
-.I N
-days (default
+Run a maintenance pass now: delete event records older than
+.B \-\-days
+(default
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
-or 90; 0 skips age pruning;
-.I N
-has at most 15 digits), then the oldest records, across all sessions, while
-the store uses more than
+or 90) and hook records older than
+.B \-\-hook\-days
+(default
+.B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
+or 30); 0 skips age pruning for that kind, and either takes at most 15
+digits. Then delete the oldest records, across all sessions, while the store
+uses more than
 .BR AGENTGUARD_TELEMETRY_MAX_MB ,
 then records older than a day while its filesystem has less free space than
 the
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
-target (keep-free never shrinks the store below half the cap, or 1 GiB with
-the cap off). Records younger than 10 minutes are never deleted. Reports
-what each phase deleted. Exits 1 when another pass holds the maintenance
-lock, the lock or stamp path is unusable, or the root is refused (not a
+target (keep-free never shrinks the store below half the cap or 1 GiB,
+whichever is smaller, and 1 GiB with the cap off). Both go in tier order: hook records beyond their
+.B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
+share of the cap, then events, then the remaining hook records. Records younger than 10 minutes are never deleted. Temp files
+more than a day old are removed. Reports what each phase deleted. Exits 1 when another pass holds the maintenance
+lock, the lock or due-file path is unusable, or the root is refused (not a
 directory you own, or your home directory). Hooks run the same pass in the
-background at session start, at most once an hour.
+background at session start and at turn ends, at most once an hour; each
+finished pass writes the next due time to
+.IR sessions/.maintain.due .
 .TP
 .B du
 Show each root's disk use per agent and in total, against the size cap,
@@ -118,18 +127,34 @@ variables from hook environments.
 .B AGENTGUARD_TELEMETRY_DIR
 Absolute path of the only root to read and maintain.
 .TP
+.B AGENTGUARD_TELEMETRY_AUTO_MAINTAIN
+Set to 0, false, no, or off to stop hooks from starting background passes;
+.B prune
+still runs one.
+.TP
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
-Default for
+Event retention in days, the default for
 .BR "prune \-\-days" ;
 90 when unset.
 .TP
+.B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
+Hook-record retention in days, the default for
+.BR "prune \-\-hook\-days" ;
+30 when unset.
+.TP
 .B AGENTGUARD_TELEMETRY_MAX_MB
-Size cap in MiB of disk use (default 2048); 0 turns it off.
+Size cap in MiB of disk use (default 8192); 0 turns it off.
+.TP
+.B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
+Hook records' share of the size cap (default 25): beyond it they are deleted
+first, within it only after every event. 0 puts every hook record ahead
+of events; values above 100 mean 25.
 .TP
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 Percentage of the filesystem to keep free, never less than 1 GiB (default
 5). Keep-free only deletes records older than a day and never shrinks the
-store below half the size cap (1 GiB with the cap off); it is skipped when
+store below half the size cap or 1 GiB, whichever is smaller (1 GiB with the
+cap off); it is skipped when
 df fails or reports a zero size. 0 turns it off; values above 50 mean 5.
 .PP
 Numeric knobs take at most 15 digits; any other value means the default.
@@ -141,7 +166,7 @@ Success.
 .B 1
 No matching session, an ambiguous prefix, no records, or (for
 .BR prune )
-another maintenance pass is running, the lock or stamp is unusable, or the
+another maintenance pass is running, the lock or due file is unusable, or the
 root is refused.
 .TP
 .B 2

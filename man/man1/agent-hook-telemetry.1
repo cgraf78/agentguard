@@ -1,4 +1,4 @@
-.TH AGENT-HOOK-TELEMETRY 1 "2026-12-10" "agentguard" "User Commands"
+.TH AGENT-HOOK-TELEMETRY 1 "2026-12-11" "agentguard" "User Commands"
 .SH NAME
 agent-hook-telemetry \- record an agent hook event in the audit trail
 .SH SYNOPSIS
@@ -35,6 +35,7 @@ maps each phase
 .BR classify ,
 .BR format ,
 .BR lint ,
+.BR lint_timeout ,
 .BR hm ,
 .BR ext: \fIFILE\fR
 per sourced extension, and
@@ -54,6 +55,23 @@ hook that failed internally keeps the last three lines of its stderr (the
 first internal error among them), at most 1024 bytes, as
 .BR error_tail .
 .PP
+When a signal ends
+.BR agent-hook-post-edit (1)
+(TERM when the host's hook timeout runs out, INT, or HUP), its record says
+.B outcome
+.B killed
+and names the signal in
+.BR signal ,
+with the matching status (143, 130, 129). Other hooks keep Bash's default,
+which runs the exit trap at once with a stale status.
+.B timeouts
+lists AgentGuard budgets that ran out, such as
+.B lint
+for
+.BR AGENTGUARD_POST_EDIT_LINT_TIMEOUT
+(see
+.BR agent-hook-post-edit (1)).
+.PP
 Hive Memory backend jobs set
 .BR HIVE_MEMORY_HOOK_ACTIVE=1 .
 Their events are still recorded, but do not change busy marks, waiting or
@@ -69,17 +87,27 @@ are trimmed to their head and tail before the record is written, and the
 record lists them in
 .BR payload_trimmed .
 .PP
-When the payload looks like a session start, a background maintenance pass
-(at most once an hour, at low priority, under a lock) deletes records older
-than
+When the payload looks like a session start, or (Bash 5 only, judged from
+its first 4096 characters) a turn end
+.RB ( Stop ),
+and the due file says a pass is due, a background maintenance pass (at most
+once an hour, at low priority, under a lock) removes stale temp files and
+deletes event records older than
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
+and hook records older than
+.B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
 days, then the oldest records while the store exceeds
 .BR AGENTGUARD_TELEMETRY_MAX_MB ,
 then records older than a day while its filesystem has less free space than
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
-(keep-free stops at half the cap). Records younger than 10 minutes are never
+(keep-free stops at half the cap or 1 GiB, whichever is smaller, and at
+1 GiB with the cap off). Both
+delete hook records beyond their
+.B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
+share first, then events, then the rest. Records younger than 10 minutes are never
 deleted. The first pass on a store above the cap deletes its oldest records
-until it fits.
+until it fits. The due check uses shell builtins only, so a trigger that is
+not due starts no process.
 .PP
 A
 .B StopFailure
@@ -218,19 +246,32 @@ handling still run.
 Absolute path of the telemetry root; relative values are ignored.
 .TP
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
-Retention window in days (default 90); records older than this are deleted
-even inside an active session. 0 keeps records of any age.
+Event-record retention in days (default 90); events older than this are
+deleted even inside an active session. 0 keeps events of any age.
+.TP
+.B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
+Hook-record retention in days (default 30); 0 keeps them.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_MB
-Size cap for the store in MiB of disk use (default 2048); above it the
-oldest records are deleted first. 0 turns the cap off.
+Size cap for the store in MiB of disk use (default 8192); above it the
+oldest records are deleted first, in tier order. 0 turns the cap off.
+.TP
+.B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
+Hook records' share of the size cap (default 25): beyond it they are deleted
+first, within it only after every event. 0 puts every hook record ahead
+of events; values above 100 mean 25.
+.TP
+.B AGENTGUARD_TELEMETRY_AUTO_MAINTAIN
+Set to 0, false, no, or off to stop hooks from starting background
+maintenance passes (default 1).
 .TP
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 Percentage of the filesystem to keep free, and never less than 1 GiB
 (default 5); while less is free, records older than a day are deleted,
-oldest first, but never below half of
+oldest first in tier order, but never below half of
 .B AGENTGUARD_TELEMETRY_MAX_MB
-(1 GiB with the cap off). Skipped when df fails or reports a zero size. 0
+or 1 GiB, whichever is smaller (1 GiB with the cap off). Skipped when df
+fails or reports a zero size. 0
 turns it off; values above 50 mean 5.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_FIELD_KB
@@ -250,8 +291,8 @@ One JSON record per hook invocation, owner-only. The schema is documented in
 .I docs/telemetry.md
 in the AgentGuard checkout.
 .TP
-.I .../sessions/.maintain.stamp
-Time of the last automatic maintenance pass.
+.I .../sessions/.maintain.due
+Epoch second the next automatic maintenance pass is due.
 .TP
 .I .../sessions/.maintain.lock/
 Present while a maintenance pass runs.

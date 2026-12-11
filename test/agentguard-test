@@ -42,6 +42,7 @@ runtime_shell_files=(
   "$root/lib/agentguard/hook-hive-memory.sh"
   "$root/lib/agentguard/hook-record.sh"
   "$root/lib/agentguard/hook-timeout.sh"
+  "$root/lib/agentguard/telemetry-due.sh"
   "$root/lib/agentguard/telemetry-store.sh"
   "$root/lib/agentguard/telemetry.sh"
   "$root/lib/agentguard/watch-github.sh"

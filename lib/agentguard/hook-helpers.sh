@@ -63,6 +63,13 @@ _HOOK_TELEMETRY_REMINDERS=''
 # Permission decision a PermissionRequest hook answered with (`allow`), for
 # the audit record; empty when it left the prompt to the user.
 _HOOK_TELEMETRY_DECISION=''
+# Names of time budgets that ran out in this hook (`lint`), record-separator
+# joined, for the audit record's `timeouts`.
+_HOOK_TELEMETRY_TIMEOUTS=''
+# Signal (`TERM`, `INT`, `HUP`) that ended this hook, set by _hook_signal;
+# _HOOK_EXITING guards the exit trap against a second signal.
+_HOOK_SIGNAL=''
+_HOOK_EXITING=''
 # Set by _hook_allow_permission.
 _HOOK_PERMISSION_ALLOW=''
 # Set by _hook_finish once it has written the response, so the exit trap only
@@ -234,6 +241,7 @@ _hook_release_stderr() {
 # which would turn a block back into a non-blocking error.
 _hook_exit() {
   local status=$? internal=''
+  _HOOK_EXITING=1
   if _hook_release_stderr; then
     internal="a Bash runtime error"
   fi
@@ -270,6 +278,31 @@ _hook_exit() {
     (_hook_load_record && _hook_telemetry_exit "$status") 2>/dev/null || :
   fi
   exit "$status"
+}
+
+# Handler behind _hook_trap_signals: remember the signal ($1) and exit with
+# its conventional status ($2), so the exit trap records the hook as killed.
+# A signal during the exit trap is ignored so it cannot replace a verdict
+# already decided.
+_hook_signal() {
+  [ -z "$_HOOK_EXITING" ] || return 0
+  _HOOK_SIGNAL="$1"
+  exit "$2"
+}
+
+# Opt-in TERM/INT/HUP traps for a hook whose host timeout matters. Without
+# them Bash still runs the EXIT trap on a fatal signal, at once, but with `$?`
+# left at the last command's status, so a hook the host killed at its timeout
+# is recorded `ok` (and post-edit's 60 s records were). With them, the record
+# says `killed` and carries the signal; the price is that Bash runs a trap
+# only once the current foreground command returns, so the hook should wait
+# on its long children with an interruptible `wait` or bound them in time.
+# That is why this is opt-in: the Stop hook relies on the immediate EXIT trap
+# to settle the turn (_hook_stop_arm).
+_hook_trap_signals() {
+  trap '_hook_signal TERM 143' TERM
+  trap '_hook_signal INT 130' INT
+  trap '_hook_signal HUP 129' HUP
 }
 
 # Single front door for "this guard cannot do its job": block with a clear
@@ -416,6 +449,14 @@ _hook_timed() {
   "$@" || _hook_timed_status=$?
   _hook_phase "$_hook_timed_prev"
   return "$_hook_timed_status"
+}
+
+# Rename the open phase to $1: the time since it opened is charged to the new
+# name. A step that learns its outcome only at the end (a lint run that hit
+# its budget) can record that outcome as its own phase.
+_hook_phase_rename() {
+  [[ -n "$_HOOK_PHASES_ON" && -n "$_HOOK_PHASE_NAME" ]] || return 0
+  _HOOK_PHASE_NAME="$1"
 }
 
 # The first phase starts at the launcher's own stamp when it left one (the

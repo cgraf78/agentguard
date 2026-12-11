@@ -10,7 +10,7 @@ per session, readable with `jq`, `rg`, or the `agentguard-telemetry` command.
 ```text
 ${XDG_STATE_HOME:-~/.local/state}/agentguard/telemetry/
 └── sessions/
-    ├── .maintain.stamp             time of the last automatic maintenance pass
+    ├── .maintain.due               epoch second the next automatic maintenance pass is due
     ├── .maintain.lock/             present while a maintenance pass runs
     └── <agent>/                    claude, codex, gemini, grok, muse, opencode, agent
         └── <session-key>/          the runtime's own session id (see below)
@@ -178,7 +178,8 @@ normal finish path.
 | `cwd` | all | Payload `cwd`, else the hook's working directory. |
 | `host`, `pid`, `ppid` | all | Where the hook process ran. |
 | `exit_status` | all | The status the host received. |
-| `outcome` | all | `ok` (0), `blocked` (2), or `error` (anything else). |
+| `outcome` | all | `ok` (0), `blocked` (2), `error` (anything else), or `killed` when a signal ended the hook (see `signal`). |
+| `signal` | hook | `TERM`, `INT`, or `HUP` when that signal ended the hook, with `exit_status` 143, 130, or 129. Recorded by post-edit, the hook whose 60 s host timeout lint can approach; Claude Code sends TERM at its hook timeout, so `killed` with `TERM` there is usually a host timeout. A signal during formatting ends the hook at once. During lint, a signal to the hook's whole process group stops lint within the 2 s grace, but one to the hook's pid alone (as Claude Code sends it) takes effect when lint ends or its budget stops it. Other hooks keep Bash's default: the exit trap runs at once on a signal but sees a stale status, so their records cannot tell a kill from a normal exit. A host that sends SIGKILL (OpenCode kills the process group) leaves no record at all. |
 | `duration_ms` | all | Hook wall time, including session resolution. |
 | `blocked`, `warnings`, `reminders` | hook | Messages the hook emitted, in order. |
 | `context` | hook | Model-visible context the hook injected. |
@@ -189,6 +190,7 @@ normal finish path.
 | `phases` | hook | Milliseconds (microsecond precision) per hook phase; see [Phase timings](#phase-timings). Bash 5 only. |
 | `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
 | `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
+| `timeouts` | hook | Names of AgentGuard time budgets that ran out in this hook: `lint` when post-edit stopped a lint run at `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` (the outcome stays `ok`; see agent-hook-post-edit(1)). |
 | `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 UTF-8 bytes on a character boundary (bytes that are not UTF-8 count as U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. The byte budget goes to that kept error first, then the last line, then the rest newest first, so long earlier output is trimmed before an error is. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
 | `payload` | event | The host payload (parsed JSON, or `{"unparsed": "..."}`), with oversized tool output, tool input, and prompt strings trimmed (see [Size limits](#size-limits)). |
 | `payload_trimmed` | event | One `{path, chars}` entry per trimmed tool output, tool input, or prompt string: its path within `payload` (a jq path array, usable with `getpath`) and its original length in characters. If the payload was then also cut to a prefix, the paths describe the parsed payload that prefix came from. |
@@ -222,6 +224,7 @@ timing to see them.
 | `policy` | all | The hook's own logic outside every narrower phase. |
 | `classify` | pre-bash | Loading the command classifier and splitting the command into fragments, for commands that need the full classifier. |
 | `format`, `lint` | post-edit | Formatting and linting the edited files, summed over directories. |
+| `lint_timeout` | post-edit | A lint run stopped at its time budget, in place of `lint` for that run; `timeouts` then lists `lint`. |
 | `hm` | hooks that call Hive Memory | The whole Hive Memory exchange: the timeout-guarded `hm hook` call and applying its response. Its status is `hm_exit`. |
 | `ext:<file>` | hooks with extensions | Each sourced extension, keyed by its file name (`ext:agent-hook-pre-bash-work`). Characters outside `[A-Za-z0-9._:-]` become `_`. An extension may add its own `ext:`-prefixed keys with `_hook_timed` (lib/agentguard/README.md); their time is not counted again under the extension's key. |
 | `finish` | hooks that reach their normal finish | Writing the response, and the exit trap's work before the record is taken. A hook that exits early leaves that time in the phase that was open. |
@@ -250,9 +253,12 @@ agentguard-telemetry show all --json |
 | --- | --- | --- |
 | `AGENTGUARD_TELEMETRY` | `1` | `0`, `false`, `no`, or `off` disables recording. Lifecycle tracking and attention handling continue. |
 | `AGENTGUARD_TELEMETRY_DIR` | XDG state path above | Absolute root override. Hooks ignore a relative value; the CLI rejects it (exit 2) rather than reading or pruning the default root. |
-| `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Records older than this are deleted, one by one, even inside a session that is still active; `0` keeps records of any age. |
-| `AGENTGUARD_TELEMETRY_MAX_MB` | `2048` | Size cap for the store in MiB of disk use; above it, the oldest records are deleted first. `0` turns the cap off. |
-| `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` | `5` | Also delete records older than a day while the filesystem holding the store has less free space than this percentage of its size (and at least 1 GiB), but never below half of `MAX_MB` (1 GiB when the cap is off). `0` turns it off; values above 50 fall back to the default. |
+| `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Event records (`agent-hook-telemetry`'s payload records) older than this are deleted, one by one, even inside a session that is still active; `0` keeps events of any age. |
+| `AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS` | `30` | The same for hook records (guard decisions, timings); `0` keeps them. |
+| `AGENTGUARD_TELEMETRY_MAX_MB` | `8192` | Size cap for the store in MiB of disk use; above it, records are deleted oldest first in the tier order below. `0` turns the cap off. |
+| `AGENTGUARD_TELEMETRY_HOOK_MAX_PCT` | `25` | Hook records' share of the size cap: beyond it they are deleted first, within it only after every event. `0` puts every hook record ahead of events; values above 100 fall back to the default. |
+| `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN` | `1` | `0`, `false`, `no`, or `off` stops hooks from starting background maintenance passes; `agentguard-telemetry prune` still runs one on demand. |
+| `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` | `5` | Also delete records older than a day while the filesystem holding the store has less free space than this percentage of its size (and at least 1 GiB), but never below half of `MAX_MB` or 1 GiB, whichever is smaller (1 GiB when the cap is off). `0` turns it off; values above 50 fall back to the default. |
 | `AGENTGUARD_TELEMETRY_MAX_FIELD_KB` | `64` | Tool output, tool input, and prompt strings longer than this many KiB are trimmed when the record is written. The cap counts characters, not bytes (64 means 65536 characters). `0` keeps them whole. |
 | `AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS` | `1048576` | Payloads still longer after trimming keep a prefix and record their length. `0` keeps no payload at all, only its length. |
 
@@ -283,14 +289,21 @@ and by free space on its filesystem, deleting the oldest records first.
   `payload_truncated_chars`. Payloads above 8 MiB (or the payload cap, when
   that is larger) are cut to that prefix before any parsing, which bounds the
   recorder's work. A payload cap of `0` keeps no payload, only its length.
-- **Retention.** Records older than `AGENTGUARD_TELEMETRY_RETENTION_DAYS`
-  (by file modification time) are deleted, and so are session directories
-  idle that long. A long-running session does not keep its old records
-  alive.
+- **Retention.** Each kind of record ages on its own window, by file
+  modification time: events (the payload records `agent-hook-telemetry`
+  writes, most of the bytes) after `AGENTGUARD_TELEMETRY_RETENTION_DAYS`
+  (90), hook records (the small guard-decision and timing records) after
+  `AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS` (30). A long-running session
+  does not keep its old records alive. Session directories go once idle
+  past both windows.
 - **Size cap.** While the store uses more than
-  `AGENTGUARD_TELEMETRY_MAX_MB`, the oldest records across all sessions are
-  deleted until it fits. Age comes from the timestamp in each record's
-  filename. Usage is allocated disk blocks, as `du` reports, not file
+  `AGENTGUARD_TELEMETRY_MAX_MB` (8 GiB), records are deleted oldest first
+  across all sessions, in three tiers: hook records beyond their
+  `AGENTGUARD_TELEMETRY_HOOK_MAX_PCT` share of the cap (25%, so 2 GiB);
+  then events; then hook records within their share. Hook records thus
+  keep their share however many events arrive, and a flood of hook records
+  cannot push events out beyond it. Age comes from the timestamp in each
+  record's filename. Usage is allocated disk blocks, as `du` reports, not file
   length: small records on a filesystem with 4 KiB blocks use several times
   their size. Records younger than 10 minutes are never deleted (their
   session may still be writing), so a pass stops once only those, or
@@ -302,37 +315,50 @@ and by free space on its filesystem, deleting the oldest records first.
   `~/.local/state` roots, each holds up to the cap.
 - **Keep-free.** While the filesystem holding the store has less free space
   than `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` of its size (and at least
-  1 GiB), records older than a day are deleted too, oldest first, but
-  keep-free never shrinks the store below half the size cap (1 GiB by
-  default, or 1 GiB with the cap off). A disk filled by something else
+  1 GiB), records older than a day are deleted too, oldest first in the same
+  tiers, but keep-free never shrinks the store below half the size cap or
+  1 GiB, whichever is smaller (1 GiB with the cap off; with the cap off
+  every hook record is in the last tier). A disk filled by something else
   therefore costs older history, never the sessions in use or the whole
   trail; deleting all of it would barely help, and on filesystems with
   snapshots deleting files may free nothing. Keep-free is skipped when
   `df` gives no answer or reports a zero-size filesystem.
 
-Retention, the size cap, and keep-free run together as one maintenance
-pass. A session start launches it in the background at low CPU and I/O
-priority (`renice`, plus `ionice -c 3` where available), at most once an
-hour: the stamp file `sessions/.maintain.stamp` is written when an
-automatic pass finishes, so a killed pass is retried at the next session
-start. No hook ever walks the store on its own time. A lock directory,
+Retention, the size cap, keep-free, and the cleanup of stale temp files run
+together as one maintenance pass. A session start or a turn end (a `Stop`
+event; Bash 5 only, and only when the event name appears in the payload's
+first 4096 characters) launches it in the background at low CPU and I/O priority
+(`renice`, plus `ionice -c 3` where available), at most once an hour. The
+hook first reads `sessions/.maintain.due`, the epoch second the next pass is
+due, using shell builtins only, so a trigger that is not due costs no
+process at all. (Bash before 5 has no `EPOCHSECONDS`: there a session start
+always launches the background job, which checks the due file itself, and
+turn ends start nothing.) Every pass that finishes, automatic or manual,
+writes the next due time an hour ahead; a killed pass writes none, so the
+next trigger retries. A due time more than two hours ahead counts as due,
+so a clock stepped back cannot stall maintenance. Gemini ends a turn with
+`AfterAgent`, which does not trigger a pass; its session starts do. No hook
+ever walks the store on its own time. A lock directory,
 `sessions/.maintain.lock`, keeps two passes from running at once; a lock
 whose holder has exited, or that is more than an hour old or dated in the
-future, is taken over (a future-dated stamp likewise counts as due). The
-stamp and lock are only used when the root and `sessions` are real
-directories the user owns, the root is not `$HOME`, and the stamp is a
-regular file. `agentguard-telemetry prune [--days N]` runs a pass on demand
-and says which phase deleted what; it exits 1 if another pass holds the
-lock, the lock or stamp path is unusable, or the root is refused.
-`agentguard-telemetry du` shows disk use per agent against the cap and the
-keep-free target.
+future, is taken over. The due file and lock are only used when the root
+and `sessions` are real directories the user owns, the root is not `$HOME`,
+and the due file is a regular file. Each pass also removes temp files more
+than a day old: those at record depth (`.<stem>.tmp`, left by a hook killed
+before it renamed its record) and the due file's own (`.maintain.due.*.tmp`). `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=0`
+stops hooks from starting passes at all. `agentguard-telemetry prune
+[--days N] [--hook-days N]` runs a pass on demand and says which phase deleted what; it
+exits 1 if another pass holds the lock, the lock or due path is unusable,
+or the root is refused. `agentguard-telemetry du` shows disk use per agent
+against the cap and the keep-free target.
 
-**Upgrading an existing store:** the first session start after upgrading to
-a version with the size cap deletes the oldest records of a store above
-2 GiB until it fits, even with `AGENTGUARD_TELEMETRY_RETENTION_DAYS=0`.
-Raise `AGENTGUARD_TELEMETRY_MAX_MB` (or set it to `0`, together with
+**Upgrading an existing store:** the first maintenance pass (a session start
+or turn end) after upgrading deletes hook records older than 30 days, and
+the oldest records of a store above 8 GiB until it fits, even with
+`AGENTGUARD_TELEMETRY_RETENTION_DAYS=0`. Raise the windows and
+`AGENTGUARD_TELEMETRY_MAX_MB` (or set them to `0`, together with
 `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=0`, to keep everything) beforehand, or
-copy the store elsewhere, to keep more history.
+copy the store elsewhere, to keep more history. (The cap was 2 GiB before.)
 
 ## Privacy
 

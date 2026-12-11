@@ -44,6 +44,47 @@ is too slow.
 Formatting still runs, and the commit gate still lints every file.
 It is read from the hook's environment (the agent launcher), not from an agent
 tool shell.
+.TP
+.B AGENTGUARD_POST_EDIT_LINT_TIMEOUT
+Seconds of edit-time lint per edit, shared by every directory the edit
+touched (default
+.BR 20 ;
+.B 0
+for no limit; any other value that is not a whole number up to 99999 keeps
+the default).
+The host stops the whole hook at its own timeout (60 s in the shipped
+integrations), and some linters take most of a minute on large files.
+Formatting between lint runs does not count.
+When the budget runs out, the linter's whole process group gets TERM, then
+KILL 2 seconds later, including a helper that outlived the linter, so it can
+remove lock and temp files first; directories not yet linted are skipped.
+A helper that moved itself into a new session or process group is not
+reached.
+The agent is told lint was stopped and that the commit gate still lints the
+files, and the audit record lists
+.B lint
+in
+.B timeouts
+(see
+.BR agent-hook-telemetry (1)).
+The guard is GNU
+.BR timeout (1)
+or
+.BR gtimeout ,
+or a built-in Bash fallback where neither is available (stock macOS,
+BusyBox). With GNU timeout it adds one process per lint run (about a
+millisecond); the fallback adds a Bash wrapper and a watchdog.
+Read from the hook's environment, like
+.BR AGENTGUARD_POST_EDIT_LINT .
+.SH SIGNALS
+The host stops a hook that outlives its hook timeout with a signal.
+This hook traps TERM, INT, and HUP, exits 143, 130, or 129, and its audit
+record says
+.B killed
+with the signal (see
+.BR agent-hook-telemetry (1)).
+A signal while it formats ends it at once; one while it lints ends it when
+the linter finishes or the lint budget stops it.
 .SH EXIT STATUS
 .TP
 .B 0

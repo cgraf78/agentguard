@@ -51,7 +51,8 @@ _HOOK_TELEMETRY_JQ='
       pid: ($pid | tonumber),
       ppid: ($ppid | tonumber),
       exit_status: ($status | tonumber),
-      outcome: (if $status == "0" then "ok" elif $status == "2" then "blocked" else "error" end),
+      outcome: (if $signal != "" then "killed" elif $status == "0" then "ok" elif $status == "2" then "blocked" else "error" end),
+      signal: $signal,
       duration_ms: ($duration | tonumber),
       blocked: ($f[0] | list),
       warnings: ($f[1] | list),
@@ -64,7 +65,8 @@ _HOOK_TELEMETRY_JQ='
       payload_truncated_chars: (if $truncated == "" or $kind != "event" then null else ($truncated | tonumber) end),
       phases: $phases,
       phases_unavailable: $phases_off,
-      hm_exit: $hm_exit
+      hm_exit: $hm_exit,
+      timeouts: ($timeouts | list)
     }
   | with_entries(select(.value | nonempty))
   | if $kind == "event" then . + {payload: $payload} else . end
@@ -355,6 +357,8 @@ _hook_telemetry_exit() {
         --arg ppid "$PPID" \
         --arg status "$status" \
         --arg duration "$duration" \
+        --arg signal "$_HOOK_SIGNAL" \
+        --arg timeouts "$_HOOK_TELEMETRY_TIMEOUTS" \
         --arg truncated "$truncated" \
         --arg max "$max" \
         --arg field_max "$((field_kb * 1024))" \

@@ -332,6 +332,38 @@ _assert_eq "post-edit: two dirs cost two batches" "2" "$batch_calls"
 grep -q "CWD=$_batch_dir_a" "$_count_sley_log" && grep -q "CWD=$_batch_dir_b" "$_count_sley_log"
 _assert_exit "post-edit: each batch runs from its own dir" 0 "$?"
 
+# The lint budget's timeout guard must not probe its backend on every edit:
+# the probe forks, and its answer is kept per session and PATH. A shim
+# `timeout` counts probes and runs the real guard otherwise.
+_guard_dir=$(_tmpdir)
+_guard_probes="$_guard_dir/probes"
+_real_timeout=$(command -v timeout || true)
+if [ -n "$_real_timeout" ]; then
+  printf '%s\n' '#!/usr/bin/env bash' \
+    'if [ "${1:-}" = "--help" ]; then echo probe >>"$GUARD_PROBES"; fi' \
+    "exec $_real_timeout \"\$@\"" >"$_guard_dir/timeout"
+  chmod +x "$_guard_dir/timeout"
+  _run_hook_guard() {
+    # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+    local _RUN_HOOK_ENV=(
+      "PATH=$_guard_dir:$_count_sley_dir:$PATH"
+      "COUNT_SLEY_LOG=$_count_sley_log"
+      "GUARD_PROBES=$_guard_probes"
+      AGENTGUARD_SESSION_ID="$TEST_SID-guard"
+      TMPDIR="$TEST_TMPDIR"
+      AGENTGUARD_NAME="agent"
+      CODEX_THREAD_ID=
+    )
+    _run_hook_env "$@"
+  }
+  : >"$_guard_probes"
+  for _guard_run in 1 2 3; do
+    _run_hook_guard "$POST_EDIT" "$(_batch_input "$_batch_dir_a/a.py")"
+  done
+  _assert_eq "post-edit: lint guard probes its backend once per session" "1" \
+    "$(grep -c probe "$_guard_probes")"
+fi
+
 echo "=== perf-regression: tokenizer and subcommand memos ==="
 
 _memo_state_for() {
@@ -667,6 +699,38 @@ _tool_attention_cost() {
     "$(cat "$run/mark" 2>/dev/null | wc -l | tr -d ' ')" \
     "$(grep -cE '_hook_attention|attention-sticky' "$run/trace")"
 }
+
+# The maintenance trigger: an ordinary tool call never loads the due gate,
+# and a turn end that is not due decides with builtins and starts no
+# background job. Traced like the attention cost above.
+_maintain_trace() {
+  # $1: case name, $2: payload. Prints the trace path.
+  local run="$_tool_attention_dir/maint-$1" root="$_tool_attention_dir/maint-$1/telemetry"
+  mkdir -p "$root/sessions"
+  printf '%s\n' $(($(date +%s) + 1800)) >"$root/sessions/.maintain.due"
+  printf '%s' "$2" |
+    env AGENTGUARD_TELEMETRY_DIR="$root" AGENTGUARD_TELEMETRY_AUTO_MAINTAIN=1 \
+      TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=agent AGENTGUARD_SESSION_ID="$TEST_SID-maint" \
+      AGENTGUARD_HOOK_SELF="$BIN_DIR/agent-hook-telemetry" \
+      bash -c 'exec 9>"$1"; BASH_XTRACEFD=9; set -x; . "$2"' _ \
+      "$run/trace" "$BIN_DIR/agent-hook-telemetry" >/dev/null 2>&1
+  printf '%s\n' "$run/trace"
+}
+_trace=$(_maintain_trace tool '{"hook_event_name":"PreToolUse","tool_name":"Read"}')
+_assert_eq "maintain trigger: a tool call never loads the due gate" "0" \
+  "$(grep -c 'telemetry-due.sh' "$_trace")"
+# The turn-end trigger is Bash 5 only (it needs EPOCHSECONDS to stay
+# fork-free); xtrace's BASH_XTRACEFD needs Bash 4.1 anyway.
+if [ "$(bash -c 'echo ${BASH_VERSINFO[0]}')" -ge 5 ]; then
+  _trace=$(_maintain_trace stop '{"hook_event_name":"Stop","session_id":"s"}')
+  _assert_eq "maintain trigger: a turn end asks the due gate" "true" \
+    "$(grep -q '_agentguard_telemetry_due ' "$_trace" && echo true || echo false)"
+  _assert_eq "maintain trigger: a turn end that is not due starts no job" "0" \
+    "$(grep -cE '_agentguard_telemetry_maintain|telemetry-store\.sh' "$_trace")"
+  _assert_eq "maintain trigger: the due check forks no clock" "0" \
+    "$(grep -cE '(^|[[:space:]])date( |$)' "$_trace")"
+fi
+
 _tool_payload=$(jq -cn --arg s "$TEST_SID-per-tool" \
   '{session_id:$s,prompt_id:"p1",hook_event_name:"PreToolUse",tool_name:"Read"}')
 _tool_flag="$XDG_RUNTIME_DIR/agentguard/hook-state/$TEST_SID-per-tool/attention-sticky"
