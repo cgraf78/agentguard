@@ -3152,18 +3152,25 @@ _fragment_initial_cd_target() {
   _clean_command_word "${words[$i]}"
 }
 
+# Placeholder `_mask_substitutions` leaves for each substitution. `$_` keeps
+# the word boundaries, marks the word as an unknown expansion, and cannot
+# start an ANSI-C quote (`$'...'`) in front of a following quote.
+# shellcheck disable=SC2016 # A literal placeholder, never expanded.
+_MASKED_SUBSTITUTION='$_'
+
 # Store fragment $1 in the variable named by $2 with every command,
 # process, and arithmetic substitution (`$(...)`, `<(...)`, `>(...)`,
-# backticks) replaced by a lone `$`. Words inside a substitution belong to the
-# command it runs, which the guards classify as its own fragment, so a
-# per-command option scan (`grep -n X <(sl cat -r REV f)`) must not read them
-# as options of the outer command. `$` keeps the word boundaries and marks the
-# word as an unknown expansion. Quotes follow the shell: single quotes are
-# inert, and inside double quotes only `$(...)` and backticks substitute.
-# Fails, storing nothing, when a substitution never closes; callers then scan
-# the unmasked text, which reads more words as options, never fewer.
+# backticks) replaced by _MASKED_SUBSTITUTION. Words inside a substitution
+# belong to the command it runs, which the guards classify as its own fragment,
+# so a per-command option scan (`grep -n X <(sl cat -r REV f)`) must not read
+# them as options of the outer command. Quotes follow the shell: single quotes
+# are inert, and inside double quotes only `$(...)` and backticks substitute.
+# Fails, storing nothing, when a substitution never closes or holds a comment
+# or heredoc (whose text could hide a parenthesis); callers then scan the
+# unmasked text, which reads more words as options, never fewer. A misplaced
+# close only leaves more text unmasked, which is the same safe direction.
 _mask_substitutions() {
-  local quote="" inner="" escaped=0 depth=0 tick=0 masked=""
+  local quote="" inner="" escaped=0 depth=0 tick=0 _ms_out="" prev=" "
   local ch next next2 i
   local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_len _sc_run
   _sc_len=${#_sc_text}
@@ -3171,7 +3178,8 @@ _mask_substitutions() {
     _scan_char_at "$i"
     if [ "$escaped" -eq 1 ]; then
       escaped=0
-      [ "$depth" -eq 0 ] && [ "$tick" -eq 0 ] && masked+="$ch"
+      [ "$depth" -eq 0 ] && [ "$tick" -eq 0 ] && _ms_out+="$ch"
+      prev="$ch"
       continue
     fi
     if [ "$depth" -gt 0 ]; then
@@ -3179,10 +3187,26 @@ _mask_substitutions() {
       # what can hide a parenthesis (quotes, escapes, nested backticks).
       case "$inner" in
         "'")
+          if _scan_skip_inert "'"; then
+            continue
+          fi
           [ "$ch" = "'" ] && inner=""
           continue
           ;;
+        ansi)
+          if _scan_skip_inert "'\\"; then
+            continue
+          fi
+          case "$ch" in
+            \\) escaped=1 ;;
+            "'") inner="" ;;
+          esac
+          continue
+          ;;
         '"' | '`')
+          if _scan_skip_inert "\\$inner"; then
+            continue
+          fi
           case "$ch" in
             \\) escaped=1 ;;
             "$inner") inner="" ;;
@@ -3190,35 +3214,63 @@ _mask_substitutions() {
           continue
           ;;
       esac
+      if _scan_skip_inert "\\\\()'\"\`#<\$[:space:]"; then
+        prev="${_sc_run: -1}"
+        continue
+      fi
       case "$ch" in
         \\) escaped=1 ;;
         "'" | '"' | '`') inner="$ch" ;;
+        '$')
+          if [ "$next" = "'" ]; then
+            inner=ansi
+            ((i++))
+          fi
+          ;;
+        "#")
+          case "$prev" in
+            [[:space:]] | "(" | ";" | "|" | "&") return 1 ;;
+          esac
+          ;;
+        "<") [ "$next" = "<" ] && return 1 ;;
         "(") depth=$((depth + 1)) ;;
         ")")
           depth=$((depth - 1))
-          [ "$depth" -eq 0 ] && masked+='$'
+          [ "$depth" -eq 0 ] && _ms_out+="$_MASKED_SUBSTITUTION"
           ;;
       esac
+      prev="$ch"
       continue
     fi
     if [ "$tick" -eq 1 ]; then
+      if _scan_skip_inert "\\\\\`"; then
+        continue
+      fi
       case "$ch" in
         \\) escaped=1 ;;
         '`')
           tick=0
-          masked+='$'
+          _ms_out+="$_MASKED_SUBSTITUTION"
           ;;
       esac
       continue
     fi
     case "$quote" in
       "'")
-        masked+="$ch"
+        if _scan_skip_inert "'"; then
+          _ms_out+="$_sc_run"
+          continue
+        fi
+        _ms_out+="$ch"
         [ "$ch" = "'" ] && quote=""
         continue
         ;;
       ansi)
-        masked+="$ch"
+        if _scan_skip_inert "'\\"; then
+          _ms_out+="$_sc_run"
+          continue
+        fi
+        _ms_out+="$ch"
         case "$ch" in
           \\) escaped=1 ;;
           "'") quote="" ;;
@@ -3226,57 +3278,67 @@ _mask_substitutions() {
         continue
         ;;
     esac
+    if _scan_skip_inert "\\\\\$<>\`'\""; then
+      _ms_out+="$_sc_run"
+      continue
+    fi
     case "$ch" in
       \\)
-        masked+="$ch"
+        _ms_out+="$ch"
         escaped=1
         ;;
       '$')
         if [ "$next" = "(" ]; then
           depth=1
+          prev="("
           ((i++))
         elif [ "$next" = "'" ] && [ -z "$quote" ]; then
-          masked+="$ch$next"
+          _ms_out+="$ch$next"
           quote=ansi
           ((i++))
         else
-          masked+="$ch"
+          _ms_out+="$ch"
         fi
         ;;
       '<' | '>')
         if [ -z "$quote" ] && [ "$next" = "(" ]; then
           depth=1
+          prev="("
           ((i++))
         else
-          masked+="$ch"
+          _ms_out+="$ch"
         fi
         ;;
       '`') tick=1 ;;
       "'")
-        masked+="$ch"
+        _ms_out+="$ch"
         [ -z "$quote" ] && quote="'"
         ;;
       '"')
-        masked+="$ch"
+        _ms_out+="$ch"
         if [ "$quote" = '"' ]; then
           quote=""
         else
           quote='"'
         fi
         ;;
-      *) masked+="$ch" ;;
+      *) _ms_out+="$ch" ;;
     esac
   done
+  # A scan cut short at the deadline would hide the rest of the fragment.
+  _agentguard_deadline_ok || return 1
   [ "$depth" -eq 0 ] && [ "$tick" -eq 0 ] || return 1
-  printf -v "$2" '%s' "$masked"
+  printf -v "$2" '%s' "$_ms_out"
 }
 
-# grep options whose operand handling every common grep (GNU, BSD, ugrep)
-# agrees on, for telling operands from option values. Short options that
-# never take a value, short options that always take one (glued or as the
-# next word), and long options, where a trailing `=` marks a value and `?` a
-# value that must be glued because a separate word is its value in some greps
-# but an operand in others. Anything else makes the operand list unknown.
+# grep options for telling operands from option values: each either has the
+# same value handling in every common grep (GNU, BSD, ugrep) or is rejected by
+# a grep that lacks it (BSD has no -T or -P), and a rejected option cannot
+# crawl. Short options that never take a value, short options that always take
+# one (glued or as the next word), and long options, where a trailing `=` marks
+# a value and `?` a value that must be glued because a separate word is its
+# value in some greps but an operand in others. Anything else makes the
+# operand list unknown.
 _GREP_SHORT_FLAG_OPTIONS='abcEFGhHiIlLnoPqrRsTUuvVwxyz0123456789'
 _GREP_SHORT_VALUE_OPTIONS='ABCDdefm'
 _GREP_LONG_OPTIONS=(
@@ -3291,21 +3353,29 @@ _GREP_LONG_OPTIONS=(
 )
 
 # Whether grep path operand $2 (a de-quoted word), resolved against directory
-# $1, names only existing regular files. A glob must match between 1 and 256
-# paths, all regular files. Fails whenever that is unknowable before the shell
-# runs: expansions, braces, operators, `~user`, characters another shell may
-# treat as glob syntax (zsh `**`, `^`, `#`, `~`), or a relative path with no
-# known directory ($1 empty). Uses no subprocess: globbing runs in this shell
-# with its options saved and restored.
+# $1, names only existing regular files. Fails whenever that is unknowable
+# before the shell runs: expansions, braces, operators, `~user`, characters
+# another shell may treat as glob syntax (zsh `**`, `^`, `#`, `~`), `/proc`
+# paths (`/proc/self/cwd` follows the hook, not the command), or a relative
+# path with no known directory ($1 empty).
+#
+# A glob may only sit in the last path component, so it costs one directory
+# read on the hook path, never a tree walk or an automount. It must match
+# between 1 and 256 paths, all regular files; the cap bounds the stat calls.
+# Globbing runs in this shell, with no subprocess, under dotglob and
+# nocaseglob so its matches are a superset of what an agent shell with
+# dot-files or case-insensitive globbing would pass; the caller's shell
+# options are restored.
 _grep_operand_is_regular_file() {
-  local dir="$1" word="$2" nullglob=0 failglob=0 noglob=0 path
+  local dir="$1" word="$2" path
+  local nullglob=0 failglob=0 dotglob=0 nocaseglob=0 noglob=0
   local -a matches=()
   # shellcheck disable=SC2088 # Matching a literal leading `~/`, then expanding it.
   case "$word" in
     "~/"*) word="${HOME:-}/${word#"~/"}" ;;
   esac
   case "$word" in
-    "" | *[\$\`\<\>\(\)\{\}\|\&\;\~#^\'\"\\]* | *'**'* | *$'\n'*) return 1 ;;
+    "" | *[\$\`\<\>\(\)\{\}\|\&\;\~#^\'\"\\]* | *'**'* | *$'\n'* | /proc | /proc/*) return 1 ;;
     /*) ;;
     *)
       [ -n "$dir" ] || return 1
@@ -3319,16 +3389,23 @@ _grep_operand_is_regular_file() {
       return
       ;;
   esac
+  case "${word%/*}" in
+    *[\*\?\[]*) return 1 ;;
+  esac
   shopt -q nullglob && nullglob=1
   shopt -q failglob && failglob=1
+  shopt -q dotglob && dotglob=1
+  shopt -q nocaseglob && nocaseglob=1
   [[ "$-" == *f* ]] && noglob=1
-  shopt -s nullglob
+  shopt -s nullglob dotglob nocaseglob
   shopt -u failglob
   set +f
   local IFS=
   # shellcheck disable=SC2206 # Deliberate in-shell pathname expansion.
   matches=($word)
   [ "$nullglob" -eq 1 ] || shopt -u nullglob
+  [ "$dotglob" -eq 1 ] || shopt -u dotglob
+  [ "$nocaseglob" -eq 1 ] || shopt -u nocaseglob
   [ "$failglob" -eq 1 ] && shopt -s failglob
   [ "$noglob" -eq 1 ] && set -f
   [ "${#matches[@]}" -ge 1 ] && [ "${#matches[@]}" -le 256 ] || return 1
@@ -3342,12 +3419,15 @@ _grep_operand_is_regular_file() {
 # regular file, which `-r` leaves alone. Relative operands resolve against
 # directory $2; an empty $2 means it is unknown, so only absolute ones can
 # pass. Fails, so the caller blocks as before, whenever the operands are not
-# known for sure: a command prefix before grep (xargs, env, sudo add operands
-# or change directory), an option outside the tables above, a redirection
-# operator the tokenizer may have de-quoted, or no operand at all (recursive
-# grep then searches the working directory). Without -e or -f, the first
-# non-option word is the pattern; with either, every non-option word must be
-# a file, which also covers a value the tables cannot place.
+# known for sure: a command prefix before grep other than VAR=value
+# assignments (xargs, env, sudo add operands or change directory), an option
+# outside the tables above, a redirection operator the tokenizer may have
+# de-quoted, POSIXLY_CORRECT (options after an operand become operands), no
+# operand at all (recursive grep then searches the working directory), or more
+# than 64 operands (each one costs filesystem calls on the hook path). Without
+# -e or -f, the first non-option word is the pattern; with either, every
+# non-option word must be a file, which also covers a value the tables cannot
+# place.
 _grep_recursion_is_inert() {
   local fragment="$1" dir="$2" i j word name ch entry arity pending=0 known
   local pattern_given=0 options_done=0
@@ -3356,6 +3436,7 @@ _grep_recursion_is_inert() {
   local quoted_redirect_re='["'\''\\][0-9]*[<>]'
   local -a words=() operands=()
   [[ "$fragment" =~ $quoted_redirect_re ]] && return 1
+  [[ "$fragment" == *POSIXLY_CORRECT* || -n "${POSIXLY_CORRECT+x}" ]] && return 1
   _fragment_token_words "$fragment" words
   _fragment_command_index "$fragment" i || return 1
   for ((j = 0; j < i; j++)); do
@@ -3416,8 +3497,9 @@ _grep_recursion_is_inert() {
     done
   done
   [ "$pattern_given" -eq 1 ] || operands=(${operands[@]+"${operands[@]:1}"})
-  [ "${#operands[@]}" -gt 0 ] || return 1
+  [ "${#operands[@]}" -gt 0 ] && [ "${#operands[@]}" -le 64 ] || return 1
   for word in "${operands[@]}"; do
+    _agentguard_deadline_ok || return 1
     _grep_operand_is_regular_file "$dir" "$word" || return 1
   done
 }

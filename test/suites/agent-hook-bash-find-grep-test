@@ -123,86 +123,174 @@ _grep_case() {
   GREP_EXIT=$HOOK_EXIT
 }
 
+# Assert that command $1 is blocked by the grep -r rule itself (not by
+# another guard), under description $2.
+_grep_blocked() {
+  _grep_case "$1"
+  _assert_eq "$2: blocked: $1" "2" "$GREP_EXIT"
+  _assert_contains "$2: names rg: $1" "use rg instead of grep -r" "$HOOK_STDERR"
+}
+
 # A `-r` inside a substitution belongs to the command the substitution runs,
 # not to grep. That command is still classified as its own fragment.
 for cmd in 'grep -n PAT <(sl cat -r REV file)' \
   "grep -n PAT \$(sl log -r . -T '{files}')" \
   'grep -n PAT `sl log -r .`' \
-  'grep -n PAT "$(sl log -r .)" file' \
   'grep -n PAT >(tee -r) file' \
   'grep -n PAT $(echo $(sl log -r .)) file' \
-  'grep -n PAT $((1 - 2)) file'; do
+  'grep -n PAT $(echo `sl log -r .`) file' \
+  "grep -n PAT <(echo \$'a)' -r) file" \
+  'grep -n PAT <(echo ")" -r) file'; do
   _grep_case "$cmd"
   _assert_eq "grep with -r only inside a substitution: not blocked: $cmd" "0" "$GREP_EXIT"
 done
-_grep_case 'grep -n X <(sl cat -r REV f) -r .'
-_assert_eq "grep -r beside a substitution: blocked" "2" "$GREP_EXIT"
-_grep_case 'grep -n X $(cat f) -r .'
-_assert_eq "grep -r after a command substitution: blocked" "2" "$GREP_EXIT"
-_grep_case 'grep -rn X "$(grep -r Y .)" f'
-_assert_eq "grep -r inside a substitution is classified itself: blocked" "2" "$GREP_EXIT"
-# Quoted openers are prose, and an unclosed substitution falls back to the
-# unmasked scan, which reads every word as grep's.
-_grep_case "grep -n '\$(' -r ."
-_assert_eq "grep single-quoted \$( pattern with -r: blocked" "2" "$GREP_EXIT"
-_grep_case 'grep -n "<(x" -r .'
-_assert_eq "grep double-quoted <( pattern with -r: blocked" "2" "$GREP_EXIT"
-_grep_case 'grep -n X -r . $(echo'
-_assert_eq "grep -r with an unclosed substitution: blocked" "2" "$GREP_EXIT"
+_grep_blocked 'grep -n X <(sl cat -r REV f) -r .' "grep -r beside a substitution"
+_grep_blocked 'grep -n X $(cat f) -r .' "grep -r after a command substitution"
+_grep_blocked 'grep -n X "$(grep -r Y .)" f' "grep -r inside a substitution, classified itself"
+# A substitution glued into an option word may spell -r.
+_grep_blocked 'grep -$(printf r)n X .' "grep option built from a substitution"
+# Openers that do not substitute stay grep's words: quoted ones are prose, an
+# escaped one is literal, and `<(` inside double quotes is literal. Each case
+# keeps `-r` between an opener and a closer, so wrongly masking the opener
+# would swallow the flag.
+_grep_blocked "grep -n '\$(' -r . ')'" "grep single-quoted \$("
+_grep_blocked 'grep -n "<(" -r . ")"' "grep double-quoted <("
+_grep_blocked 'grep -n \$( -r . \)' "grep escaped \$("
+_grep_blocked "grep -n \$'\\'\$(' -r . \$'\\')'" "grep ANSI-quoted \$("
+_grep_blocked 'grep -n X $(echo "(") -r . $(echo ")")' "grep quoted paren inside a substitution"
+# A substitution that never closes, or holds a comment or heredoc whose text
+# could hide a parenthesis, falls back to the unmasked scan.
+_grep_blocked 'grep -n X $(echo -r .' "grep -r in an unclosed substitution"
+_grep_blocked 'grep -n X `echo -r .' "grep -r in an unclosed backtick"
+_grep_blocked $'grep -n X <(echo # (\n) -r . # )' "grep comment inside a substitution"
+_grep_blocked $'grep -n X $(cat <<EOF\n(\nEOF\n) -r . )' "grep heredoc inside a substitution"
 
 # Recursion changes nothing when every operand is an existing regular file.
 grep_ws="$(_tmpdir)/ws"
-mkdir -p "$grep_ws/dir/sub.py" "$grep_ws/only"
+mkdir -p "$grep_ws/dir/sub.py" "$grep_ws/only" "$grep_ws/hidden/.git" \
+  "$grep_ws/many" "$grep_ws/cwd-dir/a.py"
 : >"$grep_ws/a.py"
 : >"$grep_ws/b.py"
 : >"$grep_ws/only/c.py"
 : >"$grep_ws/only/d.py"
+: >"$grep_ws/hidden/x.c"
+ln -s "$grep_ws/dir" "$grep_ws/dirlink"
+ln -s "$grep_ws/a.py" "$grep_ws/filelink"
+for i in $(seq 1 257); do : >"$grep_ws/many/f$i.txt"; done
 for cmd in "grep -rn X $grep_ws/a.py" \
   "grep -rn X $grep_ws/a.py $grep_ws/b.py" \
   "grep -n X -r $grep_ws/a.py" \
   "grep -rn X $grep_ws/only/*.py" \
+  "grep -rn X $grep_ws/many/f1?.txt" \
+  "grep -rn X $grep_ws/filelink" \
   "grep -rn X $grep_ws/a.py 2>/dev/null" \
   "grep -rn X $grep_ws/a.py > /dev/null" \
   "grep -rn -e X -e Y $grep_ws/a.py" \
   "grep -rn -A 3 --include=*.py X $grep_ws/a.py" \
+  "grep -rn --exclude-dir $grep_ws/dir X $grep_ws/a.py" \
   "grep -rln X $grep_ws/a.py | head" \
   "LC_ALL=C grep -rn X $grep_ws/a.py"; do
   _grep_case "$cmd"
   _assert_eq "grep -r over regular files: not blocked: $cmd" "0" "$GREP_EXIT"
 done
-# Relative operands resolve against the hook's directory.
-(cd "$grep_ws" && _grep_case 'grep -rn X a.py b.py' && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
-_assert_eq "grep -r over relative regular files: not blocked" "0" "$(cat "$TEST_TMPDIR/grep-rel")"
-(cd "$grep_ws" && _grep_case 'cd only && grep -rn X a.py' && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
-_assert_eq "grep -r over relative files after a cd: blocked" "2" "$(cat "$TEST_TMPDIR/grep-rel")"
 # Anything that may name a directory, or cannot be known before the shell
 # runs, keeps the block.
 for cmd in "grep -rn X $grep_ws" \
   "grep -rn X $grep_ws/a.py $grep_ws/dir" \
+  "grep -rn X $grep_ws/dirlink" \
   "grep -rn X $grep_ws/dir/*.py" \
+  "grep -rn X $grep_ws/hidden/*" \
+  "grep -rn X $grep_ws/many/*.txt" \
+  "grep -rn X $grep_ws/only/*.none" \
+  "grep -rn X $grep_ws/*/c.py" \
   "grep -rn X $grep_ws/missing.py" \
   "grep -rn X $grep_ws/*/" \
   "grep -rn X $grep_ws/**/*.py" \
   "grep -rn X $grep_ws/{a,b}.py" \
+  "grep -rn X /proc/self/cwd/a.py" \
   "grep -rn X \$HOME/a.py" \
   "grep -rn X \"\$(echo $grep_ws/a.py)\"" \
   "grep -rn X $grep_ws/a.py -" \
   "grep -rn X" \
+  "grep -rn X -- $grep_ws/dir" \
   "grep -rn -e X $grep_ws/dir" \
   "grep -r --regexp=X $grep_ws/dir $grep_ws/a.py" \
-  "grep -rn --exclude-dir $grep_ws/a.py X $grep_ws/dir" \
-  "grep -rn X \">\" $grep_ws/dir" \
+  "grep -rn X $grep_ws/a.py \">\" $grep_ws/dir" \
   "grep -rnW X $grep_ws/a.py" \
   "grep -rn --unknown X $grep_ws/a.py" \
   "grep -rn --context X $grep_ws/a.py" \
+  "POSIXLY_CORRECT=1 grep -rn X $grep_ws/a.py" \
   "xargs grep -rn X $grep_ws/a.py" \
-  "env grep -rn X $grep_ws/a.py" \
-  "sudo grep -rn X $grep_ws/a.py"; do
-  _grep_case "$cmd"
-  _assert_eq "grep -r that may crawl a tree: blocked: $cmd" "2" "$GREP_EXIT"
+  "env grep -rn X $grep_ws/a.py"; do
+  _grep_blocked "$cmd" "grep -r that may crawl a tree"
 done
-(cd "$grep_ws" && _grep_case 'grep -rn X a.py dir' && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
-_assert_eq "grep -r over a relative directory: blocked" "2" "$(cat "$TEST_TMPDIR/grep-rel")"
+
+# Relative operands resolve against the hook's directory, unless something
+# in the command may move the shell first.
+_grep_rel_case() {
+  (cd "$grep_ws" && _grep_case "$1" && echo "$GREP_EXIT") >"$TEST_TMPDIR/grep-rel"
+  _assert_eq "relative grep -r: $1" "$2" "$(cat "$TEST_TMPDIR/grep-rel")"
+}
+_grep_rel_case 'grep -rn X a.py b.py' 0
+_grep_rel_case 'grep -rn X abcd a.py 2>/dev/null; echo abcd' 2
+_grep_rel_case 'echo abcd; grep -rn X a.py' 0
+_grep_rel_case 'grep -rn X a.py dir' 2
+for prefix in 'cd only &&' 'pushd only &&' 'popd;' "c''d only &&" 'chdir only;'; do
+  _grep_rel_case "$prefix grep -rn X a.py" 2
+done
+_grep_rel_case "env -C only sh -c 'grep -rn X a.py'" 2
+_grep_rel_case "env --chdir=only sh -c 'grep -rn X a.py'" 2
+# A Codex hook runs in the payload's cwd, so relative operands follow it.
+_grep_codex_case() {
+  local -a _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID-codex" TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME=codex CODEX_THREAD_ID= AGENTGUARD_PROCESS_DETECT=0
+  )
+  (cd "$1" && _run_hook_env "$PRE_BASH" \
+    "$(jq -nc --arg c 'grep -rn X a.py' --arg d "$2" '{tool_input:{command:$c},cwd:$d}')" &&
+    echo "$HOOK_EXIT") >"$TEST_TMPDIR/grep-codex"
+  _assert_eq "codex grep -r follows the payload cwd: $3" "$4" "$(cat "$TEST_TMPDIR/grep-codex")"
+}
+_grep_codex_case "$grep_ws" "$grep_ws/cwd-dir" "a.py is a directory there" 2
+_grep_codex_case "$grep_ws/cwd-dir" "$grep_ws" "a.py is a file there" 0
+
+# The operand check globs in the hook's own shell; it must leave the shell
+# options as it found them.
+for opts in "" "shopt -s nullglob" "shopt -s failglob" "shopt -s dotglob nocaseglob" "set -f" \
+  "shopt -s nullglob failglob dotglob nocaseglob; set -f"; do
+  result=$(
+    bash -c '
+      source "$1" || exit 1
+      eval "$3"
+      before="$(shopt -p nullglob failglob dotglob nocaseglob) $-"
+      _grep_operand_is_regular_file "" "$2/only/*.py"
+      _grep_operand_is_regular_file "" "$2/only/*.none"
+      after="$(shopt -p nullglob failglob dotglob nocaseglob) $-"
+      [ "$before" = "$after" ] && echo same || printf "%s\n%s\n" "$before" "$after"
+    ' _ "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" "$grep_ws" "$opts" 2>&1
+  )
+  _assert_eq "grep operand glob restores shell options: ${opts:-defaults}" "same" "$result"
+done
+
+# The substitution scanner must agree with the payload extractor on where
+# substitutions are: each masked span is a payload the guards classify. (The
+# extractor also reads `<(` inside double quotes as a substitution; the mask
+# leaving it as grep's text is the stricter reading.)
+for cmd in 'grep X <(a -r) $(b -r) `c -r` >(d -r)' 'grep "$(a)" '\''$(b)'\'' \$(c)' \
+  'grep $(a $(b) `c`) x' 'grep $((1 + $(b))) x'; do
+  result=$(
+    bash -c '
+      source "$1" || exit 1
+      _mask_substitutions "$2" m || exit 1
+      placeholders=${m//[!_]/}
+      payloads=0
+      while IFS= read -r -d "" p; do payloads=$((payloads + 1)); done \
+        < <(_executable_expansion_payloads "$2")
+      echo "${#placeholders} $payloads"
+    ' _ "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" "$cmd" 2>&1
+  )
+  _assert_eq "masked spans match extracted payloads: $cmd" "$(echo "$result" | awk '{print $2, $2}')" "$result"
+done
 
 # `git absorb` creates fixup commits but leaves the caller to remember the
 # follow-up autosquash rebase. Agents should use the wrapper that performs the

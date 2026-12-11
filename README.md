@@ -651,7 +651,8 @@ To add a new managed agent runtime:
   `~`, `$HOME`, `$HOME`'s parent, `.`, `..`, and their `/*` globs, and warns on
   other `rm -rf` usage. It also blocks `grep -r`/`-R`/`--recursive` (use
   `rg`; a `-r` inside a substitution belongs to the command it runs, and
-  recursion over operands that are all existing regular files is allowed),
+  recursion over operands that are all existing regular files is allowed
+  under the limits in agent-hook-pre-bash(1)),
   tree-walking `find` (use `fd`), raw `git absorb` (use
   `git absorb-and-rebase`), `sudo`/`doas`, `git reset --hard`,
   `git clean -f`, `git push --force`/`-f`/`+refspec` (`--force-with-lease`

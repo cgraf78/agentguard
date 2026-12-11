@@ -948,7 +948,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i grep_frag grep_recursive grep_dir
+      local frag cw word i grep_frag grep_recursive grep_dir grep_dir_set=''
       local -a words=()
 
       while IFS= read -r frag; do
@@ -1018,6 +1018,12 @@ case "$-" in
               for word in "${words[@]}"; do
                 [ "$word" = "--" ] && break
                 [[ "$word" == -* ]] || continue
+                # An option word built partly from a substitution
+                # (`-$(printf r)n`) may spell anything.
+                if [[ "$word" == *"$_MASKED_SUBSTITUTION"* ]]; then
+                  grep_recursive=1
+                  break
+                fi
                 if [[ "$word" == --* ]]; then
                   [ "$word" = "--recursive" ] && {
                     grep_recursive=1
@@ -1032,12 +1038,20 @@ case "$-" in
               done
               # Recursion changes nothing when every operand is an existing
               # regular file. Relative operands resolve against the hook's
-              # directory only when no `cd`, `pushd`, or `popd` in the
-              # command could move the shell first.
+              # directory only when nothing in the command could move the
+              # shell first (`cd`, `pushd`, `popd`, zsh `chdir`, `env -C`),
+              # judged once per command on its text with quotes and
+              # backslashes removed so `c''d` still counts.
               if [ "$grep_recursive" -eq 1 ]; then
-                grep_dir="$PWD"
-                [[ "$AGENTGUARD_CMD_TRIMMED" =~ (^|[^[:alnum:]_.-])(cd|pushd|popd)($|[^[:alnum:]_.-]) ]] &&
-                  grep_dir=''
+                if [ -z "$grep_dir_set" ]; then
+                  grep_dir_set=1
+                  grep_dir="$PWD"
+                  word="${AGENTGUARD_CMD_TRIMMED//[\'\"\\]/}"
+                  if [[ "$word" =~ (^|[^[:alnum:]_.-])(cd|pushd|popd|chdir)($|[^[:alnum:]_.-]) ]] ||
+                    [[ "$word" =~ (--chdir|(^|[^[:alnum:]_.-])env[[:space:]]([^\;\&\|]*[[:space:]])?-C) ]]; then
+                    grep_dir=''
+                  fi
+                fi
                 _grep_recursion_is_inert "$grep_frag" "$grep_dir" ||
                   _GUARD_GREP_RECURSIVE=1
               fi

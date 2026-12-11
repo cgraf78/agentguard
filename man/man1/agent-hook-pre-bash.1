@@ -33,19 +33,31 @@ A recursive
 .BR --recursive )
 is blocked in favor of
 .BR rg ,
-except where recursion changes nothing: every operand is an existing regular
-file (a glob must match only regular files), with no prefix command before
+except where recursion changes nothing: grep names between 1 and 64 operands
+and every one is an existing regular file. A glob may sit only in the last
+path component and must match between 1 and 256 paths, all regular files
+(dot-files included). Only
+.I VAR=value
+assignments may precede
+.BR grep ,
+every option must be one whose value handling GNU, BSD, and ugrep agree on
+(or that a grep rejects), and a bare recursive
 .B grep
-and every option one that GNU, BSD, and ugrep parse alike. A relative operand
-counts only when no
+with no operand stays blocked. Relative operands resolve against the hook's
+working directory (for Codex, the payload's
+.BR cwd ),
+and count only when no
 .BR cd ,
 .BR pushd ,
+.BR popd ,
+.BR chdir ,
 or
-.B popd
+.B env -C
 appears in the command. A
 .B -r
 inside a command or process substitution belongs to the command it runs,
-which is checked on its own.
+which is checked on its own; an option word built partly from a substitution
+counts as recursive.
 .PP
 It also warns, without blocking, when a command runs a foreground
 .B sleep
