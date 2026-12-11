@@ -354,7 +354,7 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
   which the linter's process group is stopped and the agent is told lint was
-  skipped).
+  stopped).
   Commit readiness belongs in native VCS hooks so human and agent workflows
   share one path; edit-time lint only reports earlier, and also covers files
   that no commit checks.
@@ -747,11 +747,12 @@ To add a new managed agent runtime:
   (about 0.2 s per batch, more for large shell scripts, where shellcheck
   dominates); set `AGENTGUARD_POST_EDIT_LINT=0` in the
   hook/launcher environment to turn it off for all file types. Formatting still
-  runs, and the commit gate still lints. A lint run longer than
-  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` seconds (default 20, `0` for no limit)
-  is stopped, TERM then KILL to its process group, so lint cannot run the
-  hook into the host's 60 s hook timeout (formatting has no budget). Like the churn knobs, an `export` in
-  an agent tool shell cannot reach hook processes.
+  runs, and the commit gate still lints. Lint past
+  `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` seconds per edit (default 20, `0` for
+  no limit) is stopped, TERM then KILL to the linter's process group, so lint
+  cannot run the hook into the host's 60 s hook timeout (formatting has no
+  budget). Like the churn knobs, an `export` in an agent tool shell cannot
+  reach hook processes.
 
 - `agent-hook-pre-mcp` guards MCP calls: it blocks a server after three
   consecutive failures, warns on exact `search_files` leaf-tool calls without

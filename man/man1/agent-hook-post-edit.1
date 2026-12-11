@@ -57,8 +57,9 @@ integrations), and some linters take most of a minute on large files.
 Formatting between lint runs does not count.
 When the budget runs out, the linter's whole process group gets TERM, then
 KILL 2 seconds later, including a helper that outlived the linter, so it can
-remove lock and temp files and nothing it started outlives the hook;
-directories not yet linted are skipped.
+remove lock and temp files first; directories not yet linted are skipped.
+A helper that moved itself into a new session or process group is not
+reached.
 The agent is told lint was stopped and that the commit gate still lints the
 files, and the audit record lists
 .B lint

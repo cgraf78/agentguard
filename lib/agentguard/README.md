@@ -164,7 +164,7 @@ their JSON payload, so their richer session-state precedence remains in
   as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
   which the linter's process group is stopped and the agent is told lint was
-  skipped).
+  stopped).
   Commit readiness belongs in native VCS hooks so human and agent workflows
   share one path; edit-time lint only reports earlier, and also covers files
   that no commit checks.

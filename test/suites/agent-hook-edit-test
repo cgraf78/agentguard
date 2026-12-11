@@ -974,13 +974,34 @@ _assert_eq "post-edit config: multi-file edit lints every file in one batch" \
 
 echo "=== post-edit: lint time budget ==="
 
-# Prints "alive" for each recorded linter helper pid still running, so an
-# empty result means no linter process outlived the budget.
+# Succeeds while pid $1 runs. A killed helper is reparented, and until its
+# new parent reaps it (a container's PID 1 may never) it is a zombie, which
+# `kill -0` still finds, so zombies count as gone.
+_lint_pid_running() {
+  local stat state
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/stat" ]; then
+    read -r stat <"/proc/$1/stat" 2>/dev/null || return 1
+    state=${stat##*) }
+    state=${state%% *}
+  else
+    state=$(ps -o stat= -p "$1" 2>/dev/null)
+  fi
+  case "$state" in
+    Z*) return 1 ;;
+  esac
+  return 0
+}
+# Prints "alive" for each recorded linter helper pid still running after a
+# short settle (a KILL is delivered asynchronously), so an empty result means
+# no linter process outlived the budget.
 _lint_helpers_alive() {
-  local pid
+  local pid deadline=$((SECONDS + 3))
   [ -f "$config_log.helpers" ] || return 0
   while IFS= read -r pid; do
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "alive $pid"
+    [ -n "$pid" ] || continue
+    while _lint_pid_running "$pid" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    _lint_pid_running "$pid" && echo "alive $pid"
   done <"$config_log.helpers"
 }
 # The post-edit audit record of the last _post_edit_config call: each call
@@ -1117,6 +1138,31 @@ if [ -d /proc/self ]; then
     agent-hook-pos* | bash) _pass "lint budget: 0 runs sley right under the hook ($lint_parent)" ;;
     *) _fail "lint budget: 0 should run sley right under the hook, parent was '$lint_parent'" ;;
   esac
+fi
+
+# A signal to the hook's whole process group during lint reaches the lint
+# subshell but not the linter, which the guard keeps in its own group: the
+# subshell forwards it and still reaps, so a TERM-ignoring helper cannot keep
+# the hook alive. setsid gives the hook a group of its own to signal.
+if command -v setsid >/dev/null 2>&1; then
+  printf 'ORPHAN\n' >"$config_dir/grouped.py"
+  rm -f "$config_log.helpers"
+  printf '%s' "{\"tool_input\":{\"file_path\":\"$config_dir/grouped.py\"}}" >"$config_dir/grouped.in"
+  HOME="$config_home" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=claude \
+    TMPDIR="$TEST_TMPDIR" CODEX_THREAD_ID="" SLEY_HOOK_LOG="$config_log" \
+    AGENTGUARD_POST_EDIT_LINT_TIMEOUT=20 \
+    setsid "$config_home/.local/bin/agent-hook-post-edit" <"$config_dir/grouped.in" >/dev/null 2>&1 &
+  group_pid=$!
+  group_deadline=$((SECONDS + 20))
+  while ! [ -s "$config_log.helpers" ] && [ "$SECONDS" -lt "$group_deadline" ]; do sleep 0.05; done
+  group_start=$(_now_ms)
+  # setsid without a fork keeps the pid, so the hook leads its own group.
+  kill -TERM -- "-$group_pid" 2>/dev/null
+  wait "$group_pid" 2>/dev/null || true
+  group_elapsed=$(($(_now_ms) - group_start))
+  _assert_eq "group signal: the hook does not wait for a surviving helper" "true" \
+    "$([ "$group_elapsed" -lt 8000 ] && echo true || echo "false (${group_elapsed}ms)")"
+  _assert_eq "group signal: the helper is killed" "" "$(_lint_helpers_alive)"
 fi
 
 # A host signal (the 60 s hook timeout) reaches the hook while it waits on a

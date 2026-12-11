@@ -49,9 +49,11 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 # END GENERATED LAUNCHER BOOTSTRAP
 
 # The host stops this hook at its 60 s timeout with a signal; record that as
-# `killed` instead of `ok`. Format and lint below wait on their children with
-# an interruptible `wait` or under the lint budget, so the trap is not held
-# up for long (see _hook_trap_signals).
+# `killed` instead of `ok`. Bash runs the trap only once the current
+# foreground command returns: formatting is waited on with an interruptible
+# `wait`, so a signal then ends the hook at once, but during lint the hook
+# exits when lint does, at most the rest of the lint budget plus the 2 s
+# grace later (see _hook_trap_signals).
 _hook_trap_signals
 
 _hook_parse_edit_files
@@ -90,7 +92,9 @@ _post_edit_format_dir() {
         sley hook format-file "$fp" >/dev/null 2>&1 || true
       done <<<"$files"
     fi
-  ) &
+  ) >/dev/null 2>&1 &
+  # The redirect keeps the job off the host's pipes: a hook that a signal
+  # ends mid-format closes its output at once, not when the formatter does.
   wait "$!"
 }
 
@@ -140,9 +144,23 @@ _post_edit_lint_dir() {
     SLEY_CALLER="$caller" NO_COLOR=1 "${guard[@]}" sley hook lint --stdin <<<"$files" 2>&1 &
     guard_pid=$!
     guard_status=0
-    wait "$guard_pid" || guard_status=$?
+    # A signal to the hook's process group reaches this subshell but not the
+    # linter, which the guard keeps in its own group: forward it to the
+    # guard, which stops the linter's group, keep waiting, and reap as after
+    # a timeout. Without the trap the signal would kill this reaper and
+    # leave a surviving helper holding the lint output.
+    forwarded=''
+    trap 'forwarded=1; kill -TERM "$guard_pid" 2>/dev/null' TERM HUP INT
+    while :; do
+      guard_status=0
+      wait "$guard_pid" || guard_status=$?
+      # A forwarded signal interrupts wait (status above 128) while the
+      # guard still runs; wait again until it has exited.
+      kill -0 "$guard_pid" 2>/dev/null || break
+    done
     case "$guard_status" in
       124 | 137) _post_edit_lint_reap "$guard_pid" ;;
+      *) [ -z "$forwarded" ] || _post_edit_lint_reap "$guard_pid" ;;
     esac
     exit "$guard_status"
   ) || status=$?
