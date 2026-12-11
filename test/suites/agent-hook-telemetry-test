@@ -130,7 +130,7 @@ _assert_eq "large payload: output length preserved" "300000" \
 # must come back byte for byte; a failure lists the offsets that did not.
 _utf8_roundtrip_case() {
   local char="$1" width="$2" boundary="$3" shift_by run pad content rec_file bad=''
-  _utf8_run run "$char" $((boundary + 64))
+  _utf8_run run "$char" "$width" $((boundary + 64))
   for ((shift_by = 0; shift_by < width; shift_by++)); do
     printf -v pad '%*s' "$shift_by" ''
     content="${pad// /a}$run"
@@ -145,11 +145,13 @@ _utf8_roundtrip_case() {
   done
   _assert_eq "utf-8: $width-byte characters across byte $boundary round-trip" "" "$bad"
 }
-# Store in the variable named by $1 a run of character $2 at least $3 bytes
-# long. Built bytewise: in a UTF-8 locale the replacement is quadratic.
+# Store in the variable named by $1 a run of character $2 ($3 bytes wide) at
+# least $4 bytes long. The width is passed in because Android's libc treats
+# even the C locale as UTF-8, so ${#2} counts characters there. Built in the C
+# locale elsewhere: in a UTF-8 locale the replacement is quadratic.
 _utf8_run() {
   local LC_ALL=C run
-  printf -v run '%*s' "$(($3 / ${#2} + 1))" ''
+  printf -v run '%*s' "$(($4 / $3 + 1))" ''
   printf -v "$1" '%s' "${run// /$2}"
 }
 UTF8_2=$(printf '\303\251')         # U+00E9

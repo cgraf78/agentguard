@@ -75,14 +75,17 @@ if [ -n "${HM_FILL:-}" ]; then
     prev=$arg
   done
   count=$budget pad=''
-  LC_ALL=C
-  if [ "${#HM_FILL}" = 2 ] || { [ "$json" = 1 ] && [ "$HM_FILL" = '"' ]; }; then
+  # Bytes, counted by wc: Android's libc treats even the C locale as UTF-8,
+  # so ${#HM_FILL} would count one character there.
+  width=$(printf '%s' "$HM_FILL" | wc -c)
+  width=${width//[!0-9]/}
+  if [ "$width" = 2 ] || { [ "$json" = 1 ] && [ "$HM_FILL" = '"' ]; }; then
     # Each quote escapes to two bytes, and a two-byte UTF-8 character is two
     # bytes either way; an odd budget gets one plain byte.
     count=$((budget / 2))
     [ $((budget % 2)) = 0 ] || pad=m
   fi
-  if [ "${#HM_FILL}" = 2 ]; then
+  if [ "$width" = 2 ]; then
     printf -v body '%*s' "$count" ''
     body=${body// /$HM_FILL}$pad
   else
