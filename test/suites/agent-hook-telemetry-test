@@ -167,8 +167,8 @@ _utf8_roundtrip_case "$UTF8_4" 4 4096
 _utf8_roundtrip_case "$UTF8_4" 4 8192
 _utf8_roundtrip_case "$UTF8_4" 4 65536
 
-# Invalid UTF-8 still yields a record: each invalid byte becomes U+FFFD, as
-# jq always did, and the text around it stays intact.
+# Invalid UTF-8 still yields a record: invalid sequences become U+FFFD, as
+# jq always did, and the text around them stays intact.
 _fresh_root
 printf -v pad '%*s' 4090 ''
 invalid_content="${pad// /a}"$'\xff\xfe'"${pad// /b}"$'\xff'

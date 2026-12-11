@@ -145,7 +145,7 @@ their JSON payload, so their richer session-state precedence remains in
   executed entry points exit with status 2 rather than continuing
   unguarded when no compatible Bash is available or a fixed inspection or
   scrub tool fails.
-- `jq` for hook payload parsing and JSON responses.
+- `jq` 1.6 or newer for hook payload parsing and JSON responses.
 - `cgraf78/sley` is a hard runtime dependency for hooks that format files.
   `agent-hook-post-edit` invokes the PATH-visible `sley hook format --stdin`
   batch CLI (falling back to `sley hook format-file` per file on older
