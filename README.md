@@ -253,9 +253,11 @@ agentguard-telemetry show <key> --json | jq ...
 register for every event and tool; the other hooks add decision records.
 Set `AGENTGUARD_TELEMETRY=0` to disable recording. The store is bounded:
 tool output, tool input, and prompt strings longer than 64 KiB keep their
-head and tail, records older than 90 days are deleted, and the oldest
-records go first once the store passes 2 GiB (`AGENTGUARD_TELEMETRY_MAX_MB`)
-or, for records older than a day, while the disk runs short of free space.
+head and tail, event records older than 90 days and hook (decision) records
+older than 30 days are deleted, and the oldest records go first once the
+store passes 8 GiB (`AGENTGUARD_TELEMETRY_MAX_MB`; hook records keep a 25%
+share) or, for records older than a day, while the disk runs short of free
+space.
 `agentguard-telemetry du` shows disk use. Location, schema, retention and
 size limits, runtime coverage, and audit recipes are in
 [`docs/telemetry.md`](docs/telemetry.md).

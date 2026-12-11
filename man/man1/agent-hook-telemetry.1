@@ -92,14 +92,19 @@ its first 4096 characters) a turn end
 .RB ( Stop ),
 and the due file says a pass is due, a background maintenance pass (at most
 once an hour, at low priority, under a lock) removes stale temp files and
-deletes records older
-than
+deletes event records older than
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
+and hook records older than
+.B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
 days, then the oldest records while the store exceeds
 .BR AGENTGUARD_TELEMETRY_MAX_MB ,
 then records older than a day while its filesystem has less free space than
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
-(keep-free stops at half the cap). Records younger than 10 minutes are never
+(keep-free stops at half the cap or 1 GiB, whichever is smaller, and at
+1 GiB with the cap off). Both
+delete hook records beyond their
+.B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
+share first, then events, then the rest. Records younger than 10 minutes are never
 deleted. The first pass on a store above the cap deletes its oldest records
 until it fits. The due check uses shell builtins only, so a trigger that is
 not due starts no process.
@@ -241,12 +246,20 @@ handling still run.
 Absolute path of the telemetry root; relative values are ignored.
 .TP
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
-Retention window in days (default 90); records older than this are deleted
-even inside an active session. 0 keeps records of any age.
+Event-record retention in days (default 90); events older than this are
+deleted even inside an active session. 0 keeps events of any age.
+.TP
+.B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
+Hook-record retention in days (default 30); 0 keeps them.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_MB
-Size cap for the store in MiB of disk use (default 2048); above it the
-oldest records are deleted first. 0 turns the cap off.
+Size cap for the store in MiB of disk use (default 8192); above it the
+oldest records are deleted first, in tier order. 0 turns the cap off.
+.TP
+.B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
+Hook records' share of the size cap (default 25): beyond it they are deleted
+first, within it only after every event. 0 puts every hook record ahead
+of events; values above 100 mean 25.
 .TP
 .B AGENTGUARD_TELEMETRY_AUTO_MAINTAIN
 Set to 0, false, no, or off to stop hooks from starting background
@@ -255,9 +268,10 @@ maintenance passes (default 1).
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 Percentage of the filesystem to keep free, and never less than 1 GiB
 (default 5); while less is free, records older than a day are deleted,
-oldest first, but never below half of
+oldest first in tier order, but never below half of
 .B AGENTGUARD_TELEMETRY_MAX_MB
-(1 GiB with the cap off). Skipped when df fails or reports a zero size. 0
+or 1 GiB, whichever is smaller (1 GiB with the cap off). Skipped when df
+fails or reports a zero size. 0
 turns it off; values above 50 mean 5.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_FIELD_KB

@@ -70,16 +70,23 @@ Commands:
                           SESSION `all` covers every session.
   path [SESSION]          Print a session's record directory.
   du                      Show on-disk usage per agent against the size cap.
-  prune [--days N]        Delete records older than N days (default:
-                          AGENTGUARD_TELEMETRY_RETENTION_DAYS or 90), then
-                          the oldest records until the store fits
-                          AGENTGUARD_TELEMETRY_MAX_MB (default 2048) and
-                          the filesystem keeps AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
-                          (default 5, at least 1 GiB) free; keep-free only
-                          takes records older than a day and stops at half
-                          the cap (1 GiB with the cap off). Records younger
-                          than 10 minutes are never deleted; temp files
-                          older than a day are removed.
+  prune [--days N] [--hook-days N]
+                          Delete events older than N days (default:
+                          AGENTGUARD_TELEMETRY_RETENTION_DAYS or 90) and hook
+                          records older than --hook-days (default:
+                          AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS or 30),
+                          then the oldest records until the store fits
+                          AGENTGUARD_TELEMETRY_MAX_MB (default 8192) and the
+                          filesystem keeps AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
+                          (default 5, at least 1 GiB) free. Hook records over
+                          their AGENTGUARD_TELEMETRY_HOOK_MAX_PCT share of the
+                          cap (default 25) go first, then events, then the
+                          rest. Keep-free only takes records older than a day
+                          and never shrinks the store below half the cap or
+                          1 GiB, whichever is smaller (1 GiB with the cap
+                          off).
+                          Records younger than 10 minutes are never deleted;
+                          temp files older than a day are removed.
 
 SESSION may be:
   (omitted) | latest      the most recently active session
@@ -486,12 +493,23 @@ _telemetry_cmd_prune() {
         days=$((10#$2))
         shift 2
         ;;
+      --hook-days)
+        [ $# -ge 2 ] || _telemetry_die "--hook-days needs a value" 2
+        case "$2" in '' | *[!0-9]* | ????????????????*) _telemetry_die "--hook-days must be a number of at most 15 digits" 2 ;; esac
+        # The pass reads the hook window from the environment knob.
+        AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS=$((10#$2))
+        export AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
+        shift 2
+        ;;
       *) _telemetry_die "unknown prune option: $1" 2 ;;
     esac
   done
+  local hook_days
+  _agentguard_telemetry_hook_retention_days hook_days
   # The size cap still applies: "keep forever" needs MAX_MB=0 as well.
-  [ "$days" -ne 0 ] || echo "retention is 0; no records pruned by age"
-  local status=0 rc summary cap_n cap_kb kf_n kf_kb before found='' shown
+  [ "$days" -ne 0 ] || echo "event retention is 0; no events pruned by age"
+  [ "$hook_days" -ne 0 ] || echo "hook-record retention is 0; no hook records pruned by age"
+  local status=0 rc summary cap_n cap_kb kf_n kf_kb before cap_h kf_h found='' shown
   while IFS= read -r root; do
     [ -d "$root/sessions" ] || [ -L "$root/sessions" ] || continue
     found=1
@@ -516,15 +534,16 @@ _telemetry_cmd_prune() {
         continue
         ;;
     esac
-    read -r cap_n cap_kb kf_n kf_kb before <<<"$summary"
-    [ "$days" -eq 0 ] || printf '%s: pruned records older than %s days\n' "$shown" "$days"
+    read -r cap_n cap_kb kf_n kf_kb before cap_h kf_h <<<"$summary"
+    [ "$days" -eq 0 ] || printf '%s: pruned events older than %s days\n' "$shown" "$days"
+    [ "$hook_days" -eq 0 ] || printf '%s: pruned hook records older than %s days\n' "$shown" "$hook_days"
     if [ "${cap_n:-0}" -gt 0 ]; then
-      printf '%s: size cap deleted the %s oldest records (%s of %s)\n' \
-        "$shown" "$cap_n" "$(_telemetry_human_kb "$cap_kb")" "$(_telemetry_human_kb "$before")"
+      printf '%s: size cap deleted the %s oldest records, %s of them hook records (%s of %s)\n' \
+        "$shown" "$cap_n" "${cap_h:-0}" "$(_telemetry_human_kb "$cap_kb")" "$(_telemetry_human_kb "$before")"
     fi
     if [ "${kf_n:-0}" -gt 0 ]; then
-      printf '%s: keep-free deleted %s more records older than a day (%s) for disk space\n' \
-        "$shown" "$kf_n" "$(_telemetry_human_kb "$kf_kb")"
+      printf '%s: keep-free deleted %s more records older than a day, %s of them hook records (%s) for disk space\n' \
+        "$shown" "$kf_n" "${kf_h:-0}" "$(_telemetry_human_kb "$kf_kb")"
     fi
   done < <(_agentguard_telemetry_roots)
   [ -n "$found" ] || printf 'no telemetry store under: %s; nothing to prune\n' \
@@ -547,7 +566,7 @@ _telemetry_cmd_du() {
   [ $# -eq 0 ] || _telemetry_die "du takes no arguments" 2
   local root max_mb found='' total avail kb dir sum cap keep need
   local -a agents
-  _agentguard_telemetry_knob max_mb AGENTGUARD_TELEMETRY_MAX_MB 2048
+  _agentguard_telemetry_max_mb max_mb
   cap='no size cap'
   [ "$max_mb" -eq 0 ] || cap="cap $(_telemetry_human_kb $((max_mb * 1024)))"
   while IFS= read -r root; do

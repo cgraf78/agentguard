@@ -1,10 +1,12 @@
 # shellcheck shell=bash
 # telemetry-store.sh — keep the AgentGuard telemetry store bounded.
 #
-# Retention (records older than AGENTGUARD_TELEMETRY_RETENTION_DAYS), the size
-# cap (AGENTGUARD_TELEMETRY_MAX_MB, oldest records first), and the keep-free
-# target (AGENTGUARD_TELEMETRY_KEEP_FREE_PCT of the filesystem, at least
-# 1 GiB). See docs/telemetry.md.
+# Retention per kind (events older than AGENTGUARD_TELEMETRY_RETENTION_DAYS,
+# hook records older than AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS), the size
+# cap (AGENTGUARD_TELEMETRY_MAX_MB, oldest records first in tier order, with
+# hook records keeping AGENTGUARD_TELEMETRY_HOOK_MAX_PCT of it), and the
+# keep-free target (AGENTGUARD_TELEMETRY_KEEP_FREE_PCT of the filesystem, at
+# least 1 GiB). See docs/telemetry.md.
 #
 # Only the read-side CLI and agent-hook-telemetry's background maintenance
 # job source this file. It is kept apart from telemetry.sh because every hook
@@ -41,30 +43,68 @@ _AGENTGUARD_TELEMETRY_SPOOL_AGE_S=600
 # something else filled must cost old history, never the sessions in use.
 _AGENTGUARD_TELEMETRY_KEEP_FREE_AGE_S=86400
 
-# Delete records older than $2 days under root $1: whole session directories
-# idle that long, then old records inside sessions that are still active.
-# A session directory's mtime advances whenever a record is renamed into it,
-# so it tracks the session's most recent hook; a long session never goes idle,
-# which is why records also age out one by one.
+# Delete old records under root $1, each kind on its own window: events
+# (agent-hook-telemetry's payload records) older than $2 days, hook records
+# (decisions, timings) older than AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS.
+# A window of 0 keeps that kind. Records age out one by one, because a long
+# session never goes idle; whole session directories go once idle past both
+# windows (a directory's mtime advances whenever a record is renamed in).
 _agentguard_telemetry_prune() {
-  local root="$1" days="$2"
+  local root="$1" days="$2" hook_days dir_days
   case "$days" in
     '' | *[!0-9]*) return 1 ;;
   esac
-  [ "$days" -gt 0 ] || return 0
+  _agentguard_telemetry_hook_retention_days hook_days
+  [ "$days" -gt 0 ] || [ "$hook_days" -gt 0 ] || return 0
   _agentguard_telemetry_store_ok "$root" || return 1
-  find "$root/sessions" -mindepth 2 -maxdepth 2 -type d -mtime "+$days" \
-    -exec rm -rf {} + 2>/dev/null
-  # Any file type at record depth ages out, including the temp file of a
-  # writer killed mid-record. Session directories this empties are left for
-  # the directory pass above: removing one could race a writer that just
-  # created it for a resumed session.
-  find "$root/sessions" -mindepth 3 -maxdepth 3 -type f -mtime "+$days" \
-    -exec rm -f {} + 2>/dev/null
-  # Agent directories this empties are left to _agentguard_telemetry_sweep,
-  # which waits until they are idle: the writer creates an agent directory
-  # and its first session directory in two steps, and removing a brand-new
-  # one between them would drop that agent's first record.
+  if [ "$days" -gt 0 ] && [ "$hook_days" -gt 0 ]; then
+    dir_days=$days
+    [ "$hook_days" -le "$dir_days" ] || dir_days=$hook_days
+    find "$root/sessions" -mindepth 2 -maxdepth 2 -type d -mtime "+$dir_days" \
+      -exec rm -rf {} + 2>/dev/null
+    # Other files at record depth (not records, not temp files, which the
+    # sweep handles) age out with the longer window.
+    find "$root/sessions" -mindepth 3 -maxdepth 3 -type f ! -name '[0-9]*.json' \
+      ! -name '.*' -mtime "+$dir_days" -exec rm -f {} + 2>/dev/null
+  fi
+  # Session directories this empties are left for the directory pass and
+  # the sweep: removing one could race a writer that just created it for a
+  # resumed session, and an agent directory is created in a separate step
+  # from its first session directory.
+  [ "$days" -eq 0 ] || _agentguard_telemetry_prune_kind "$root" event "$days"
+  [ "$hook_days" -eq 0 ] || _agentguard_telemetry_prune_kind "$root" hook "$hook_days"
+  return 0
+}
+
+# Store the hook-record retention window (days; 0 keeps them) into the
+# variable named by $1. Invalid values fall back to the default, 30.
+_agentguard_telemetry_hook_retention_days() {
+  _agentguard_telemetry_knob "$1" AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS 30
+}
+
+# awk function kind(path): "event" for a record agent-hook-telemetry wrote
+# (`<stamp>-<pid>-telemetry.json`), "hook" for any other record. The single
+# definition of a record's kind, shared by retention and the size cap; a
+# filename pattern for `find` cannot express it (a hook named
+# `agent-hook-x-telemetry` would match `*-telemetry.json`).
+# shellcheck disable=SC2016 # awk code, not shell expansions.
+_AGENTGUARD_TELEMETRY_KIND_AWK='
+  function kind(p,    n, part) {
+    n = split(p, part, "/")
+    return (part[n] ~ /^[0-9]+-[0-9]+-telemetry\.json$/) ? "event" : "hook"
+  }'
+
+# Delete records of kind $2 ("event" or "hook") under root $1 whose files are
+# older than $3 days. Names with a newline, which would split the
+# line-separated list, are skipped, and only paths under the sessions
+# directory reach rm. (Matching any control character instead costs a
+# locale-aware test per file, several times the rest of the walk.)
+_agentguard_telemetry_prune_kind() {
+  find "$1/sessions" -mindepth 3 -maxdepth 3 -type f -name '[0-9]*.json' \
+    ! -name $'*\n*' -mtime "+$3" 2>/dev/null |
+    prefix="$1/sessions/" LC_ALL=C awk -v want="$2" "$_AGENTGUARD_TELEMETRY_KIND_AWK"'
+      substr($0, 1, length(ENVIRON["prefix"])) == ENVIRON["prefix"] && kind($0) == want' |
+    tr '\n' '\0' | xargs -0 rm -f -- 2>/dev/null
   return 0
 }
 
@@ -156,17 +196,19 @@ _agentguard_telemetry_space() {
 # files on a filesystem with 4 KiB blocks use far more disk than their bytes,
 # and disk is what both limits protect.
 #
-# Keep-free stops at a store floor (half the size cap, or 1 GiB with the cap
-# off): when something else fills the disk, deleting the whole audit trail
-# would barely help, and on a filesystem whose deletes do not raise free
-# space (snapshots) every hourly pass would delete more until nothing is
-# left. The size cap itself has no floor.
+# Keep-free stops at a store floor (half the size cap, but never more than
+# 1 GiB, and 1 GiB with the cap off): when something else fills the disk,
+# deleting the whole audit trail would barely help, and on a filesystem whose
+# deletes do not raise free space (snapshots) every hourly pass would delete
+# more until nothing is left. The 1 GiB ceiling keeps a large cap from
+# turning the floor into gigabytes a small, full disk cannot spare. The size
+# cap itself has no floor.
 _agentguard_telemetry_budget() {
   local _bu_max_mb _bu_pct _bu_usage _bu_total _bu_avail _bu_free _bu_short _bu_floor
   printf -v "$1" '%s' 0
   printf -v "$2" '%s' 0
   printf -v "$3" '%s' 0
-  _agentguard_telemetry_knob _bu_max_mb AGENTGUARD_TELEMETRY_MAX_MB 2048
+  _agentguard_telemetry_max_mb _bu_max_mb
   _agentguard_telemetry_knob _bu_pct AGENTGUARD_TELEMETRY_KEEP_FREE_PCT 5
   # Both limits off: skip the tree walk entirely.
   [ "$_bu_max_mb" -gt 0 ] || [ "$_bu_pct" -gt 0 ] || return 0
@@ -181,62 +223,140 @@ _agentguard_telemetry_budget() {
     [ "$_bu_free" -gt 0 ] && [ "$_bu_avail" -lt "$_bu_free" ]; then
     _bu_short=$((_bu_free - _bu_avail))
     _bu_floor=$((_bu_max_mb * 512))
-    [ "$_bu_max_mb" -gt 0 ] || _bu_floor=$_AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB
+    if [ "$_bu_max_mb" -eq 0 ] || [ "$_bu_floor" -gt "$_AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB" ]; then
+      _bu_floor=$_AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB
+    fi
     [ $((_bu_usage - _bu_short)) -ge "$_bu_floor" ] || _bu_short=$((_bu_usage - _bu_floor))
     [ "$_bu_short" -le 0 ] || printf -v "$2" '%s' "$_bu_short"
   fi
 }
 
-# Enforce the size cap and keep-free on root $1, oldest records first across
-# every session. Prints "<cap-records> <cap-KiB> <keep-free-records>
-# <keep-free-KiB> <KiB-before>".
+# Store the size cap in MiB (default 8192; 0 = no cap) into the variable
+# named by $1.
+_agentguard_telemetry_max_mb() {
+  _agentguard_telemetry_knob "$1" AGENTGUARD_TELEMETRY_MAX_MB 8192
+}
+
+# Free $2 KiB under root $1 from records stamped at or before $3
+# (microseconds), in tier order:
+#   1. hook records above their share of the cap, oldest first;
+#   2. events, oldest first;
+#   3. hook records within their share, oldest first.
+# Hook records thus keep their share however many events arrive, and a
+# flood of hook records cannot push events out beyond it. $4 is the share
+# in KiB, or -1 for no share (cap off): every hook record is then tier 3.
+# Prints "<hook-records> <event-records> <KiB>".
+#
+# One walk does it all. The first awk measures every record (the hook
+# records' usage counts toward the share whatever their age) and passes
+# on those old enough to delete; sort reads all of its input before writing
+# any, so the totals the first awk prints last reach the second awk first,
+# on a line with an empty sort key. From them the second awk works out how
+# much each kind gives up (tier 1 plus tier 3 are simply the oldest hook
+# records) and picks oldest first per kind, overshooting by at most one
+# record each, as any oldest-first deletion by size does.
 #
 # Age comes from the record filename's fixed-width microsecond stamp, the
-# record's own time even if a copy reset file mtimes. The size cap may take
-# any record older than the spool age; keep-free only records older than a
-# day. The walk stops at the first record neither may take, which also ends
-# it when only non-record files keep du above the cap. Temp files of
-# in-flight writers start with a dot and never match. Names with control
-# characters are skipped, and only paths under the sessions directory reach
-# rm, so a crafted name cannot split into a path elsewhere. The candidate
-# list streams straight into rm (a full disk is when this runs), and the
-# counts come back on stderr.
-_agentguard_telemetry_cap() {
-  local root="$1" cap kf usage cap_now result
-  _agentguard_telemetry_store_ok "$root" || return 1
-  _agentguard_telemetry_budget cap kf usage "$root"
-  if [ "$cap" -le 0 ] && [ "$kf" -le 0 ]; then
-    printf '0 0 0 0 %s\n' "$usage"
-    return 0
-  fi
-  _agentguard_telemetry_now_us cap_now
+# record's own time even if a copy reset file mtimes. Temp files of in-flight
+# writers start with a dot and never match. Names with a tab or newline,
+# which would split the tab- and line-separated streams, are skipped, and
+# only paths under the sessions directory reach rm, so a crafted name cannot
+# split into a path elsewhere. The candidate list streams straight into rm
+# (a full disk is when this runs), and the counts come back on stderr.
+_agentguard_telemetry_free_tiers() {
+  local result
   result=$(
     {
-      find "$root/sessions" -mindepth 3 -maxdepth 3 -type f -name '[0-9]*.json' \
-        ! -name '*[[:cntrl:]]*' -print0 2>/dev/null |
+      find "$1/sessions" -mindepth 3 -maxdepth 3 -type f -name '[0-9]*.json' \
+        ! -name $'*\n*' ! -name $'*\t*' -print0 2>/dev/null |
         _agentguard_telemetry_stat blocks 2>/dev/null |
-        awk -F '\t' '{
-          n = split($3, part, "/"); stamp = part[n]; sub(/-.*/, "", stamp)
-          printf "%s\t%d\t%s\n", stamp, int(($1 * $2 + 1023) / 1024), $3
-        }' |
-        LC_ALL=C sort -t $'\t' -k1,1 2>/dev/null |
-        prefix="$root/sessions/" awk -F '\t' -v cap="$cap" -v kf="$kf" \
-          -v spool=$((cap_now - _AGENTGUARD_TELEMETRY_SPOOL_AGE_S * 1000000)) \
-          -v old=$((cap_now - _AGENTGUARD_TELEMETRY_KEEP_FREE_AGE_S * 1000000)) '
+        prefix="$1/sessions/" LC_ALL=C awk -F '\t' -v cutoff="$3" \
+          "$_AGENTGUARD_TELEMETRY_KIND_AWK"'
           # ENVIRON, not -v: awk would expand backslashes in the path.
           substr($3, 1, length(ENVIRON["prefix"])) != ENVIRON["prefix"] { next }
           {
-            if (freed < cap && $1 + 0 <= spool) { nc++; fc += $2 }
-            else if (freed < kf && $1 + 0 <= old) { nk++; fk += $2 }
-            else exit
-            print $3
-            freed += $2
+            k = kind($3); kb = int(($1 * $2 + 1023) / 1024)
+            if (k == "hook") hook_kb += kb
+            n = split($3, part, "/"); stamp = part[n]; sub(/-.*/, "", stamp)
+            if (stamp + 0 > cutoff + 0) next
+            old[k] += kb
+            printf "%s\t%s\t%d\t%s\n", stamp, k, kb, $3
           }
-          END { printf "%d %d %d %d\n", nc, fc, nk, fk > "/dev/stderr" }' |
+          END { printf "\t\t%d\t%d\t%d\n", hook_kb, old["hook"], old["event"] }' |
+        LC_ALL=C sort -t $'\t' -k1,1 2>/dev/null |
+        LC_ALL=C awk -F '\t' -v need="$2" -v share="$4" '
+          # Every value is forced to a number: busybox awk passes a field
+          # through a function as a string, and comparing a number with a
+          # string compares text ("256" < "1536" is false).
+          function min(a, b) { a += 0; b += 0; return a < b ? a : b }
+          NR == 1 {
+            # Totals: $3 hook usage, $4 old hook records, $5 old events.
+            need += 0; share += 0; used = $3 + 0; old_h = $4 + 0; old_e = $5 + 0
+            t1 = 0
+            if (share >= 0 && used > share) t1 = min(min(used - share, need), old_h)
+            t2 = min(need - t1, old_e)
+            hook_need = t1 + min(need - t1 - t2, old_h - t1)
+            event_need = t2
+            next
+          }
+          $2 == "hook" && hook_freed < hook_need {
+            print $4; hook_freed += $3; hooks++
+          }
+          $2 == "event" && event_freed < event_need {
+            print $4; event_freed += $3; events++
+          }
+          END { printf "%d %d %d\n", hooks, events, hook_freed + event_freed > "/dev/stderr" }' |
         tr '\n' '\0' | xargs -0 rm -f -- 2>/dev/null
     } 2>&1
   )
-  printf '%s %s\n' "${result:-0 0 0 0}" "$usage"
+  case "$result" in
+    *[!0-9\ ]* | ' '* | *' ' | *'  '* | *' '*' '*' '*) result='0 0 0' ;;
+    *' '*' '*) ;;
+    *) result='0 0 0' ;;
+  esac
+  printf '%s\n' "$result"
+}
+
+# Enforce the size cap and keep-free on root $1. Prints "<cap-records>
+# <cap-KiB> <keep-free-records> <keep-free-KiB> <KiB-before>
+# <cap-hook-records> <keep-free-hook-records>".
+#
+# The size cap may take any record older than the spool age; keep-free then
+# frees what is still missing from its target, from records older than a
+# day. Both follow the tier order of _agentguard_telemetry_free_tiers, with
+# AGENTGUARD_TELEMETRY_HOOK_MAX_PCT of the cap as the hook records' share.
+# Each tier stops when nothing it may take is left, which also ends the pass
+# when only non-record files keep du above the cap. The counts are split
+# with parameter expansion, not a here-string, which bash before 5.1 writes
+# to a temp file: that fails on the full disk keep-free exists for.
+_agentguard_telemetry_cap() {
+  local root="$1" cap kf usage cap_now max_mb pct share=-1 r
+  local cap_h=0 cap_e=0 cap_kb=0 kf_h=0 kf_e=0 kf_kb=0
+  _agentguard_telemetry_store_ok "$root" || return 1
+  _agentguard_telemetry_budget cap kf usage "$root"
+  if [ "$cap" -le 0 ] && [ "$kf" -le 0 ]; then
+    printf '0 0 0 0 %s 0 0\n' "$usage"
+    return 0
+  fi
+  _agentguard_telemetry_now_us cap_now
+  _agentguard_telemetry_max_mb max_mb
+  _agentguard_telemetry_knob pct AGENTGUARD_TELEMETRY_HOOK_MAX_PCT 25
+  [ "$pct" -le 100 ] || pct=25
+  [ "$max_mb" -eq 0 ] || share=$((max_mb * 1024 * pct / 100))
+  if [ "$cap" -gt 0 ]; then
+    r=$(_agentguard_telemetry_free_tiers "$root" "$cap" \
+      $((cap_now - _AGENTGUARD_TELEMETRY_SPOOL_AGE_S * 1000000)) "$share")
+    cap_h=${r%% *} r=${r#* }
+    cap_e=${r%% *} cap_kb=${r#* }
+  fi
+  if [ $((kf - cap_kb)) -gt 0 ]; then
+    r=$(_agentguard_telemetry_free_tiers "$root" $((kf - cap_kb)) \
+      $((cap_now - _AGENTGUARD_TELEMETRY_KEEP_FREE_AGE_S * 1000000)) "$share")
+    kf_h=${r%% *} r=${r#* }
+    kf_e=${r%% *} kf_kb=${r#* }
+  fi
+  printf '%s %s %s %s %s %s %s\n' $((cap_h + cap_e)) "$cap_kb" \
+    $((kf_h + kf_e)) "$kf_kb" "$usage" "$cap_h" "$kf_h"
 }
 
 # Remove empty session directories under root $1 (the cap and retention
