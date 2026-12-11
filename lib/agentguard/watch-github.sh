@@ -595,10 +595,16 @@ _hook_gh_pr_target() {
 
 # Whether `gh pr merge|close` fragment $1 (its subcommand in _HOOK_GH_W_SUB)
 # would end the pull request it targets once it exits 0, judged by its
-# options alone: not `--help`, and a merge needs a merge method and neither
-# `--auto` nor `--disable-auto` (see _hook_gh_pr_ends). Sets
+# options alone. Not with `--help`. A merge needs a merge method
+# (`--merge`, `--squash`, `--rebase`) and neither `--auto` nor
+# `--disable-auto`: with auto-merge it only queues, and without a terminal
+# gh refuses a merge that names no method (`--admin` included) unless it
+# merely adds the pull request to a merge queue or finds it queued or merged
+# already. A merge method on a merge-queue branch, or a pull request already
+# in a queue, still exits 0 unmerged: a documented gap. Sets
 # _HOOK_GH_W_TARGET and _HOOK_GH_W_OPTS (_hook_gh_pr_target) for any target
-# shape, a branch or none included.
+# shape; only one naming a pull request by URL or number
+# (_hook_gh_pr_target_named) can forget it.
 _hook_gh_pr_ending() {
   _hook_gh_pr_target "$1" || return 1
   case "$_HOOK_GH_W_OPTS" in *" help "*) return 1 ;; esac
@@ -659,21 +665,6 @@ _hook_gh_same_checkout() {
   _HOOK_GH_W_SAME_CHECKOUT=1
 }
 
-# Whether `gh pr merge|close` fragment $1 (its subcommand in _HOOK_GH_W_SUB)
-# ends a pull request it names by URL or number (_HOOK_GH_W_TARGET) for sure
-# once it exits 0. Not with `--help`. A merge needs a merge method
-# (`--merge`, `--squash`, `--rebase`) and neither `--auto` nor
-# `--disable-auto`: with auto-merge it only queues, and without a terminal
-# gh refuses a merge that names no method (`--admin` included) unless it
-# merely adds the pull request to a merge queue or finds it queued or merged
-# already. A merge method on a merge-queue branch, or a pull request already
-# in a queue, still exits 0 unmerged: a documented gap. A branch or no
-# argument names no recorded pull request this can tell apart, so neither
-# counts.
-_hook_gh_pr_ends() {
-  _hook_gh_pr_ending "$1" && _hook_gh_pr_target_named
-}
-
 # Whether the target _hook_gh_pr_target last stored names a pull request
 # by URL or number (not a branch or nothing).
 _hook_gh_pr_target_named() {
@@ -728,7 +719,7 @@ _hook_gh_git_runs() {
 # _HOOK_GH_W_TARGETS (in command order, "rearm <repo> <arg>" per `gh pr
 # ready|update-branch`, "revive <repo> <arg>" per `gh pr reopen`, and
 # "forget <repo> <arg>" per `gh pr merge|close` that ends a pull request,
-# see _hook_gh_pr_ends), _HOOK_GH_W_ENDS when a forget was found, and
+# see _hook_gh_pr_ending), _HOOK_GH_W_ENDS when a forget was found, and
 # _HOOK_GH_W_STARTS when anything else was. A re-arm that a later merge or
 # close of the same pull request may end is marked
 # (_hook_gh_mark_ended_arms) for the watch pass to drop, and
@@ -831,40 +822,37 @@ _hook_gh_mark_ended_arms() {
   done
 }
 
-# Drop the marked re-arms (_hook_gh_mark_ended_arms, which only marks a
-# sure match) from _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more
-# the status proves the merge or close succeeded, so each simply goes.
-# Otherwise (a pipe or `;` hides a refused merge's failure, or the runtime
-# reports no status) one goes only when the one-shot `git pr-watch` advice
-# can replace it: `git-pr-watch` is on PATH, the command text $3 has no
-# `||` (after which the merge may never have run while the re-arm did), and
-# it names one recorded, open pull request at reconcile level $2, whose
-# label joins _HOOK_GH_W_RECONCILE_LABELS (see _hook_gh_dropped_label). Any
-# other keeps today's re-arm and reminder. Records the dropped indexes in
+# Settle the marked re-arms (_hook_gh_mark_ended_arms, which only marks a
+# sure match) in _HOOK_GH_W_TARGETS. With forget level $1 of 1 or more the
+# status proves the merge or close succeeded, so each simply goes.
+# Otherwise (a pipe, `;`, or `if` can hide a refused merge's failure, or the
+# runtime reports no status) the re-arm stays, so the Stop obligation
+# stands whatever happened, and a re-arm naming one recorded pull request at
+# reconcile level $2 also gets its label into _HOOK_GH_W_RECONCILE_LABELS
+# (see _hook_gh_reconcile_label): a one-shot `git pr-watch <url>` publishes
+# the merged result that satisfies it at once, and if the merge was refused
+# the obligation is still there. Records the dropped indexes in
 # _HOOK_GH_W_DROPPED_IDX and recomputes _HOOK_GH_W_STARTS when anything
 # went.
 _hook_gh_drop_ended_arms() {
-  local forget="$1" level="$2" text="${3:-}" i target keep=() dropped=0 advise=1
+  local forget="$1" level="$2" i target keep=() dropped=0
   _HOOK_GH_W_DROPPED_IDX=' '
   [ "${_HOOK_GH_W_ENDED_ARMS:- }" != ' ' ] || return 0
-  case "$text" in *'||'*) advise=0 ;; esac
-  command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1 || advise=0
   for ((i = 0; i < ${#_HOOK_GH_W_TARGETS[@]}; i++)); do
     target="${_HOOK_GH_W_TARGETS[i]}"
-    _HOOK_GH_W_DROP_LABEL=''
     case "$_HOOK_GH_W_ENDED_ARMS" in
       *" $i "*)
-        if [ "$forget" -ge 1 ] ||
-          { [ "$advise" = 1 ] && _hook_gh_dropped_label "${target#* }" "$level" "${target%% *}"; }; then
+        if [ "$forget" -ge 1 ]; then
           dropped=1
           _HOOK_GH_W_DROPPED_IDX="$_HOOK_GH_W_DROPPED_IDX$i "
-          if [ -n "$_HOOK_GH_W_DROP_LABEL" ]; then
-            case " $_HOOK_GH_W_RECONCILE_LABELS " in
-              *" $_HOOK_GH_W_DROP_LABEL "*) ;;
-              *) _HOOK_GH_W_RECONCILE_LABELS="$_HOOK_GH_W_RECONCILE_LABELS $_HOOK_GH_W_DROP_LABEL" ;;
-            esac
-          fi
           continue
+        fi
+        if _hook_gh_reconcile_label "${target#* }" "$level" "${target%% *}" &&
+          [ -n "$_HOOK_GH_W_RECONCILE_LABEL" ]; then
+          case " $_HOOK_GH_W_RECONCILE_LABELS " in
+            *" $_HOOK_GH_W_RECONCILE_LABEL "*) ;;
+            *) _HOOK_GH_W_RECONCILE_LABELS="$_HOOK_GH_W_RECONCILE_LABELS $_HOOK_GH_W_RECONCILE_LABEL" ;;
+          esac
         fi
         ;;
     esac
@@ -884,13 +872,13 @@ _hook_gh_drop_ended_arms() {
 # Whether target $1 ("<repo|-> <arg>") names exactly one recorded, open
 # pull request at reconcile level $2 (1: a URL, or a repository plus a
 # number; 2: also a bare number that matches one key of the session, open
-# or not, and that one open). Sets _HOOK_GH_W_DROP_LABEL to its URL label,
+# or not, and that one open). Sets _HOOK_GH_W_RECONCILE_LABEL to its URL label,
 # or empty when no check is due: the producer already reports it ended
 # after it was recorded (not for op $3 `revive`: a reopen makes that report
 # stale), or its repository runs no checks.
-_hook_gh_dropped_label() {
+_hook_gh_reconcile_label() {
   local level="$2" op="${3:-rearm}" repo arg key='' name owner count=0 open='' state base id
-  _HOOK_GH_W_DROP_LABEL=''
+  _HOOK_GH_W_RECONCILE_LABEL=''
   repo="${1%% *}"
   arg="${1#* }"
   arg="${arg#\#}"
@@ -926,7 +914,7 @@ _hook_gh_dropped_label() {
     return 0
   fi
   _hook_gh_pr_key_scope "$_HOOK_WATCH_KEY_LABEL" >/dev/null || return 1
-  _HOOK_GH_W_DROP_LABEL="$_HOOK_WATCH_KEY_LABEL"
+  _HOOK_GH_W_RECONCILE_LABEL="$_HOOK_WATCH_KEY_LABEL"
 }
 
 # Append the labels a record or re-arm printed (one per line) to
@@ -948,11 +936,10 @@ _hook_gh_add_labels() {
 # (_hook_gh_scope_unchecked) records nothing. Neither does a pull request a
 # later merge or close in the same command ended (_HOOK_GH_W_CREATE_ENDS),
 # but only when $3, the watch pass's forget level, proves that merge or
-# close succeeded, and it surely named this pull request: by its URL, or by
-# repository and number, or (at level 2, with nothing in the command that
-# could move gh to another checkout, _HOOK_GH_W_SAME_CHECKOUT) by its bare
-# number, which gh resolves in the checkout that just created it. A branch
-# or no argument never counts. An unproven end records as usual.
+# close succeeded, and it named this pull request by its URL or by
+# repository and number. A bare number, a branch, or no argument never
+# counts: the create may have targeted another repository (`-R`, `git -C`).
+# An unproven end records as usual.
 _hook_gh_record_output() {
   local line end level="${3:-0}" urls=0 ended=0
   local -a ends=()
@@ -966,12 +953,8 @@ _hook_gh_record_output() {
     line="${line%%[[:space:]]*}"
     urls=$((urls + 1))
     for end in ${ends[@]+"${ends[@]}"}; do
-      if ! _hook_gh_same_target "- $line" "$end"; then
-        # A bare number against the created URL: the same pull request
-        # only in the checkout that created it.
-        [ "$level" -ge 2 ] && [ -n "${_HOOK_GH_W_SAME_CHECKOUT:-}" ] &&
-          [ "${end%% *}" = - ] && [ "${end#* }" = "${line##*/}" ] || continue
-      fi
+      # The created URL is a key, so only a key on the other side matches.
+      _hook_gh_same_target "- $line" "$end" || continue
       ended=$((ended + 1))
       continue 2
     done
@@ -1316,7 +1299,7 @@ _hook_gh_checks_reminder() {
 # command it records created pull requests, re-arms after `gh pr
 # ready|reopen|update-branch` and pushes (a background call records nothing
 # and a pushing one re-arms all), forgets pull requests `gh pr merge|close`
-# ended (_hook_gh_pr_ends; only in a foreground call whose status the
+# ended (_hook_gh_pr_ending; only in a foreground call whose status the
 # payload proves, _hook_tool_status_known, and is that of every command in
 # it, _hook_gh_status_attributable, since a forget in error hides checks
 # nobody watches), and reminds: after a record or re-arm, every time, with
@@ -1327,7 +1310,8 @@ _hook_gh_checks_reminder() {
 # general reminder, not two. A merge/close with unknown status instead
 # recommends one-shot producer reconciliation for unambiguous recorded keys,
 # and so does a re-arm the command then merged or closed without a status
-# that proves it (_hook_gh_drop_ended_arms). A create or re-arm a proven
+# that proves it, beside its usual re-arm and reminder
+# (_hook_gh_drop_ended_arms). A create or re-arm a proven
 # merge or close ended, and checks started only in repositories without
 # checks (AGENTGUARD_PR_WATCH_UNCHECKED), get no reminder.
 # AGENTGUARD_WATCH=0 turns recording, re-arming, and forgetting
@@ -1339,7 +1323,7 @@ _hook_gh_checks_reminder() {
 # skipped as a repeat within the prompt, or found not due.
 _hook_gh_watch_pass() {
   local text="$1" output="$2" status="$3" background="$4" watch="${5:-}"
-  local hint command advice key known lead reconcile=0 forget=0 level=2
+  local hint command advice key known lead reconcile=0 forget=0 level
   _HOOK_GH_W_LABELS=''
   _HOOK_GH_W_RECONCILE_LABELS=''
   _HOOK_GH_WATCH_LABELS=''
@@ -1413,7 +1397,7 @@ _hook_gh_watch_pass() {
     case "$text ${AGENTGUARD_CMD_TRIMMED:-}" in *GH_REPO*) level=1 ;; esac
     # Re-arms the command then merged or closed; an unproven merge turns
     # them into one-shot checks where it can.
-    _hook_gh_drop_ended_arms "$forget" "$level" "$text ${AGENTGUARD_CMD_TRIMMED:-}"
+    _hook_gh_drop_ended_arms "$forget" "$level"
     # A standalone merge/close with no status needs the producer's final
     # state instead. Reuse exactly the conservative target resolver above;
     # never guess a repository from an ambiguous bare number.

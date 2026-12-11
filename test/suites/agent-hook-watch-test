@@ -580,11 +580,11 @@ for _case in \
   "gh pr ready 12 && git switch p1 && gh pr merge 12 --squash|o_r_12 x_y_12 " \
   "gh pr ready 12 && GH_REPO=x/y gh pr merge 12 --squash|o_r_12 x_y_12 " \
   "gh pr ready $URL_O_R_12 && gh pr merge 12 --squash|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash|" \
+  "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash|o_r_12 " \
   "gh pr ready https://github.com/o/r/pull/12; gh pr close 12|o_r_12 " \
-  "gh pr ready 12 -R o/r; gh pr close https://github.com/O/R/pull/12|" \
-  "gh pr reopen 12 -R o/r; gh pr close 12 -R o/r|" \
-  "gh pr ready 13; gh pr merge 13 --squash|" \
+  "gh pr ready 12 -R o/r; gh pr close https://github.com/O/R/pull/12|o_r_12 " \
+  "gh pr reopen 12 -R o/r; gh pr close 12 -R o/r|o_r_12 " \
+  "gh pr ready 13; gh pr merge 13 --squash|o_r_13 " \
   "gh pr ready 12; gh pr merge 12 --squash|o_r_12 x_y_12 " \
   "gh pr ready; gh pr merge --rebase|$_all" \
   "gh pr ready feature/x; gh pr merge feature/x -s|$_all" \
@@ -602,11 +602,28 @@ for _case in \
   _assert_eq "'$_cmd' re-arms" "${_case#*|}" "$(_ended_by "$_cmd")"
 done
 # The command that armed a block in the field: pipes and `;`, with --repo.
+# A refused merge behind `| tail` still exits 0, so the re-arm stays (the
+# Stop obligation stands), and the reminder adds a one-shot check: if the
+# merge went through, that publishes the merged result and the obligation
+# is met without a waiting watcher.
 _field_cmd="cd /tmp && gh pr ready 12 --repo o/r 2>&1 | tail -1; gh pr merge 12 --repo o/r --squash --match-head-commit abc 2>&1 | tail -2"
-_assert_eq "field shape: ready | tail; merge | tail re-arms nothing" "" "$(_ended_by "$_field_cmd")"
+_assert_eq "field shape: the re-arm stays" "o_r_12 " "$(_ended_by "$_field_cmd")"
 _ended_by "$_field_cmd" >/dev/null
+_assert_contains "field shape: says the status does not prove the merge" \
+  "does not show that its merge or close succeeded" "$(_context)"
 _assert_contains "field shape: asks for a one-shot check" \
   "git pr-watch https://github.com/o/r/pull/12" "$(_context)"
+_assert_contains "field shape: and keeps the labelled reminder" \
+  "started checks on https://github.com/o/r/pull/12" "$(_context)"
+# A repeat in the same prompt still re-arms (the one-shot advice is once
+# per prompt, the obligation is not).
+_new_sid
+_seed_key o_r_13 1000 o_r https://github.com/o/r/pull/13
+_run "$POST_BASH" claude "$(_payload "gh pr update-branch 13 -R o/r | cat; gh pr merge 13 -R o/r --squash")"
+_seed_key o_r_13 1000 o_r https://github.com/o/r/pull/13
+_run "$POST_BASH" claude "$(_payload "gh pr update-branch 13 -R o/r | cat; gh pr merge 13 -R o/r --squash")"
+_assert_eq "repeat in a prompt: still re-arms" moved "$(_epoch_moved o_r_13)"
+_assert_contains "repeat in a prompt: still reminds" "started checks on https://github.com/o/r/pull/13" "$(_context)"
 # A bare number against a URL or -R target is not a sure match (gh resolves
 # the number wherever it runs), so the re-arm stays with its reminder.
 _assert_eq "bare number vs -R: the re-arm stays" "o_r_12 forgot-x_y_12 " \
@@ -614,12 +631,6 @@ _assert_eq "bare number vs -R: the re-arm stays" "o_r_12 forgot-x_y_12 " \
 _ended_by "gh pr ready https://github.com/x/y/pull/12 && gh pr merge 12 --squash" >/dev/null
 _assert_contains "URL vs bare number: the labelled reminder stays" \
   "started checks on https://github.com/x/y/pull/12" "$(_context)"
-# Without git-pr-watch the one-shot check cannot be advised, so an unproven
-# merge keeps the re-arm.
-_new_sid
-_seed_key o_r_12 1000 o_r "$URL_O_R_12"
-RUN_PATH="$NO_WATCH_PATH" _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash")"
-_assert_eq "no git-pr-watch: the unproven re-arm stays" moved "$(_epoch_moved o_r_12)"
 # A reopen behind an unproven merge always gets its check: the producer's
 # closed record predates the reopen.
 _new_sid
@@ -630,30 +641,11 @@ _assert_contains "stale closed record: the reopen still gets its check" "git pr-
 _producer_reset
 # GH_REPO lowers a bare number to unresolvable, so the re-arm stays.
 _assert_eq "GH_REPO: a bare-number re-arm stays" "o_r_13 " "$(_ended_by "GH_REPO=o/r gh pr ready 13; gh pr merge 13 --squash")"
-# Another command that started checks keeps its reminder, and the dropped
-# pull request still gets its one-shot check.
-_ended_by "gh pr ready 12 -R o/r | cat; gh pr merge 12 -R o/r --squash; gh pr ready 13 -R o/r" >/dev/null
-_assert_contains "dropped beside another start: the other is named" "started checks on https://github.com/o/r/pull/13" "$(_context)"
-_assert_contains "dropped beside another start: the dropped one gets its check" \
-  "git pr-watch https://github.com/o/r/pull/12" "$(_context)"
 # Nothing recorded yet: the general reminder, as before.
 _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r | tail -1; gh pr merge 12 -R o/r --squash")"
 _assert_contains "nothing recorded: the general reminder stays" "PR checks gate" "$(_context)"
-# When the status cannot prove the merge succeeded (a refused merge behind
-# `| tail` still exits 0), the dropped re-arm asks for a one-shot check of
-# the pull request's final state instead of silently leaving fresh checks
-# unwatched. A proven `&&` merge needs nothing: it forgets the key.
 _o_r_12=https://github.com/o/r/pull/12
-_new_sid
-_seed_key o_r_12 1000 o_r "$_o_r_12"
-_run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r 2>&1 | tail -1; gh pr merge 12 -R o/r --squash 2>&1 | tail -2")"
-_assert_eq "unproven merge: the re-arm is dropped" 1000 "$(_key_epoch o_r_12)"
-_assert_contains "unproven merge: says the status does not prove it" \
-  "does not show that its merge or close succeeded" "$(_context)"
-_assert_contains "unproven merge: asks for a one-shot final-state check" \
-  "git pr-watch $_o_r_12" "$(_context)"
-_assert_not_contains "unproven merge: no checks-started reminder" "started checks" "$(_context)"
 _new_sid
 _seed_key o_r_12 1000 o_r "$_o_r_12"
 _run "$POST_BASH" claude "$(_payload "gh pr ready 12 -R o/r; gh pr close 12 -R o/r || true")"
@@ -694,8 +686,16 @@ _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr create --fill 2>&1 | tail -1; gh pr merge --squash" "$URL")"
 _assert_eq "create | tail; merge: unproven, records" "owner_repo_12" "$(_recorded_keys)"
 _new_sid
-_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge 12 --squash" "$URL")"
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr merge $URL --squash" "$URL")"
 _assert_eq "proven create then merge: no reminder" "" "$(_context)"
+_assert_eq "proven create then merge: nothing recorded or forgotten" "" \
+  "$(ls "$(_session_tool)/keys" "$(_session_tool)/forgotten" 2>/dev/null)"
+# A create in another repository (-R) with a bare-number merge in the
+# checkout is not skipped as the same pull request: it records (and the
+# merge's own forget rules apply), so the command is not silent.
+_new_sid
+_run "$POST_BASH" claude "$(_payload "gh pr create -R x/y --fill && gh pr merge 7 --squash" "https://github.com/x/y/pull/7")"
+_assert_contains "create -R, bare merge: still reminds" "PR checks gate" "$(_context)"
 
 # A merged or closed pull request is skipped by ALL and scope re-arms; only a
 # per-key re-arm (a URL, or -R plus a number, or a bare number) revives it.

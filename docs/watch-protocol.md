@@ -275,36 +275,34 @@ missed one, and the producer's push-race guard covers an early check).
   re-armed and then ended is left out of the labelled reminder (a command
   that also started checks may still get the general one once per prompt).
   A create or re-arm that a later merge or close of the same pull request in
-  the same command ends is not made. "Ends" means a `gh pr close`, or a
-  `gh pr merge` with a merge method and without `--auto`,
-  `--disable-auto`, or `--help`. "The same" means surely the same: the same
-  key on both sides (a URL, or `-R` plus a number), or the same bare number
-  on both sides (for a create, the created URL's number) when nothing in
-  the command can move gh to another checkout or repository in between (no
-  `cd`, `pushd`, `popd`, `git switch`, `git checkout`, or `GH_REPO`). A
-  branch, no argument, or a bare number against a key never matches.
-  - When the status proves the merge or close succeeded (the forget
-    conditions above), both simply go: `gh pr ready 12 && gh pr merge 12
-    --squash` and `gh pr create && gh pr merge 12 --squash` arm and remind
-    nothing.
-  - Otherwise (`gh pr ready 12 | tail -1; gh pr merge 12 --squash`, where a
-    refused merge would still exit 0, or a runtime that reports no status)
-    a create records as usual, and a re-arm goes only when the one-shot
-    `git pr-watch <url>` advice described below can replace it:
-    `git-pr-watch` is on `PATH`, the command has no `||` (after which the
-    merge may never have run), and it names one recorded, open pull request
-    (by URL, `-R` plus a number, or a bare number that matches one key of
-    the session, without `GH_REPO`). That advice comes once per prompt,
-    even beside other checks the command started; none is due when the
-    producer already reports the pull request ended after it was recorded
-    (except after a reopen) or its repository runs no checks. Any other
-    re-arm stays, with its reminder.
+  the same command ends is not made when the status proves that merge or
+  close succeeded (the forget conditions above). "Ends" means a
+  `gh pr close`, or a `gh pr merge` with a merge method and without
+  `--auto`, `--disable-auto`, or `--help`. "The same" means the same key on
+  both sides (a URL, or `-R` plus a number); for a re-arm, also the same
+  bare number on both sides when nothing in the command can move gh to
+  another checkout or repository in between (no `cd`, `pushd`, `popd`,
+  `git switch`, `git checkout`, or `GH_REPO`). A branch, no argument, or a
+  bare number against a key never matches, and a create matches only by
+  key. So `gh pr ready 12 && gh pr merge 12 --squash` and
+  `gh pr create && gh pr merge <its url> --squash` arm and remind nothing.
+  When the status does not prove the end (`gh pr ready 12 | tail -1;
+  gh pr merge 12 --squash`, where a refused merge still exits 0, or a
+  runtime that reports no status), everything is recorded and re-armed as
+  usual, and a re-arm naming one recorded pull request (by URL, `-R` plus a
+  number, or a bare number that matches one key of the session, without
+  `GH_REPO`) also gets the one-shot `git pr-watch <url>` advice described
+  below, once per prompt, even beside the checks reminder: if the merge
+  went through, that publishes the merged result and the obligation is met
+  without a waiting watcher. None is due when the producer already reports
+  the pull request ended after it was recorded (except after a reopen) or
+  its repository runs no checks.
 
-  Redirection words (`2>&1`, `>log`) are never read as a target. A command that only merges
-  or closes gives no checks-started reminder. When its status is unknown,
-  or a re-arm was dropped for a merge or close the status does not prove, a
-  foreground call instead recommends a one-shot `git pr-watch <url>` for
-  its recorded, unambiguous targets, once per prompt. Targets from different
+  Redirection words (`2>&1`, `>log`) are never read as a target. A command
+  that only merges or closes gives no checks-started reminder. When its
+  status is unknown, a foreground call instead recommends a one-shot
+  `git pr-watch <url>` for its recorded, unambiguous targets, once per
+  prompt (the advice above for an unproven end is the same). Targets from different
   repositories get separate commands, each run from its owning checkout.
   `AGENTGUARD_PR_WATCH_HINT`, when set, replaces this default advice too.
   This does not forget or change the obligation: the producer's structured
