@@ -1,4 +1,4 @@
-.TH AGENT-HOOK-POST-BASH 1 "2026-06-30" "agentguard" "User Commands"
+.TH AGENT-HOOK-POST-BASH 1 "2026-12-11" "agentguard" "User Commands"
 .SH NAME
 agent-hook-post-bash \- check agent shell commands and output after execution
 .SH SYNOPSIS
@@ -53,7 +53,13 @@ or
 (with a merge method and without
 .BR \-\-auto )
 that names a recorded pull request by URL or number forgets it, so nothing
-waits for a watcher; a later reopen revives it.
+waits for a watcher; a later reopen revives it. A re-arm that a later merge
+or close of the same pull request (by the same URL, or repository and
+number) in the same command line ends is not made when the exit status
+proves that merge or close succeeded. When it does not, the re-arm stays,
+and the reminder also suggests checking the pull request's final state once
+with
+.BR "git pr-watch" .
 .BR agent-hook-stop (1)
 checks the obligations. The rules, including when a merge or close forgets
 and the gaps, are in
@@ -93,6 +99,15 @@ to stop recording, re-arming, and forgetting watch obligations.
 .B AGENTGUARD_PR_WATCH_HINT
 Replaces the advice on how to watch recorded pull requests, here and in the
 Stop hook's message.
+.TP
+.B AGENTGUARD_PR_WATCH_UNCHECKED
+Space-separated
+.I owner/repo
+names of repositories that run no checks, matched whole and
+case-insensitively. Their pull requests are not recorded or re-armed, and a
+command that started checks only there gets no reminder; other repositories
+in the same command are handled as usual. Remove a repository once it gains
+checks, or its pull requests go unwatched.
 .SH EXIT STATUS
 .TP
 .B 0
