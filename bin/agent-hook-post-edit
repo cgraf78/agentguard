@@ -34,6 +34,9 @@ _agentguard_script_dir() {
   _agentguard_script_parent "$path" parent
   CDPATH='' cd -P -- "$parent" && pwd
 }
+# Launch stamp for the telemetry `launch` phase (hook-helpers.sh); a
+# builtin read, no fork, and empty before Bash 5.
+_AGENTGUARD_LAUNCH_TIME=${EPOCHREALTIME-}
 _HOOK_BIN_DIR=$(_agentguard_script_dir "${BASH_SOURCE[0]}") || {
   echo "${0##*/}: cannot resolve executable path" >&2
   exit 2
@@ -64,6 +67,7 @@ _hook_parse_edit_files
 # `hook=${caller}_pre_commit` where the old per-file loop reported
 # `hook=${caller}_auto_format` (the label lives in sley's extension, not
 # here). File bytes are unaffected.
+# shellcheck disable=SC2329 # Called through _hook_timed.
 _post_edit_format_dir() {
   local dir="$1" files="$2" caller="$3" fp
   (
@@ -90,6 +94,7 @@ _post_edit_format_dir() {
 # report every status except the ones that mean lint did not run or finish:
 # 2 (could not run), 125 (internal failure), 127 (missing dependency), and
 # 129, 130, 143 (cancelled). The commit gate already reports those.
+# shellcheck disable=SC2329 # Called through _hook_timed.
 _post_edit_lint_dir() {
   local dir="$1" files="$2" caller="$3" output status
   status=0
@@ -173,9 +178,11 @@ $abs_fp"
   _hook_agent_name caller
   i=0
   while [ "$i" -lt "${#_dirs[@]}" ]; do
-    _post_edit_format_dir "${_dirs[i]}" "${_lists[i]}" "$caller"
+    # Separate audit phases: format and lint are the two halves of this
+    # hook's cost, and each sums across directories.
+    _hook_timed format _post_edit_format_dir "${_dirs[i]}" "${_lists[i]}" "$caller"
     # Lint after formatting so findings describe the bytes left on disk.
-    _post_edit_lint_enabled && _post_edit_lint_dir "${_dirs[i]}" "${_lists[i]}" "$caller"
+    _post_edit_lint_enabled && _hook_timed lint _post_edit_lint_dir "${_dirs[i]}" "${_lists[i]}" "$caller"
     i=$((i + 1))
   done
 }

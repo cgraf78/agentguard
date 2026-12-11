@@ -182,12 +182,62 @@ normal finish path.
 | `edit_files` | hook | Files parsed by an edit guard. |
 | `mcp_server` | hook | Server parsed by an MCP guard. |
 | `decision` | hook | Permission decision a PermissionRequest hook answered with (`allow`); omitted when it left the prompt to the user. |
+| `phases` | hook | Milliseconds (microsecond precision) per hook phase; see [Phase timings](#phase-timings). Bash 5 only. |
+| `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
+| `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
+| `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 UTF-8 bytes on a character boundary (bytes that are not UTF-8 count as U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. The byte budget goes to that kept error first, then the last line, then the rest newest first, so long earlier output is trimmed before an error is. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
 | `payload` | event | The raw host payload (parsed JSON, or `{"unparsed": "..."}`). |
 | `payload_truncated_chars` | event | Original payload length when truncated. |
 
 Empty and null fields are omitted, except that an `event` record always has
 `payload` (null when the host sent none). Additive fields do not change the schema
 version; a renamed or removed field will.
+
+### Phase timings
+
+`phases` splits a hook record's wall time into named phases, so a slow hook
+shows where the time went. Exactly one phase is open at any moment and a
+phase that repeats (two lint batches, two `hm` calls) accumulates, so the
+phases never overlap and every phase except `launch` adds up to
+`duration_ms`. Work nested in another phase is charged to the inner one only:
+an `hm` call made by an extension counts as `hm`. Keys appear in the order the
+hook first entered them.
+
+Three costs fall outside both `duration_ms` and `phases`: Bash's own startup,
+pre-bash's secure prologue (fixed-tool checks and any re-exec into a modern
+Bash), and writing the record itself (one `jq` run, around 10 ms, after the
+record's end time is taken). Compare `duration_ms` with the host's own hook
+timing to see them.
+
+| Phase | Hooks | Time spent |
+| --- | --- | --- |
+| `launch` | all | From the launcher's stamp until the record clock starts: resolving the launcher's directory and loading the start of the helper library. Starts before `duration_ms` does. The stamp is taken in the launcher's generated bootstrap, so Bash's own startup and, for pre-bash, the secure prologue before it (fixed-tool checks and any re-exec into a modern Bash) are in no phase. A stamp more than 60 s old (stale, or inherited from a parent) is ignored and the record starts at `load`. |
+| `load` | all | Loading the rest of the helper library, including session resolution. |
+| `input` | all that read a payload | Reading the hook payload from stdin and keying session state from it. A host that holds the pipe open shows up here. |
+| `policy` | all | The hook's own logic outside every narrower phase. |
+| `classify` | pre-bash | Loading the command classifier and splitting the command into fragments, for commands that need the full classifier. |
+| `format`, `lint` | post-edit | Formatting and linting the edited files, summed over directories. |
+| `hm` | hooks that call Hive Memory | The whole Hive Memory exchange: the timeout-guarded `hm hook` call and applying its response. Its status is `hm_exit`. |
+| `ext:<file>` | hooks with extensions | Each sourced extension, keyed by its file name (`ext:agent-hook-pre-bash-work`). Characters outside `[A-Za-z0-9._:-]` become `_`. An extension may add its own `ext:`-prefixed keys with `_hook_timed` (lib/agentguard/README.md); their time is not counted again under the extension's key. |
+| `finish` | hooks that reach their normal finish | Writing the response, and the exit trap's work before the record is taken. A hook that exits early leaves that time in the phase that was open. |
+
+Timing reads Bash 5's `EPOCHREALTIME` and adds no processes. Shells without
+it record `phases_unavailable: true` rather than starting a clock process at
+every phase boundary. Most hooks run the first `bash` on `PATH` (through
+`/usr/bin/env bash`), so on stock macOS they report `phases_unavailable`
+unless a Bash 5 comes first. The pre-bash guard ignores `PATH` and runs the
+first Bash 4 or newer from fixed locations (Homebrew, `/usr/local`, Termux,
+`/bin`, `/usr/bin`), so it reports `phases_unavailable` only under Bash 4.
+The clock is wall time; a backward clock step counts as zero.
+
+```bash
+# Slowest phases across all sessions (hook, phase, total ms)
+agentguard-telemetry show all --json |
+  jq -r 'select(.phases) | .hook as $h | .phases | to_entries[]
+    | "\($h)\t\(.key)\t\(.value)"' |
+  awk -F'\t' '{t[$1 "\t" $2] += $3} END {for (k in t) printf "%s\t%.0f\n", k, t[k]}' |
+  sort -t "$(printf '\t')" -k3 -rn | head
+```
 
 ## Configuration
 

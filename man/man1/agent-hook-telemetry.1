@@ -25,6 +25,35 @@ entry point writes a companion
 record with its decision (exit status, block and warning messages, injected
 context) but not the payload.
 .PP
+Hook records also time the hook: under Bash 5,
+.B phases
+maps each phase
+.RB ( launch ,
+.BR load ,
+.BR input ,
+.BR policy ,
+.BR classify ,
+.BR format ,
+.BR lint ,
+.BR hm ,
+.BR ext: \fIFILE\fR
+per sourced extension, and
+.BR finish )
+to its milliseconds, read from
+.B EPOCHREALTIME
+without starting a process. Phases never overlap, and all but
+.B launch
+add up to
+.BR duration_ms .
+Older shells record
+.B phases_unavailable
+instead.
+.B hm_exit
+is the status of the hook's last Hive Memory call when one ran, and a guard
+hook that failed internally keeps the last three lines of its stderr (the
+first internal error among them), at most 1024 bytes, as
+.BR error_tail .
+.PP
 Hive Memory backend jobs set
 .BR HIVE_MEMORY_HOOK_ACTIVE=1 .
 Their events are still recorded, but do not change busy marks, waiting or

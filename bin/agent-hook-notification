@@ -35,6 +35,9 @@ _agentguard_script_dir() {
   _agentguard_script_parent "$path" parent
   CDPATH='' cd -P -- "$parent" && pwd
 }
+# Launch stamp for the telemetry `launch` phase (hook-helpers.sh); a
+# builtin read, no fork, and empty before Bash 5.
+_AGENTGUARD_LAUNCH_TIME=${EPOCHREALTIME-}
 _HOOK_BIN_DIR=$(_agentguard_script_dir "${BASH_SOURCE[0]}") || {
   echo "${0##*/}: cannot resolve executable path" >&2
   exit 2

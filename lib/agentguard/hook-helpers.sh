@@ -28,6 +28,7 @@ _HOOK_HM_LIMIT=''
 _HOOK_HM_EVENT=''
 _HOOK_HM_EVENT_NAME=''
 _HOOK_HM_LAST_RC=0
+_HOOK_HM_RAN_RC=''
 _HOOK_HM_RESPONSE=''
 _HOOK_HM_CTX_PREFIX=''
 _HOOK_HM_CTX_BODY=''
@@ -71,6 +72,14 @@ _HOOK_EMITTED=''
 _HOOK_FAIL_CLOSED=''
 _HOOK_STDERR_FILE=''
 _HOOK_STDERR_FD=''
+# Last captured stderr lines, and the copy _hook_exit keeps for the audit
+# record (`error_tail`) when the hook failed internally.
+_HOOK_STDERR_TAIL=''
+_HOOK_ERROR_TAIL=''
+# `true` when the first kept line is an earlier internal error rather than
+# plain output, so the record writer gives it space before the lines after it.
+_HOOK_STDERR_TAIL_FIRST=false
+_HOOK_ERROR_TAIL_FIRST=false
 
 # --- Fail-closed exit handling ---
 #
@@ -178,8 +187,17 @@ _hook_capture_stderr() {
 # Restore the real stderr, replay what the hook wrote, and report whether any
 # line was an internal Bash error. Replay keeps block reasons and warnings
 # reaching the host unchanged; they are only delayed until exit.
+#
+# Three lines are also kept in _HOOK_STDERR_TAIL for the audit record's
+# error_tail: the last three, where a fatal Bash error lands because it ends
+# the shell. A non-fatal internal error (inside a `$(...)`, the reason this
+# capture exists) is followed by more output, so the first such line replaces
+# the oldest of the three when it would otherwise scroll out. Block and
+# warning lines are already in the record. The replay loop reads every line
+# anyway, so keeping these costs nothing extra.
 _hook_release_stderr() {
-  local file="$_HOOK_STDERR_FILE" line found=1
+  local file="$_HOOK_STDERR_FILE" line found=1 tail1='' tail2='' tail3=''
+  local count=0 error_line='' error_at=0
   [ -n "$file" ] || return 1
   _HOOK_STDERR_FILE=''
   exec 2>&"$_HOOK_STDERR_FD" {_HOOK_STDERR_FD}>&-
@@ -187,8 +205,24 @@ _hook_release_stderr() {
   if [ -f "$file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       printf '%s\n' "$line" >&2
-      _hook_stderr_line_is_internal_error "$line" && found=0
+      count=$((count + 1))
+      if _hook_stderr_line_is_internal_error "$line"; then
+        found=0
+        if [ -z "$error_line" ]; then
+          error_line="${line:0:1024}"
+          error_at=$count
+        fi
+      fi
+      # Per-line cap bounds memory; the writer caps the total at 1 KiB.
+      tail1="$tail2" tail2="$tail3" tail3="${line:0:1024}"
     done <"$file"
+    if [ -n "$error_line" ] && [ "$error_at" -le $((count - 3)) ]; then
+      tail1="$error_line"
+      _HOOK_STDERR_TAIL_FIRST=true
+    fi
+    _HOOK_STDERR_TAIL="$tail1"
+    [ -z "$tail2" ] || _HOOK_STDERR_TAIL+="${_HOOK_STDERR_TAIL:+$'\n'}$tail2"
+    [ -z "$tail3" ] || _HOOK_STDERR_TAIL+="${_HOOK_STDERR_TAIL:+$'\n'}$tail3"
   fi
   rm -f -- "$file" 2>/dev/null
   return "$found"
@@ -211,6 +245,8 @@ _hook_exit() {
     if [ -n "$internal" ]; then
       status=2
       _HOOK_BLOCKED=1
+      _HOOK_ERROR_TAIL="$_HOOK_STDERR_TAIL"
+      _HOOK_ERROR_TAIL_FIRST="$_HOOK_STDERR_TAIL_FIRST"
       printf 'BLOCKED: AgentGuard internal error in %s (%s); refusing to run the tool call unguarded. Report this as an AgentGuard bug.\n' \
         "${_HOOK_SELF##*/}" "$internal" >&2
       _HOOK_TELEMETRY_BLOCKS+="${_HOOK_TELEMETRY_BLOCKS:+$'\x1e'}AgentGuard internal error ($internal)"
@@ -320,6 +356,87 @@ source "$_AGENTGUARD_LIB_DIR/telemetry.sh"
 # Captured as early as possible so a record's duration covers session
 # resolution and payload parsing, not just the hook's policy logic.
 _agentguard_telemetry_now_us _HOOK_TELEMETRY_START_US
+
+# --- Phase timings ---
+#
+# Hook records carry `phases`: wall-clock milliseconds spent in each named
+# phase of the hook (docs/telemetry.md lists the names), so a slow record
+# shows whether its time went to policy, an extension, Hive Memory, or
+# post-edit formatting and linting. Exactly one phase is open at a time:
+# _hook_phase closes the open phase and opens the next, so phases never
+# overlap, and everything after `launch` adds up to the record's duration_ms.
+# Nested work is charged to the inner phase only (an `hm` call made by an
+# extension counts as `hm`, not as the extension).
+#
+# Timing reads Bash 5's EPOCHREALTIME, so it adds no forks to the hot path.
+# Older shells (macOS /usr/bin/env bash is 3.2) have no fork-free clock: they
+# skip timing and the record says `phases_unavailable` rather than paying a
+# `date` fork at every phase boundary. EPOCHREALTIME is the wall clock, not a
+# monotonic one; a negative step (NTP) is clamped to zero.
+_HOOK_PHASES_ON=''
+_HOOK_PHASE_NAME=''
+_HOOK_PHASE_START=0
+_HOOK_PHASE_LOG=''
+# Version check too: Bash 3.2 imports an exported EPOCHREALTIME as a plain,
+# frozen string.
+if ((BASH_VERSINFO[0] >= 5)) &&
+  [[ "${EPOCHREALTIME:-}" == [1-9]*[.,][0-9][0-9][0-9][0-9][0-9][0-9] ]]; then
+  _HOOK_PHASES_ON=1
+fi
+
+# Close the open phase and open phase $1 (empty opens nothing). $2, when set,
+# is the boundary time in microseconds instead of now. Each closed phase is
+# appended to _HOOK_PHASE_LOG as `name<US>microseconds<RS>`, and
+# _hook_phases_json sums repeats once at exit. Appending keeps each boundary
+# constant-time (tens of microseconds at most, a few function calls' worth);
+# summing at every boundary needed an array search per call and measured more
+# than twice as slow.
+_hook_phase() {
+  [[ -n "$_HOOK_PHASES_ON" ]] || return 0
+  local now="${2:-${EPOCHREALTIME/[.,]/}}"
+  [[ -z "$_HOOK_PHASE_NAME" ]] ||
+    _HOOK_PHASE_LOG+="$_HOOK_PHASE_NAME"$'\x1f'"$((now - _HOOK_PHASE_START))"$'\x1e'
+  _HOOK_PHASE_NAME="$1"
+  _HOOK_PHASE_START="$now"
+}
+
+# Run "$@" in phase $1, then reopen the phase that was open before. Keeps the
+# command's status.
+_hook_timed() {
+  local _hook_timed_prev="$_HOOK_PHASE_NAME" _hook_timed_status=0
+  _hook_phase "$1"
+  shift
+  "$@" || _hook_timed_status=$?
+  _hook_phase "$_hook_timed_prev"
+  return "$_hook_timed_status"
+}
+
+# The first phase starts at the launcher's own stamp when it left one (the
+# generated bootstrap captures EPOCHREALTIME before resolving its directory),
+# which also times the launcher and this file's preamble ahead of the record
+# clock. That `launch` phase is the only one outside duration_ms. `load` then
+# runs until this file finishes loading.
+if [ -n "$_HOOK_PHASES_ON" ]; then
+  _HOOK_PHASE_NAME=load
+  _HOOK_PHASE_START="$_HOOK_TELEMETRY_START_US"
+  _hook_launch_us="${_AGENTGUARD_LAUNCH_TIME:-}"
+  _hook_launch_us="${_hook_launch_us/[.,]/}"
+  case "$_hook_launch_us" in
+    '' | *[!0-9]* | 0*) ;;
+    *)
+      # Sanity bound: the launcher reaches this point within milliseconds,
+      # so a stamp more than 60 s old is stale or was inherited (exported by
+      # some parent), not this launcher's, and is dropped.
+      if ((${#_hook_launch_us} == ${#_HOOK_TELEMETRY_START_US} && _hook_launch_us <= _HOOK_TELEMETRY_START_US &&
+        _HOOK_TELEMETRY_START_US - _hook_launch_us <= 60000000)); then
+        _HOOK_PHASE_NAME=launch
+        _HOOK_PHASE_START="$_hook_launch_us"
+        _hook_phase load "$_HOOK_TELEMETRY_START_US"
+      fi
+      ;;
+  esac
+  unset _hook_launch_us
+fi
 
 # Return a stable Codex session key when Codex does not hand hooks a runtime
 # session id. Codex launches hook scripts as short-lived child processes, so $$
@@ -2425,6 +2542,14 @@ _hook_read_input() {
   fi
   [ ! -t 0 ] || return 1
   _HOOK_INPUT_ATTEMPTED=1
+  # Its own phase: the read waits on the host's pipe, bounded only by the
+  # stdin timeouts, so a stalled producer shows up here and not as policy.
+  _hook_timed input _hook_read_stdin
+}
+
+# The one stdin read behind _hook_read_input: cache the payload in _HOOK_INPUT,
+# or fail when none arrives promptly.
+_hook_read_stdin() {
   local input stdin_timeout stdin_drain_timeout stdin_total_timeout stdin_drain_timeout_int
   local chunk read_rc drain_deadline
   stdin_timeout="${AGENTGUARD_HOOK_STDIN_TIMEOUT:-0.05}"
@@ -3538,7 +3663,15 @@ _hook_hm_event() {
   # not count as recorded.
   _HOOK_HM_LAST_RC=125
   _hook_hm_available || return 0
+  # One `hm` phase for the whole exchange (temp file, project hint, the
+  # timeout-guarded call, applying its response): that is the cost a memory
+  # backend adds to the hook.
+  _hook_timed hm _hook_hm_exchange "$@"
+}
 
+# Run `hm hook <event> [args...]` and apply its response; the body of
+# _hook_hm_event once Hive Memory is known to be available.
+_hook_hm_exchange() {
   local event="$1"
   shift
   local project="" err rc project_infer=1
@@ -3593,6 +3726,9 @@ _hook_hm_event() {
   # Delivery arguments belong to this one event.
   _HOOK_HM_DELIVERY_ARGS=()
   _HOOK_HM_LAST_RC=$rc
+  # The audit record's hm_exit: set only once `hm` really ran, so 125 from
+  # the availability gate above is never mistaken for an hm failure.
+  _HOOK_HM_RAN_RC=$rc
   # A tracked call can fail after `hm` recorded its output as delivered (the
   # timeout guard killing it, for example), and the output is discarded here:
   # leave a reset pending so the next prompt re-sends.
@@ -4196,10 +4332,43 @@ _HOOK_TELEMETRY_JQ='
       edit_files: ($f[5] | split("\n") | map(select(. != ""))),
       mcp_server: $f[6],
       decision: $decision,
-      payload_truncated_chars: (if $truncated == "" or $kind != "event" then null else ($truncated | tonumber) end)
+      payload_truncated_chars: (if $truncated == "" or $kind != "event" then null else ($truncated | tonumber) end),
+      phases: $phases,
+      phases_unavailable: $phases_off,
+      hm_exit: $hm_exit
     }
   | with_entries(select(.value | nonempty))
   | if $kind == "event" then . + {payload: $payload} else . end
+'
+
+# Definitions prepended to _HOOK_TELEMETRY_JQ, and the step appended to it,
+# only for a record that has an error_tail, so every other record's jq parses
+# none of it.
+#   capbytes($n): at most $n UTF-8 bytes, cut on a character boundary. jq
+#     counts bytes on every platform; Bash cannot, because Android libc treats
+#     even the C locale as UTF-8. A string of $n characters has at least $n
+#     bytes, and dropping ceil(excess / 4) characters per pass never
+#     overshoots by more than three.
+#   captail($n; $first): fit the lines into $n bytes in priority order: the
+#     first line when it holds the kept internal error ($first), then the
+#     last line (where a fatal Bash error lands), then the rest newest first.
+#     Other lines are trimmed before an error is.
+# shellcheck disable=SC2016 # jq variables, not shell expansions.
+_HOOK_TELEMETRY_JQ_TAIL_DEFS='
+  def capbytes($n):
+    .[:$n] | until(utf8bytelength <= $n; .[:length - (((utf8bytelength - $n) + 3) / 4 | floor)]);
+  def captail($n; $first):
+    split("\n") as $l | ($l | length) as $k
+    | ((if $first and $k > 1 then [0] else [] end) + [$k - 1] + [range($k - 2; 0; -1)]
+       + (if ($first | not) and $k > 1 then [0] else [] end)) as $order
+    | reduce $order[] as $i ({b: ($n - $k + 1), o: []};
+        .b as $b | ($l[$i] | capbytes([$b, 0] | max)) as $s
+        | .o[$i] = $s | .b = $b - ($s | utf8bytelength))
+    | .o | join("\n");
+'
+# shellcheck disable=SC2016 # jq variables, not shell expansions.
+_HOOK_TELEMETRY_JQ_TAIL_STEP='
+  | . + {error_tail: ($error_tail | captail(1024; $tail_first))}
 '
 
 # Reduce the value of the variable named by $1, in place, to a portable path
@@ -4257,6 +4426,49 @@ _hook_telemetry_key() {
   printf -v "$1" '%s' "$candidate"
 }
 
+# Close the open phase at microsecond time $2 and store the phases as a JSON
+# object of milliseconds with microsecond precision (`{"load":1.234,...}`)
+# into the variable named by $1: repeats summed in first-seen order, clock
+# steps back clamped to zero. Summing here once at exit (builtins, a few
+# hundred microseconds) is cheaper than doing it in the record's jq, which
+# measurably slowed every record. Keys are reduced to the path-component set,
+# spelled out because ranges and classes follow the locale, so the object is
+# always valid for `--argjson` whatever names extensions pass to
+# _hook_timed. Bash 5 only (the caller checks _HOOK_PHASES_ON).
+_hook_phases_json() {
+  local - entry raw name us total json='' IFS=$'\x1e'
+  # Associative arrays (Bash 4+, fine here) keep each step constant-time: a
+  # linear key search per entry measured three times slower. `keys` keeps
+  # the first-seen order; `safe` caches each raw name's reduced key.
+  local -A sums=() safe=()
+  local -a keys=()
+  set -f
+  _hook_phase '' "$2"
+  for entry in $_HOOK_PHASE_LOG; do
+    raw="${entry%%$'\x1f'*}"
+    us="${entry#*$'\x1f'}"
+    case "$us" in
+      '' | *[!0-9]* | ????????????????*) us=0 ;;
+    esac
+    # An empty subscript is an error for associative arrays.
+    [ -n "$raw" ] || continue
+    name="${safe[$raw]-}"
+    if [ -z "$name" ]; then
+      name="${raw//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]/_}"
+      safe[$raw]="$name"
+    fi
+    total="${sums[$name]-}"
+    [ -n "$total" ] || keys+=("$name")
+    sums[$name]=$((${total:-0} + 10#$us))
+  done
+  for name in "${keys[@]}"; do
+    total="${sums[$name]}"
+    printf -v json '%s%s"%s":%d.%03d' "$json" "${json:+,}" "$name" \
+      "$((total / 1000))" "$((total % 1000))"
+  done
+  printf -v "$1" '{%s}' "$json"
+}
+
 # Called from the EXIT trap (_hook_exit): write one audit record for this hook
 # invocation. Running from the trap rather than _hook_finish covers every exit
 # path, including early no-op exits and fail-closed parse errors, and observes
@@ -4275,6 +4487,8 @@ _hook_telemetry_key() {
 _hook_telemetry_exit() {
   local status="${1:-$?}" hook kind root agent key dir end_us elapsed duration
   local stem tmp event='' raw='' truncated='' max ctx cmd files server
+  local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
+  local -a tail_args=()
   _agentguard_telemetry_enabled || return 0
   _agentguard_telemetry_root root 2>/dev/null || return 0
   # Lifecycle hooks may never read stdin (their Hive Memory path skips the
@@ -4319,6 +4533,19 @@ _hook_telemetry_exit() {
   elapsed=$((end_us - ${_HOOK_TELEMETRY_START_US:-$end_us}))
   [ "$elapsed" -ge 0 ] || elapsed=0
   printf -v duration '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
+  # Event records time agent-hook-telemetry itself, which nobody tunes.
+  if [ "$kind" = hook ]; then
+    if [ -n "$_HOOK_PHASES_ON" ]; then
+      _hook_phases_json phases "$end_us"
+    else
+      phases_off=true
+    fi
+    if [ -n "$_HOOK_ERROR_TAIL" ]; then
+      program="$_HOOK_TELEMETRY_JQ_TAIL_DEFS$_HOOK_TELEMETRY_JQ$_HOOK_TELEMETRY_JQ_TAIL_STEP"
+      tail_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
+        --argjson tail_first "${_HOOK_ERROR_TAIL_FIRST:-false}")
+    fi
+  fi
 
   raw="${_HOOK_INPUT:-}"
   max="${AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS:-8388608}"
@@ -4395,7 +4622,11 @@ _hook_telemetry_exit() {
         --arg duration "$duration" \
         --arg truncated "$truncated" \
         --arg decision "$_HOOK_TELEMETRY_DECISION" \
-        "$_HOOK_TELEMETRY_JQ" >"$tmp" &&
+        --argjson phases "$phases" \
+        --argjson phases_off "$phases_off" \
+        --argjson hm_exit "${_HOOK_HM_RAN_RC:-null}" \
+        ${tail_args[@]+"${tail_args[@]}"} \
+        "$program" >"$tmp" &&
       mv -f "$tmp" "$dir/$stem.json"
   } 2>/dev/null
   [ -e "$tmp" ] && rm -f "$tmp" 2>/dev/null
@@ -4449,8 +4680,7 @@ _hook_source_agent() {
   # "agent" is the fallback name and won't match a real file, so
   # the -f check below handles the no-match case cleanly.
   if [ -f "$agent_file" ]; then
-    # shellcheck disable=SC1090
-    source "$agent_file"
+    _hook_source_extension "$agent_file"
   fi
 }
 
@@ -4460,9 +4690,30 @@ _hook_source_agent() {
 _hook_source_work() {
   local work_file="${_HOOK_SELF:-$0}-work"
   if [ -f "$work_file" ]; then
-    # shellcheck disable=SC1090
-    source "$work_file"
+    _hook_source_extension "$work_file"
   fi
+}
+
+# Source extension file $1 in its own `ext:<file name>` phase. Extensions are
+# whatever files exist beside the hook at runtime, so the phase is keyed by
+# the file name, never a fixed list. The positional parameters are cleared
+# first so the extension sees none, as when it was sourced from an argument-
+# less function. An extension that ends the hook through _hook_finish hands
+# over to `finish`; one that crashes or exits directly leaves its own phase
+# open, and the telemetry writer closes it at exit.
+_hook_source_extension() {
+  local _hook_extension_file="$1" _hook_extension_prev="$_HOOK_PHASE_NAME" _hook_extension_status=0
+  local _hook_extension_phase="ext:${_hook_extension_file##*/}"
+  # Reduce the file name to the path-component character set, which also
+  # keeps the phase log's separators out (_hook_phases_json reduces every key
+  # again at exit). Spelled out rather than as ranges or classes, which
+  # follow the locale.
+  _hook_phase "${_hook_extension_phase//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]/_}"
+  set --
+  # shellcheck disable=SC1090
+  source "$_hook_extension_file" || _hook_extension_status=$?
+  _hook_phase "$_hook_extension_prev"
+  return "$_hook_extension_status"
 }
 
 # Sources all extensions in order: agent-specific, then environment-specific.
@@ -4548,6 +4799,7 @@ _hook_strict_output_agent() {
 # contract, so Muse output stays minimal.
 _hook_finish() {
   local _finish_agent_name
+  _hook_phase finish
   _HOOK_EMITTED=1
   # Handle Codex Stop before the generic context/block branches. A Stop
   # extension can call _hook_block without adding _HOOK_CTX; falling through
@@ -4660,3 +4912,7 @@ case "${_HOOK_SELF:-$0}" in
     unset AGENTGUARD_CMD_TRIMMED AGENTGUARD_CMD_LINE1 AGENTGUARD_EDIT_FILES AGENTGUARD_EDIT_FILE
     ;;
 esac
+
+# The library is loaded; everything the hook does from here on is its own
+# policy until it switches to a narrower phase.
+_hook_phase policy

@@ -299,7 +299,17 @@ knob gate before anything else runs.
   unreadable, or older team state, and a last start six hours old or more,
   read as not working
 - target directory setup: `_hook_cd_to_target`
-- extension loading: `_hook_source_agent`, `_hook_source_work`
+- extension loading: `_hook_source_agent`, `_hook_source_work`, both through
+  `_hook_source_extension <file>`, which sources the file with no positional
+  parameters inside its own `ext:<file name>` telemetry phase
+- phase timings (docs/telemetry.md, "Phase timings"): `_hook_phase <name>`
+  closes the open phase and opens `<name>`; `_hook_timed <name> <cmd...>` runs
+  a command in phase `<name>`, then reopens the previous phase, keeping the
+  command's status. Both are no-ops without Bash 5's `EPOCHREALTIME`.
+  Extensions may add their own phase keys with `_hook_timed`; prefix them
+  `ext:` and keep to `[A-Za-z0-9._:-]` (other characters become `_`). A key
+  an extension adds is charged instead of the extension's own `ext:` phase,
+  so the extension's total is the sum of both.
 - final JSON emission: `_hook_finish`; `_hook_allow_permission` makes it
   answer a PermissionRequest with allow (unless the hook also blocked)
 
