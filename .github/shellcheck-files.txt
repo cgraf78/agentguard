@@ -43,6 +43,7 @@ program	test/agentguard-test
 program	test/git-fixture-env.sh
 program	test/helpers.sh
 program	test/run-suites
+program	test/suites/agent-ancestry-snapshot-test
 program	test/suites/agent-bash-reexec-test
 program	test/suites/agent-command-classifier-test
 program	test/suites/agent-churn-bypass-test

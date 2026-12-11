@@ -551,7 +551,8 @@ echo "=== churn-bypass: pid alignment through wrappers ==="
 
 # Canned `ps` snapshot: the caller sits under a wrapper below the agent, so
 # the hook's $PPID is the wrapper, not the agent. Both sides must resolve
-# the agent anyway.
+# the agent anyway. A missing _AGENTGUARD_PROC_ROOT sends Linux to the `ps`
+# fallback too (agent-ancestry-snapshot-test repeats this over a fake /proc).
 _mock_ps_dir=$(_tmpdir)
 cat >"$_mock_ps_dir/ps" <<'SCRIPT'
 #!/usr/bin/env bash
@@ -570,7 +571,7 @@ _wrap_result=$(env -u AGENTGUARD_SESSION_ID -u MUSE_SESSION_ID \
   -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
   -u GEMINI_PROJECT_DIR \
   AGENTGUARD_NAME=grok AGENTGUARD_PROCESS_DETECT=1 TMPDIR="$TEST_TMPDIR" \
-  XDG_RUNTIME_DIR="$TEST_TMPDIR" \
+  XDG_RUNTIME_DIR="$TEST_TMPDIR" _AGENTGUARD_PROC_ROOT=/nonexistent \
   bash -c '
     printf "%s %s bash\n%s %s sh\n%s 1 grok\n1 0 init\n" "$$" \
       "$MOCK_WRAPPER_PID" "$MOCK_WRAPPER_PID" "$MOCK_AGENT_PID" "$MOCK_AGENT_PID" >"$1/snap-grok"
@@ -587,7 +588,7 @@ _wrap_result=$(env -u AGENTGUARD_SESSION_ID -u MUSE_SESSION_ID \
   -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
   -u GEMINI_PROJECT_DIR \
   AGENTGUARD_NAME=muse AGENTGUARD_PROCESS_DETECT=1 TMPDIR="$TEST_TMPDIR" \
-  XDG_RUNTIME_DIR="$TEST_TMPDIR" \
+  XDG_RUNTIME_DIR="$TEST_TMPDIR" _AGENTGUARD_PROC_ROOT=/nonexistent \
   bash -c '
     printf "%s %s bash\n%s %s sh\n%s 1 muse\n1 0 init\n" "$$" \
       "$MOCK_WRAPPER_PID" "$MOCK_WRAPPER_PID" "$MOCK_AGENT_PID" "$MOCK_AGENT_PID" >"$1/snap-muse"

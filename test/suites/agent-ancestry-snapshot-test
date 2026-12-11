@@ -1,0 +1,611 @@
+#!/usr/bin/env bash
+# agent-ancestry-snapshot-test — the ancestry snapshot and its walkers.
+#
+# detect.sh reads the hook's ancestor chain from /proc with builtins and
+# falls back to one `ps` table elsewhere. Every case here runs three ways and
+# requires identical answers:
+#
+#   proc  the new /proc reader, over a fake /proc tree (_AGENTGUARD_PROC_ROOT)
+#   ps    the new `ps` fallback (missing proc root), over a mock `ps` table
+#         rendered from the same tree the way procps prints it
+#   ref   verbatim copies of the awk walkers this replaced, over that table
+#
+# The answers compared are the hook ancestor key, the detect.sh codex and
+# grok matches (status and pid), the process-tree agent name, and the source
+# time session key of a managed Codex hook with no session id. Live cases at
+# the end compare the new reader against the old walkers over the real
+# /proc and the real `ps`, which anchors the procps rendering model.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck disable=SC2016 # child snippets expand in the child shell.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+unset AGENTGUARD_SESSION_ID AGENTGUARD_NAME
+
+_fixture_dir=$(_tmpdir)
+
+# Old walkers, copied verbatim from detect.sh (_agent_match_process_snapshot)
+# and hook-helpers.sh (_hook_agent_ancestor_key) before the /proc reader.
+REF_LIB="$_fixture_dir/ref.sh"
+cat >"$REF_LIB" <<'REF'
+_ref_match() {
+  local target="$1"
+  local snapshot="$2"
+
+  [ -n "$snapshot" ] || return 2
+  printf '%s\n' "$snapshot" | awk -v start="$$" -v target="$target" '
+    {
+      pid = $1
+      parent[pid] = $2
+      $1 = $2 = ""
+      sub(/^[[:space:]]+/, "")
+      command[pid] = $0
+    }
+    END {
+      if (!(start in command)) exit 2
+      pid = start
+      while (pid != "" && pid != "0" && !seen[pid]++) {
+        name = command[pid]
+        sub(/^.*\//, "", name)
+        if (name == target) {
+          print pid
+          found = 1
+          break
+        }
+        if (!(pid in parent)) {
+          incomplete = 1
+          break
+        }
+        next_pid = parent[pid]
+        if (next_pid == pid) break
+        if (next_pid != "" && next_pid != "0" && !(next_pid in command)) {
+          incomplete = 1
+          break
+        }
+        pid = next_pid
+      }
+      exit(found ? 0 : (incomplete ? 2 : 1))
+    }
+  '
+}
+
+_ref_ancestor() {
+  local snapshot="$1"
+  [ -n "$snapshot" ] || return 1
+  printf '%s\n' "$snapshot" | awk -v start="$$" '
+    {
+      pid = $1
+      parent[pid] = $2
+      $1 = $2 = ""
+      sub(/^[[:space:]]+/, "")
+      command[pid] = $0
+    }
+    END {
+      if (!(start in command)) exit 1
+      pid = start
+      while (pid != "" && pid != "0" && !seen[pid]++) {
+        name = command[pid]
+        sub(/^.*\//, "", name)
+        if (name == "muse.real" || name == "muse" || name ~ /^muse-bin-/) { print pid; exit 0 }
+        if (name == "codex") { print "codex-" pid; exit 0 }
+        if (name == "grok") { print "grok-" pid; exit 0 }
+        if (name == "gemini") { print "gemini-" pid; exit 0 }
+        if (!(pid in parent)) exit 1
+        next_pid = parent[pid]
+        if (next_pid == pid) exit 1
+        pid = next_pid
+      }
+      exit 1
+    }
+  '
+}
+
+# The old consumers on top of those walkers. A status-2 match fell back to
+# the per-pid `ps` walk, which the mock `ps` always refuses, so it found
+# nothing.
+_ref_report() {
+  local table="$1" ancestor codex grok tree key status codex_status grok_status
+  ancestor=$(_ref_ancestor "$table") && status=0 || status=$?
+  printf 'ancestor=%s:%s\n' "$status" "$ancestor"
+  codex=$(_ref_match codex "$table") && codex_status=0 || codex_status=$?
+  printf 'codex=%s:%s\n' "$codex_status" "$codex"
+  grok=$(_ref_match grok "$table") && grok_status=0 || grok_status=$?
+  printf 'grok=%s:%s\n' "$grok_status" "$grok"
+  if [ "$codex_status" = 0 ]; then
+    tree=0:codex
+  elif [ "$grok_status" = 0 ]; then
+    tree=0:grok
+  else
+    tree=1:
+  fi
+  printf 'tree=%s\n' "$tree"
+  if [ "$codex_status" = 0 ]; then
+    key="codex-$codex"
+  else
+    key="codex-PPID"
+  fi
+  printf 'key=%s\n' "$key"
+}
+REF
+
+# The same report from the new library. Sourcing hook-helpers.sh resolves
+# the session key at source time, like a hook.
+NEW_REPORT="$_fixture_dir/new-report.sh"
+cat >"$NEW_REPORT" <<'NEW'
+_new_report() {
+  local out status
+  out=$(_hook_agent_ancestor_key) && status=0 || status=$?
+  printf 'ancestor=%s:%s\n' "$status" "$out"
+  out=$(_agent_process_tree_snapshot_pid codex) && status=0 || status=$?
+  printf 'codex=%s:%s\n' "$status" "$out"
+  out=$(_agent_process_tree_snapshot_pid grok) && status=0 || status=$?
+  printf 'grok=%s:%s\n' "$status" "$out"
+  out=$(_agent_name_from_process_tree) && status=0 || status=$?
+  printf 'tree=%s:%s\n' "$status" "$out"
+}
+NEW
+
+# Mock ps: serves MOCK_PS_TABLE for the snapshot form, refuses every per-pid
+# query (so the fallback walk never reads live processes), and logs calls.
+_mock_ps_dir="$_fixture_dir/bin"
+mkdir -p "$_mock_ps_dir"
+cat >"$_mock_ps_dir/ps" <<'SCRIPT'
+#!/usr/bin/env bash
+if [[ "$*" = "-axo pid=,ppid=,comm=" ]] && [ -n "${MOCK_PS_TABLE:-}" ]; then
+  printf 'snapshot\n' >>"$MOCK_PS_CALLS"
+  cat "$MOCK_PS_TABLE"
+  exit 0
+fi
+printf 'query\n' >>"$MOCK_PS_CALLS"
+exit 1
+SCRIPT
+chmod +x "$_mock_ps_dir/ps"
+
+# How procps prints a comm: control characters become "?".
+_ps_comm() {
+  printf '%s' "${1//[[:cntrl:]]/?}"
+}
+
+# Probe run as its own process, so $$ is the walk's start. It adds its own
+# entry to the fake /proc (FAKE_SELF selects how) and its own row to the
+# table, then prints the report for MODE: proc, ps, or ref.
+PROBE="$_fixture_dir/probe"
+cat >"$PROBE" <<'PROBE'
+#!/usr/bin/env bash
+mode="$1"
+self_comm="${FAKE_SELF_COMM-bash}"
+mkdir -p "$FAKE_ROOT/$$"
+case "${FAKE_SELF:-stat}" in
+  stat)
+    printf '%s (%s) S %s 1 1 0 -1 4194560 0\n' "$$" "$self_comm" "$FAKE_SELF_PPID" >"$FAKE_ROOT/$$/stat"
+    ;;
+  dir) mkdir -p "$FAKE_ROOT/$$/stat" ;;
+  missing) ;;
+  foreign)
+    # A non-Linux layout: no "pid (comm) state ppid" prefix.
+    printf '%s %s %s 1 1\n' "$self_comm" "$$" "$FAKE_SELF_PPID" >"$FAKE_ROOT/$$/stat"
+    ;;
+esac
+table=$(cat "$CASE_TABLE")
+self_row=$(printf '%7s %7s %s' "$$" "$FAKE_SELF_PPID" "${self_comm//[[:cntrl:]]/?}")
+table="$table${table:+
+}$self_row"
+case "$mode" in
+  ref)
+    . "$REF_LIB"
+    _ref_report "$table"
+    exit 0
+    ;;
+  ps) _AGENTGUARD_PROC_ROOT=/nonexistent ;;
+  proc) _AGENTGUARD_PROC_ROOT="$FAKE_ROOT" ;;
+esac
+# Both modes can reach `ps`: a self entry /proc cannot use sends the reader
+# there too.
+printf '%s\n' "$table" >"$MOCK_PS_TABLE"
+. "$HELPERS"
+. "$NEW_REPORT"
+_new_report
+# $PPID differs per probe run; name it so reports compare.
+key="$_HOOK_SESSION_KEY"
+[ "$key" != "codex-$PPID" ] || key=codex-PPID
+printf 'key=%s\n' "$key"
+PROBE
+chmod +x "$PROBE"
+
+# _case NAME [PID PPID COMM]...: build a fake /proc and a procps-style
+# table from the ancestor triples (the probe adds itself as a child of the
+# first pid), run the probe three ways, and require identical reports. A
+# COMM of @missing (the process exited mid-walk), @dir (an unreadable
+# entry, even for root), @garbage (a truncated entry), or @noperm (mode
+# 000, skipped as root) leaves that process out of the `ps` table, as ps
+# cannot read it either; @Z:NAME is a zombie named NAME. Sets CASE_REPORT to the agreed report, and
+# CASE_PS_CALLS and CASE_PROC_CALLS to the mock `ps` calls of those runs.
+_case() {
+  local name="$1" root table pid ppid comm proc ps ref
+  shift
+  root="$(_tmpdir)/proc"
+  table="$root.table"
+  mkdir -p "$root"
+  : >"$table"
+  FAKE_SELF_PPID="$1"
+  while [ "$#" -ge 3 ]; do
+    pid="$1" ppid="$2" comm="$3"
+    shift 3
+    case "$comm" in
+      @missing) continue ;;
+      @dir)
+        mkdir -p "$root/$pid/stat"
+        continue
+        ;;
+      @garbage)
+        mkdir -p "$root/$pid"
+        printf '%s (trunc' "$pid" >"$root/$pid/stat"
+        continue
+        ;;
+      @noperm)
+        if [ "$(id -u)" = 0 ]; then
+          _pass "$name: skipped (root reads mode-000 files)"
+          return 1
+        fi
+        mkdir -p "$root/$pid"
+        printf '%s (codex) S %s 1 1\n' "$pid" "$ppid" >"$root/$pid/stat"
+        chmod 000 "$root/$pid/stat"
+        continue
+        ;;
+      @Z:*)
+        # A zombie leader (its main thread exited while others run):
+        # procps prints it as "<comm> <defunct>".
+        comm="${comm#@Z:}"
+        mkdir -p "$root/$pid"
+        printf '%s (%s) Z %s %s %s 0 -1 4194560 0\n' "$pid" "$comm" "$ppid" "$pid" "$pid" >"$root/$pid/stat"
+        printf '%7s %7s %s <defunct>\n' "$pid" "$ppid" "$(_ps_comm "$comm")" >>"$table"
+        continue
+        ;;
+    esac
+    mkdir -p "$root/$pid"
+    printf '%s (%s) S %s %s %s 0 -1 4194560 0\n' "$pid" "$comm" "$ppid" "$pid" "$pid" >"$root/$pid/stat"
+    printf '%7s %7s %s\n' "$pid" "$ppid" "$(_ps_comm "$comm")" >>"$table"
+  done
+  # Bounded: a regression in a loop guard (cycles, self-parents) must fail
+  # fast instead of hanging the suite.
+  _probe() {
+    _with_timeout 60 env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
+      -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+      -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT \
+      AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
+      XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+      PATH="$_mock_ps_dir:$PATH" MOCK_PS_CALLS="$root.calls" \
+      MOCK_PS_TABLE="$root.ps" CASE_TABLE="$table" FAKE_ROOT="$root" \
+      FAKE_SELF_PPID="$FAKE_SELF_PPID" REF_LIB="$REF_LIB" NEW_REPORT="$NEW_REPORT" \
+      HELPERS="$HELPERS" "$PROBE" "$1" 2>/dev/null
+  }
+  ref=$(_probe ref)
+  : >"$root.calls"
+  ps=$(_probe ps)
+  CASE_PS_CALLS=$(tr '\n' ' ' <"$root.calls")
+  : >"$root.calls"
+  proc=$(_probe proc)
+  CASE_PROC_CALLS=$(tr '\n' ' ' <"$root.calls")
+  _assert_eq "$name: ps fallback matches the old walkers" "$ref" "$ps"
+  _assert_eq "$name: /proc reader matches the old walkers" "$ref" "$proc"
+  # With a usable self entry the reader itself must answer: a ps snapshot
+  # in that run would mean it gave up and the ps path matched instead.
+  # (Per-pid queries are the legitimate fallback for incomplete chains.)
+  case "${FAKE_SELF:-stat}:$CASE_PROC_CALLS" in
+    stat:*snapshot*) _fail "$name: /proc reader fell back to a ps snapshot" ;;
+  esac
+  CASE_REPORT="$proc"
+  [ -n "$CASE_REPORT" ] || _fail "$name: probe printed no report"
+}
+
+# Field of the last report: ancestor, codex, grok, tree, or key.
+_field() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "$1="*)
+        printf '%s' "${line#*=}"
+        return 0
+        ;;
+    esac
+  done <<<"$CASE_REPORT"
+  return 1
+}
+
+# Fake pids sit above every kernel's pid ceiling, like MOCK_AGENT_PID, so
+# no fixture can alias a live process.
+A=9100001 B=9100002 C=9100003 D=9100004
+
+echo "=== ancestry: agent ancestors at various depths ==="
+
+_case "codex parent" "$A" 1 codex 1 0 systemd
+_assert_eq "codex parent: ancestor key" "0:codex-$A" "$(_field ancestor)"
+_assert_eq "codex parent: session key" "codex-$A" "$(_field key)"
+_assert_eq "codex parent: /proc reader runs no ps" "" "$CASE_PROC_CALLS"
+
+_case "codex grandparent" "$A" "$B" bash "$B" 1 codex 1 0 init
+_assert_eq "codex grandparent: ancestor key" "0:codex-$B" "$(_field ancestor)"
+_assert_eq "codex grandparent: tree name" "0:codex" "$(_field tree)"
+
+_case "codex four up" "$A" "$B" zsh "$B" "$C" tmux "$C" "$D" sh "$D" 1 codex 1 0 init
+_assert_eq "codex four up: ancestor key" "0:codex-$D" "$(_field ancestor)"
+
+# Twenty-five shells deep, Codex at the top.
+_deep=()
+_p=9200000
+while [ "$_p" -lt 9200024 ]; do
+  _deep+=("$_p" "$((_p + 1))" bash)
+  _p=$((_p + 1))
+done
+_deep+=("$_p" 1 codex 1 0 init)
+_case "codex 25 deep" "${_deep[@]}"
+_assert_eq "codex 25 deep: ancestor key" "0:codex-$_p" "$(_field ancestor)"
+
+# The nearest agent wins for the ancestor key; detection still prefers Codex
+# anywhere over a nearer Grok.
+_case "grok below codex" "$A" "$B" grok "$B" 1 codex 1 0 init
+_assert_eq "grok below codex: ancestor key" "0:grok-$A" "$(_field ancestor)"
+_assert_eq "grok below codex: tree name" "0:codex" "$(_field tree)"
+
+_case "muse" "$A" 1 muse 1 0 init
+_assert_eq "muse: bare pid key" "0:$A" "$(_field ancestor)"
+_case "muse.real" "$A" 1 muse.real 1 0 init
+_assert_eq "muse.real: bare pid key" "0:$A" "$(_field ancestor)"
+_case "versioned muse" "$A" 1 muse-bin-1.4.3- 1 0 init
+_assert_eq "versioned muse: bare pid key" "0:$A" "$(_field ancestor)"
+_case "gemini" "$A" "$B" node "$B" 1 gemini 1 0 init
+_assert_eq "gemini: namespaced key" "0:gemini-$B" "$(_field ancestor)"
+_case "grok" "$A" 1 grok 1 0 init
+_assert_eq "grok: namespaced key" "0:grok-$A" "$(_field ancestor)"
+_assert_eq "grok: tree name" "0:grok" "$(_field tree)"
+
+echo "=== ancestry: no agent ancestor ==="
+
+_case "pid 1 parent" 1 1 0 init
+_assert_eq "pid 1 parent: no ancestor key" "1:" "$(_field ancestor)"
+_assert_eq "pid 1 parent: complete no-match" "1:" "$(_field codex)"
+_assert_eq "pid 1 parent: managed codex keys on PPID" "codex-PPID" "$(_field key)"
+
+_case "plain shells" "$A" "$B" bash "$B" 1 sshd 1 0 init
+_assert_eq "plain shells: complete no-match" "1:" "$(_field codex)"
+_assert_eq "plain shells: no per-pid ps walk" "snapshot " "$CASE_PS_CALLS"
+_assert_eq "plain shells: /proc reader runs no ps" "" "$CASE_PROC_CALLS"
+
+# A container root: the top process's parent is 0 without being pid 1.
+_case "namespace root" "$A" 0 containerd-shim
+_assert_eq "namespace root: complete no-match" "1:" "$(_field codex)"
+
+_case "self-parent loop" "$A" "$A" bash
+_assert_eq "self-parent loop: complete no-match" "1:" "$(_field codex)"
+
+_case "parent cycle" "$A" "$B" bash "$B" "$A" bash
+_assert_eq "parent cycle: complete no-match" "1:" "$(_field codex)"
+
+echo "=== ancestry: comm with spaces, parens, and control characters ==="
+
+# The parser splits on the LAST ")": these names try to fake a state and
+# ppid field inside comm.
+_case "comm with parens" "$A" "$B" 'x) S 1 (' "$B" 1 codex 1 0 init
+_assert_eq "comm with parens: walks past it" "0:codex-$B" "$(_field ancestor)"
+_case "comm faking a ppid" "$A" "$B" ') R 1 1 (' "$B" 1 codex 1 0 init
+_assert_eq "comm faking a ppid: real ppid used" "0:codex-$B" "$(_field ancestor)"
+_case "parenthesized codex" "$A" 1 '(codex)' 1 0 init
+_assert_eq "parenthesized codex: not codex" "1:" "$(_field ancestor)"
+_case "comm with a space" "$A" 1 'co dex' 1 0 init
+_assert_eq "comm with a space: not codex" "1:" "$(_field ancestor)"
+# The old walkers split names on whitespace, so padding around "codex"
+# still matched; the reader must collapse it the same way.
+_case "trailing space" "$A" 1 'codex ' 1 0 init
+_assert_eq "trailing space: still codex" "0:codex-$A" "$(_field ancestor)"
+_case "leading space" "$A" 1 ' codex' 1 0 init
+_assert_eq "leading space: still codex" "0:codex-$A" "$(_field ancestor)"
+_case "inner double space" "$A" 1 'my  codex' 1 0 init
+_assert_eq "inner double space: not codex" "1:" "$(_field ancestor)"
+_case "slash in comm" "$A" 1 'a/codex' 1 0 init
+_assert_eq "slash in comm: basename is codex" "0:codex-$A" "$(_field ancestor)"
+_case "tab in comm" "$A" "$B" "$(printf 'co\tdex')" "$B" 1 codex 1 0 init
+_assert_eq "tab in comm: walks past it" "0:codex-$B" "$(_field ancestor)"
+_case "newline in comm" "$A" "$B" "$(printf 'co\ndex')" "$B" 1 codex 1 0 init
+_assert_eq "newline in comm: walks past it" "0:codex-$B" "$(_field ancestor)"
+_case "codex, newline, x" "$A" 1 $'codex\nx' 1 0 init
+_assert_eq "codex, newline, x: not codex" "1:" "$(_field ancestor)"
+# A trailing newline must not be trimmed away into a plain "codex".
+_case "codex then newline" "$A" "$B" $'codex\n' "$B" 1 codex 1 0 init
+_assert_eq "codex then newline: not codex, the real one above is" "0:codex-$B" "$(_field ancestor)"
+# A zombie leader's name gains " <defunct>" in procps, so it never matched.
+_case "zombie codex" "$A" "$B" @Z:codex "$B" 1 codex 1 0 init
+_assert_eq "zombie codex: skipped like ps did" "0:codex-$B" "$(_field ancestor)"
+_case "zombie with spaces" "$A" 1 '@Z:codex ' 1 0 init
+_assert_eq "zombie with spaces: not codex" "1:" "$(_field ancestor)"
+FAKE_SELF_COMM='a) S 1 (' _case "odd self comm" "$A" 1 codex 1 0 init
+_assert_eq "odd self comm: walks from self" "0:codex-$A" "$(_field ancestor)"
+
+echo "=== ancestry: incomplete chains ==="
+
+# The parent exited mid-walk: its entry is gone, so the chain is cut short.
+# Detection reports "could not see" (2) and keeps its per-pid fallback; the
+# ancestor key fails, so the session key falls back.
+_case "parent exited" "$A" "$B" bash "$B" 1 @missing
+_assert_eq "parent exited: incomplete" "2:" "$(_field codex)"
+_assert_eq "parent exited: no ancestor key" "1:" "$(_field ancestor)"
+case "$CASE_PROC_CALLS" in
+  snapshot*) _fail "parent exited: /proc reader took a ps snapshot ($CASE_PROC_CALLS)" ;;
+  *query*) _pass "parent exited: /proc reader keeps the per-pid fallback" ;;
+  *) _fail "parent exited: no per-pid fallback ($CASE_PROC_CALLS)" ;;
+esac
+_case "self's parent exited" "$A" 1 @missing
+_assert_eq "self's parent exited: incomplete" "2:" "$(_field codex)"
+_case "unreadable entry" "$A" "$B" bash "$B" 1 @dir
+_assert_eq "unreadable entry: incomplete" "2:" "$(_field codex)"
+_case "truncated entry" "$A" "$B" bash "$B" 1 @garbage
+_assert_eq "truncated entry: incomplete" "2:" "$(_field codex)"
+if _case "mode-000 entry" "$A" "$B" bash "$B" 1 @noperm; then
+  _assert_eq "mode-000 entry: incomplete" "2:" "$(_field codex)"
+fi
+# A codex below the cut is still found.
+_case "codex below the cut" "$A" "$B" codex "$B" 1 @missing
+_assert_eq "codex below the cut: found" "0:codex-$A" "$(_field ancestor)"
+
+echo "=== ancestry: /proc unusable falls back to ps ==="
+
+for _self in missing dir foreign; do
+  FAKE_SELF="$_self" _case "self entry $_self" "$A" "$B" bash "$B" 1 codex 1 0 init
+  _assert_eq "self entry $_self: ps answers" "0:codex-$B" "$(_field ancestor)"
+  _assert_eq "self entry $_self: one snapshot" "snapshot " "$CASE_PROC_CALLS"
+done
+
+# No /proc at all (macOS, BSD): the ps fallback above already runs with a
+# missing proc root; this pins that it takes exactly one snapshot even when
+# every resolver runs.
+_case "no /proc" "$A" 1 codex 1 0 init
+_assert_eq "no /proc: one ps snapshot serves every resolver" "snapshot " "$CASE_PS_CALLS"
+
+echo "=== ancestry: intended differences ==="
+
+# Where /proc works but `ps -axo` does not (Termux's ps omits the chain, a
+# container may ship no ps), the old snapshot was empty and every resolver
+# fell back; the reader now answers from /proc. This is the one place keys
+# differ from the old code, so it is pinned rather than compared.
+_broken_root="$(_tmpdir)/proc"
+mkdir -p "$_broken_root/$A" "$_broken_root/1"
+printf '%s (codex) S 1 1 1 0 -1\n' "$A" >"$_broken_root/$A/stat"
+printf '1 (init) S 0 1 1 0 -1\n' >"$_broken_root/1/stat"
+: >"$_broken_root.calls"
+_broken=$(
+  env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
+    -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+    -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT \
+    AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
+    XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+    PATH="$_mock_ps_dir:$PATH" MOCK_PS_CALLS="$_broken_root.calls" \
+    MOCK_PS_TABLE='' CASE_TABLE=/dev/null FAKE_ROOT="$_broken_root" \
+    FAKE_SELF_PPID="$A" REF_LIB="$REF_LIB" NEW_REPORT="$NEW_REPORT" \
+    HELPERS="$HELPERS" "$PROBE" proc 2>/dev/null
+)
+CASE_REPORT="$_broken"
+_assert_eq "broken ps: the reader still finds codex" "0:codex-$A" "$(_field ancestor)"
+_assert_eq "broken ps: managed codex keys on the codex pid" "codex-$A" "$(_field key)"
+_assert_eq "broken ps: no ps call at all" "" "$(tr '\n' ' ' <"$_broken_root.calls")"
+
+# The reader stops after 256 processes (a pathological or faked tree would
+# otherwise cost a quadratic scan), so a Codex 300 levels up reads as
+# incomplete rather than found: detection takes its per-pid fallback.
+_deep_root="$(_tmpdir)/proc"
+_p=9300000
+while [ "$_p" -lt 9300300 ]; do
+  mkdir -p "$_deep_root/$_p"
+  printf '%s (bash) S %s 1 1 0 -1\n' "$_p" "$((_p + 1))" >"$_deep_root/$_p/stat"
+  _p=$((_p + 1))
+done
+mkdir -p "$_deep_root/$_p" "$_deep_root/1"
+printf '%s (codex) S 1 1 1 0 -1\n' "$_p" >"$_deep_root/$_p/stat"
+printf '1 (init) S 0 1 1 0 -1\n' >"$_deep_root/1/stat"
+CASE_REPORT=$(
+  _with_timeout 60 env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID \
+    -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE -u CLAUDE_CODE_CURRENT_SESSION_ID \
+    -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR -u GROK_SESSION_ID \
+    -u MUSE_SESSION_ID -u AGENT AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
+    XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+    PATH="$_mock_ps_dir:$PATH" MOCK_PS_CALLS="$_deep_root.calls" \
+    MOCK_PS_TABLE='' CASE_TABLE=/dev/null FAKE_ROOT="$_deep_root" \
+    FAKE_SELF_PPID=9300000 REF_LIB="$REF_LIB" NEW_REPORT="$NEW_REPORT" \
+    HELPERS="$HELPERS" "$PROBE" proc 2>/dev/null
+)
+_assert_eq "depth cap: a codex 300 levels up is incomplete" "2:" "$(_field codex)"
+_assert_eq "depth cap: no ancestor key" "1:" "$(_field ancestor)"
+
+echo "=== ancestry: walker guards ==="
+
+# The walker trusts nothing it did not just read: a snapshot that does not
+# start at this process (inherited or injected) is incomplete (2), as the
+# old walkers reported for a table without the start pid.
+_guard=$(bash -c '
+  source "$1"
+  source "$2"
+  _AGENT_PROCESS_SNAPSHOT_FETCHED=1
+  _AGENT_PROCESS_SNAPSHOT="9100001 1 codex"
+  _agent_chain_find _agent_chain_is codex && new=0 || new=$?
+  _ref_match codex "$_AGENT_PROCESS_SNAPSHOT" >/dev/null && ref=0 || ref=$?
+  printf "%s %s" "$new" "$ref"
+' _ "$AGENTGUARD_ROOT/lib/agentguard/detect.sh" "$REF_LIB")
+_assert_eq "walker: a chain not starting at \$\$ is incomplete, like the old walk" "2 2" "$_guard"
+
+echo "=== ancestry: live /proc against live ps ==="
+
+# Rename real ancestors (comm is writable through /proc/self/comm) and
+# compare the new reader against the old walkers over the real `ps` table,
+# all inside one probe process. Below a "codex " ancestor (which the old
+# walkers matched after trimming) sit a tab and a trailing-newline "codex"
+# (which procps prints as "codex?", so it never matched): a wrong rendering
+# model for either would change the key, so this checks the model the fake
+# cases above rely on against the real procps.
+LIVE_PROBE="$_fixture_dir/live-probe"
+cat >"$LIVE_PROBE" <<'LIVE'
+#!/usr/bin/env bash
+. "$HELPERS"
+. "$NEW_REPORT"
+. "$REF_LIB"
+proc_report=$(_new_report)
+unset _AGENT_PROCESS_SNAPSHOT_FETCHED
+_AGENTGUARD_PROC_ROOT=/nonexistent
+ps_report=$(_new_report)
+ref_report=$(_ref_report "$(ps -axo pid=,ppid=,comm= 2>/dev/null)" | grep -v '^key=')
+printf '%s\n--\n%s\n--\n%s\n' "$proc_report" "$ps_report" "$ref_report"
+LIVE
+chmod +x "$LIVE_PROBE"
+
+_live_ok=''
+if [ -r /proc/self/stat ] && command -v ps >/dev/null 2>&1 &&
+  [ -n "$(ps -axo pid= 2>/dev/null | head -n 1)" ] &&
+  bash -c 'printf x >/proc/self/comm' 2>/dev/null; then
+  _live_ok=1
+fi
+if [ -n "$_live_ok" ]; then
+  # Each wrapper renames itself, then runs the rest as a child (the trailing
+  # `:` keeps bash from exec'ing its last command in place).
+  RENAME="$_fixture_dir/rename"
+  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s" "$1" >/proc/self/comm' \
+    'shift' '"$@"' ':' >"$RENAME"
+  chmod +x "$RENAME"
+  _live=$(
+    env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
+      -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+      -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT -u AGENTGUARD_NAME \
+      AGENTGUARD_PROCESS_DETECT=1 XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+      HELPERS="$HELPERS" NEW_REPORT="$NEW_REPORT" REF_LIB="$REF_LIB" \
+      "$RENAME" "codex " "$RENAME" $'co\tdex' "$RENAME" $'codex\n' \
+      "$RENAME" " co  dex" "$RENAME" "x) S 1 (" "$LIVE_PROBE" 2>/dev/null
+  )
+  [ -n "$_live" ] || _fail "live: probe printed no report"
+  _live_proc=${_live%%"
+--"*}
+  _live_rest=${_live#*"--
+"}
+  _live_ps=${_live_rest%%"
+--"*}
+  _live_ref=${_live_rest#*"--
+"}
+  _assert_eq "live: ps fallback matches the old walkers" "$_live_ref" "$_live_ps"
+  # Where this host's `ps -axo` cannot show the chain at all (Termux's ps
+  # omits it), the old walkers reported "incomplete" and the reader sees
+  # the chain: that is the intended difference, pinned by the broken-ps
+  # case above. Everywhere else the two must agree exactly.
+  case "$_live_ref" in
+    *"codex=2:"*)
+      case "$_live_proc" in
+        *"codex=0:"*) _pass "live: ps cannot see the chain here; the /proc reader can" ;;
+        *) _assert_eq "live: /proc reader matches the old walkers" "$_live_ref" "$_live_proc" ;;
+      esac
+      ;;
+    *) _assert_eq "live: /proc reader matches the old walkers" "$_live_ref" "$_live_proc" ;;
+  esac
+  case "$_live_proc" in
+    *"ancestor=0:codex-"*) _pass "live: renamed 'codex ' ancestor keys the session" ;;
+    *) _fail "live: renamed 'codex ' ancestor not found ($_live_proc)" ;;
+  esac
+else
+  _pass "live: skipped (needs a readable /proc, ps, and a writable comm)"
+fi
+
+_test_summary

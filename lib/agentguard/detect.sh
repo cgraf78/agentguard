@@ -22,12 +22,123 @@
 # produce Codex-shaped hook JSON even before regenerated config can inject
 # AGENTGUARD_NAME=codex explicitly.
 
-_agent_match_process_snapshot() {
-  local target="$1"
-  local snapshot="$2"
+# Ancestry snapshot
+# -----------------
+# Every process-tree consumer (the detectors below and the hook ancestor
+# resolver in hook-helpers.sh) only walks upward from $$, so the snapshot is
+# just that chain: one "pid ppid name" line per process, in walk order from
+# $$, where name is the executable name as procps `ps -o comm=` prints it
+# in a UTF-8 locale (control characters as "?", a zombie as
+# "name <defunct>"), with whitespace runs collapsed to one space and the
+# ends trimmed (the field split the old awk walkers applied), so both
+# sources resolve the same keys. The chain stops at pid 0, a process
+# that is its own parent, or a pid already in the chain; it stops early
+# (incomplete) when the next ancestor cannot be read, and walkers report that
+# as status 2 so callers keep their per-pid fallback.
+#
+# Linux, WSL, Android, and busybox systems read the chain from /proc with
+# builtins only: no fork, and the cost scales with the chain depth (about 10
+# processes) rather than the host's process count. A full-host
+# `ps -axo pid=,ppid=,comm=` costs ~100 ms on a host with ~2,500 processes,
+# more when parallel MCP hooks contend, and was paid on every hook that has
+# no session id (Codex does not export one to hooks). Hosts without a
+# readable /proc/$$/stat in the Linux format (macOS, BSD) keep the `ps`
+# snapshot, reduced to the same chain by one awk pass at fetch time. Where
+# both work they resolve identical keys; where /proc works but `ps -axo`
+# cannot show the chain (Termux's ps, a container without ps), detection
+# now answers from /proc instead of falling back as if no agent ran.
+#
+# _AGENTGUARD_PROC_ROOT overrides /proc for tests: point it at a fake tree,
+# or at a missing directory to exercise the `ps` fallback on Linux. It is
+# honored in production too, so the environment can fake the ancestry; that
+# is the same class as a `ps` earlier on PATH (or AGENTGUARD_NAME), which
+# the guardrail threat model already accepts.
 
-  [ -n "$snapshot" ] || return 2
-  printf '%s\n' "$snapshot" | awk -v start="$$" -v target="$target" '
+# Fill _AGENT_PROCESS_SNAPSHOT from /proc. Returns 1, leaving the snapshot
+# untouched, when this process's own stat entry is missing, unreadable, or
+# not in the Linux "pid (comm) state ppid ..." format, so the caller falls
+# back to `ps`. An unreadable or vanished ancestor (a parent that exits
+# mid-walk, or a hidepid /proc on Android) ends the chain early instead.
+_agent_proc_ancestry() {
+  local root="${_AGENTGUARD_PROC_ROOT:-/proc}" pid="$$" stat rest state ppid name
+  # $'\n' in a variable, not inside "${...}": that form depends on the
+  # caller's `shopt extquote`.
+  local chain='' seen=' ' nl=$'\n' depth=0
+  while :; do
+    # -d '' reads the whole entry: a comm containing a newline must not cut
+    # the line short. read fails at EOF without a NUL, so test the content.
+    stat=''
+    { IFS= read -r -d '' stat <"$root/$pid/stat"; } 2>/dev/null
+    # comm (field 2) may contain spaces and parens, so it runs from the first
+    # "(" to the LAST ")"; the state and ppid follow that last ")".
+    case "$stat" in
+      "$pid ("*")"*) ;;
+      *)
+        [ -n "$chain" ] || return 1
+        break
+        ;;
+    esac
+    name="${stat#*\(}"
+    name="${name%\)*}"
+    rest="${stat##*\)}"
+    rest="${rest# }"
+    state="${rest%% *}"
+    rest="${rest#* }"
+    ppid="${rest%% *}"
+    case "$ppid" in
+      '' | *[!0-9]*)
+        [ -n "$chain" ] || return 1
+        break
+        ;;
+    esac
+    # Match what the `ps` path yields for the same process: procps prints
+    # control characters as "?" and marks a zombie (an ancestor whose main
+    # thread exited while others run) " <defunct>", and the old awk walkers
+    # split the name on whitespace and rejoined it with single spaces.
+    [ "$state" != Z ] || name="$name <defunct>"
+    case "$name" in
+      *[[:cntrl:]]*) name="${name//[[:cntrl:]]/?}" ;;
+    esac
+    case "$name" in
+      " "* | *" " | *"  "*)
+        while :; do
+          case "$name" in
+            *"  "*) name="${name//  / }" ;;
+            *) break ;;
+          esac
+        done
+        name="${name# }"
+        name="${name% }"
+        ;;
+    esac
+    chain="$chain$pid $ppid $name$nl"
+    seen="$seen$pid "
+    case "$ppid" in
+      0 | "$pid") break ;;
+    esac
+    # A pid already in the chain (a pid-reuse race) ends it, as it ended the
+    # old awk walk.
+    case "$seen" in
+      *" $ppid "*) break ;;
+    esac
+    # Real chains are a few dozen deep at most. The cap bounds the quadratic
+    # seen-list scan on a pathological (or faked) tree; stopping there reads
+    # as incomplete, so detection takes its per-pid fallback and only an
+    # agent more than 256 levels up goes unkeyed.
+    depth=$((depth + 1))
+    [ "$depth" -lt 256 ] || break
+    pid="$ppid"
+  done
+  _AGENT_PROCESS_SNAPSHOT="${chain%"$nl"}"
+}
+
+# Fill _AGENT_PROCESS_SNAPSHOT from one `ps` table, reduced to the ancestor
+# chain in the same format as _agent_proc_ancestry. A failed `ps` leaves it
+# empty, as before the reduction: pipefail is scoped to the $() subshell.
+_agent_ps_ancestry() {
+  _AGENT_PROCESS_SNAPSHOT=$(
+    set -o pipefail
+    ps -axo pid=,ppid=,comm= 2>/dev/null | awk -v start="$$" '
     {
       pid = $1
       parent[pid] = $2
@@ -36,63 +147,102 @@ _agent_match_process_snapshot() {
       command[pid] = $0
     }
     END {
-      if (!(start in command)) exit 2
       pid = start
-      while (pid != "" && pid != "0" && !seen[pid]++) {
-        name = command[pid]
-        sub(/^.*\//, "", name)
-        if (name == target) {
-          print pid
-          found = 1
-          break
-        }
-        if (!(pid in parent)) {
-          incomplete = 1
-          break
-        }
+      while (pid in command && !seen[pid]++) {
+        print pid " " parent[pid] " " command[pid]
         next_pid = parent[pid]
-        if (next_pid == pid) break
-        if (next_pid != "" && next_pid != "0" && !(next_pid in command)) {
-          incomplete = 1
-          break
-        }
+        if (next_pid == "" || next_pid == "0" || next_pid == pid) break
         pid = next_pid
       }
-      exit(found ? 0 : (incomplete ? 2 : 1))
     }
   '
+  ) || _AGENT_PROCESS_SNAPSHOT=''
 }
 
-# One process-table snapshot per process, shared by every detector in this
-# file and by the hook ancestor resolver. A hook's parent chain is fixed once
-# the hook is spawned, so ancestors cannot change mid-hook: re-running
-# `ps -axo` per resolution only re-reads the same table at ~95 ms a snapshot
-# on a loaded host. Callers must invoke this in the current shell (never in
-# $(), whose assignment would die with the subshell) and then read
-# $_AGENT_PROCESS_SNAPSHOT. A failed fetch caches as empty, and every caller
-# already treats an empty snapshot as "unresolved" with its usual fallback.
+# One ancestry snapshot per process, shared by every detector in this file
+# and by the hook ancestor resolver. A hook's parent chain is fixed once the
+# hook is spawned, so ancestors cannot change mid-hook. Callers must invoke
+# this in the current shell (never in $(), whose assignment would die with
+# the subshell) and then walk it with _agent_chain_find. A failed fetch
+# caches as empty, and every caller already treats an empty snapshot as
+# "unresolved" with its usual fallback.
 _agent_process_snapshot() {
   if [ -z "${_AGENT_PROCESS_SNAPSHOT_FETCHED:-}" ]; then
     _AGENT_PROCESS_SNAPSHOT_FETCHED=1
-    _AGENT_PROCESS_SNAPSHOT=$(ps -axo pid=,ppid=,comm= 2>/dev/null) || _AGENT_PROCESS_SNAPSHOT=''
+    _AGENT_PROCESS_SNAPSHOT=''
+    _agent_proc_ancestry || _agent_ps_ancestry
   fi
-  [ -n "$_AGENT_PROCESS_SNAPSHOT" ]
+  [ -n "${_AGENT_PROCESS_SNAPSHOT:-}" ]
+}
+
+# Walk the cached snapshot upward from $$, calling MATCHER NAME [ARG] for
+# each process with the basename of its executable name, until MATCHER
+# succeeds. Pure parameter expansion, so callers can resolve keys without a
+# fork. On a match, sets _AGENT_CHAIN_PID and _AGENT_CHAIN_NAME and returns
+# 0. Returns 1 when the chain ends without a match, and 2 when it is
+# incomplete (empty, cut short by an unreadable ancestor, or malformed), so
+# callers can tell "no agent ancestor" from "could not see the ancestors".
+_agent_chain_find() {
+  local matcher="$1" arg="${2:-}" rest="${_AGENT_PROCESS_SNAPSHOT:-}"
+  local line pid ppid name expect="$$" seen=' ' nl=$'\n'
+  _AGENT_CHAIN_PID=''
+  _AGENT_CHAIN_NAME=''
+  while [ -n "$rest" ]; do
+    line="${rest%%"$nl"*}"
+    case "$rest" in
+      *"$nl"*) rest="${rest#*"$nl"}" ;;
+      *) rest='' ;;
+    esac
+    pid="${line%% *}"
+    line="${line#* }"
+    ppid="${line%% *}"
+    name="${line#"$ppid"}"
+    name="${name# }"
+    [ "$pid" = "$expect" ] || return 2
+    name="${name##*/}"
+    if "$matcher" "$name" "$arg"; then
+      _AGENT_CHAIN_PID="$pid"
+      _AGENT_CHAIN_NAME="$name"
+      return 0
+    fi
+    case "$ppid" in
+      '' | 0 | "$pid") return 1 ;;
+    esac
+    seen="$seen$pid "
+    case "$seen" in
+      *" $ppid "*) return 1 ;;
+    esac
+    expect="$ppid"
+  done
+  return 2
+}
+
+# _agent_chain_find matcher: the executable name is exactly ARG.
+_agent_chain_is() {
+  [ "$1" = "$2" ]
+}
+
+# Nearest ancestor named TARGET from the snapshot alone: sets
+# _AGENT_CHAIN_PID; returns 2 when the snapshot cannot answer.
+_agent_process_tree_snapshot_find() {
+  _agent_process_snapshot || return 2
+  _agent_chain_find _agent_chain_is "$1"
 }
 
 _agent_process_tree_snapshot_pid() {
-  local target="$1"
-
-  _agent_process_snapshot || return 2
-  _agent_match_process_snapshot "$target" "$_AGENT_PROCESS_SNAPSHOT"
+  _agent_process_tree_snapshot_find "$1" || return
+  printf '%s\n' "$_AGENT_CHAIN_PID"
 }
 
 _agent_process_tree_walk_pid() {
   local target="$1"
   local pid parent comm
 
-  # Fall back for minimal or older `ps` implementations without a portable
-  # all-process snapshot. This path is slower but preserves detection rather
-  # than turning a missing `ps -a` capability into a false human classification.
+  # Fall back when the ancestry snapshot is empty or incomplete: minimal or
+  # older `ps` implementations without a portable all-process table, or an
+  # ancestor the snapshot could not read. This path is slower but preserves
+  # detection rather than turning a missing capability into a false human
+  # classification.
   pid="$$"
   while [ -n "$pid" ] && [ "$pid" != "0" ]; do
     # Match on the executable NAME only, never the argument text. An earlier
@@ -115,14 +265,20 @@ _agent_process_tree_walk_pid() {
   return 1
 }
 
-_agent_process_tree_pid() {
-  local target="$1"
-  local snapshot_status
+# Nearest ancestor named TARGET: sets _AGENT_CHAIN_PID. Forks only when the
+# snapshot cannot answer and the per-pid `ps` walk has to.
+_agent_process_tree_find() {
+  local target="$1" snapshot_status=0
 
-  _agent_process_tree_snapshot_pid "$target" && return 0
-  snapshot_status=$?
+  _agent_process_tree_snapshot_find "$target" || snapshot_status=$?
   [ "$snapshot_status" -ne 2 ] && return "$snapshot_status"
-  _agent_process_tree_walk_pid "$target"
+  _AGENT_CHAIN_PID=$(_agent_process_tree_walk_pid "$target") || return 1
+  _AGENT_CHAIN_NAME="$target"
+}
+
+_agent_process_tree_pid() {
+  _agent_process_tree_find "$1" || return
+  printf '%s\n' "$_AGENT_CHAIN_PID"
 }
 
 _agent_codex_process_pid() {
@@ -137,21 +293,17 @@ _agent_grok_process_pid() {
 }
 
 _agent_name_from_process_tree() {
-  local snapshot snapshot_status=0 match_status target
+  local snapshot_status=0 match_status target
 
   [ "${AGENTGUARD_PROCESS_DETECT:-1}" != "0" ] || return 1
 
-  # One process snapshot, then Codex before Grok on that same table. A second
-  # `ps` per runtime would make every human `hm` invocation pay for Grok even
-  # when the tree is already a complete non-match.
-  snapshot=''
+  # One ancestry snapshot, then Codex before Grok on that same chain. A
+  # second fetch per runtime would make every human `hm` invocation pay for
+  # Grok even when the chain is already a complete non-match.
   if _agent_process_snapshot; then
-    snapshot="$_AGENT_PROCESS_SNAPSHOT"
-  fi
-  if [ -n "$snapshot" ]; then
     for target in codex grok; do
-      _agent_match_process_snapshot "$target" "$snapshot" >/dev/null
-      match_status=$?
+      match_status=0
+      _agent_chain_find _agent_chain_is "$target" || match_status=$?
       case "$match_status" in
         0)
           echo "$target"
