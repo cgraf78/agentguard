@@ -45,26 +45,39 @@ _run_hook_unmanaged() {
 echo "=== perf-regression: one ps snapshot per hook ==="
 
 # Mock ps serves a fixed table (a fake child under a codex ancestor) and logs
-# every snapshot call.
+# every call, tagged as a snapshot or a per-pid query; mock awk logs every
+# call and delegates to the real one.
 _mock_ps_dir=$(_tmpdir)
 _mock_ps_calls="$_mock_ps_dir/calls"
+_mock_awk_calls="$_mock_ps_dir/awk-calls"
+_real_awk=$(command -v awk)
 cat >"$_mock_ps_dir/ps" <<'SCRIPT'
 #!/usr/bin/env bash
 if [[ "$*" = "-axo pid=,ppid=,comm=" ]]; then
-  printf 'call\n' >>"$MOCK_PS_CALLS"
+  printf 'snapshot\n' >>"$MOCK_PS_CALLS"
   printf '%s %s %s\n' "$MOCK_CHILD_PID" "$MOCK_AGENT_PID" bash
   printf '%s %s %s\n' "$MOCK_AGENT_PID" 1 /usr/local/bin/codex
   printf '%s %s %s\n' 1 0 init
   exit 0
 fi
+printf 'query\n' >>"$MOCK_PS_CALLS"
 exit 1
 SCRIPT
-chmod +x "$_mock_ps_dir/ps"
+cat >"$_mock_ps_dir/awk" <<SCRIPT
+#!/usr/bin/env bash
+printf 'call\\n' >>"$_mock_awk_calls"
+exec "$_real_awk" "\$@"
+SCRIPT
+chmod +x "$_mock_ps_dir/ps" "$_mock_ps_dir/awk"
 
 _ps_snapshots_for_hook() {
-  # $1: hook, $2: stdin payload. Prints the snapshot-call count.
-  local hook="$1" input="$2"
+  # $1: hook, $2: stdin payload, $3: _AGENTGUARD_PROC_ROOT (default: a
+  # missing dir, i.e. the `ps` fallback), then extra env operands. Prints
+  # "<ps snapshots> <all ps calls> <awk calls>".
+  local hook="$1" input="$2" proc_root="${3:-/nonexistent}"
+  shift 3 2>/dev/null || shift "$#"
   : >"$_mock_ps_calls"
+  : >"$_mock_awk_calls"
   # NOTE: the mock table does not contain the hook's own pid, so resolutions
   # fall back without matching; the count signal is exact regardless and
   # load-independent.
@@ -73,17 +86,52 @@ _ps_snapshots_for_hook() {
     "PATH=$_mock_ps_dir:$PATH"
     "MOCK_PS_CALLS=$_mock_ps_calls"
     "MOCK_CHILD_PID=$MOCK_WRAPPER_PID"
+    "_AGENTGUARD_PROC_ROOT=$proc_root"
+    "$@"
   )
   _run_hook_unmanaged "$hook" "$input"
-  wc -l <"$_mock_ps_calls" | tr -d ' '
+  printf '%s %s %s\n' "$(grep -c '^snapshot$' "$_mock_ps_calls")" \
+    "$(wc -l <"$_mock_ps_calls" | tr -d ' ')" \
+    "$(wc -l <"$_mock_awk_calls" | tr -d ' ')"
 }
 pre_edit_input='{"tool_input":{"file_path":"/tmp/perf-regression/a.py"}}'
-count=$(_ps_snapshots_for_hook "$PRE_EDIT" "$pre_edit_input")
+read -r count _ <<<"$(_ps_snapshots_for_hook "$PRE_EDIT" "$pre_edit_input")"
 _assert_eq "ps: unmanaged pre-edit takes exactly one snapshot" "1" "$count"
 
 pre_bash_input='{"tool_input":{"command":"ls -la"}}'
-count=$(_ps_snapshots_for_hook "$PRE_BASH" "$pre_bash_input")
+read -r count _ <<<"$(_ps_snapshots_for_hook "$PRE_BASH" "$pre_bash_input")"
 _assert_eq "ps: unmanaged pre-bash takes exactly one snapshot" "1" "$count"
+
+# Where /proc answers, the ancestry costs no `ps` and no awk at all: the
+# chain is read with builtins and walked with parameter expansion. The hook's
+# pid cannot be predicted for a fake tree, so this uses the live /proc, and
+# only where this shell's own chain reads complete (a hidepid /proc, as on
+# Android, hides ancestors and legitimately sends hooks to the per-pid `ps`
+# walk). The hook descends from this shell, so its chain is complete too.
+_live_chain_status=$(
+  bash -c '
+  source "$1"
+  _agent_process_snapshot || exit 2
+  _agent_chain_find _agent_chain_is agentguard-no-such-process
+' _ "$AGENTGUARD_ROOT/lib/agentguard/detect.sh" >/dev/null 2>&1
+  echo $?
+)
+if [ -r /proc/self/stat ] && [ "$_live_chain_status" = 1 ]; then
+  read -r _ count awk_count <<<"$(_ps_snapshots_for_hook "$PRE_BASH" "$pre_bash_input" /proc)"
+  _assert_eq "proc: unmanaged pre-bash runs no ps" "0" "$count"
+  _assert_eq "proc: unmanaged pre-bash runs no awk" "0" "$awk_count"
+  read -r _ count awk_count <<<"$(_ps_snapshots_for_hook "$PRE_EDIT" "$pre_edit_input" /proc)"
+  _assert_eq "proc: unmanaged pre-edit runs no ps" "0" "$count"
+  _assert_eq "proc: unmanaged pre-edit runs no awk" "0" "$awk_count"
+  # The live Codex shape: managed name, no session id anywhere, so the key
+  # comes from the Codex ancestor (or $PPID) at source time.
+  mcp_input='{"tool_name":"mcp__srv__tool","tool_input":{}}'
+  read -r _ count awk_count <<<"$(_ps_snapshots_for_hook "$PRE_MCP" "$mcp_input" /proc AGENTGUARD_NAME=codex)"
+  _assert_eq "proc: codex pre-mcp without a session id runs no ps" "0" "$count"
+  _assert_eq "proc: codex pre-mcp without a session id runs no awk" "0" "$awk_count"
+else
+  _pass "proc: skipped (no readable, complete /proc ancestry)"
+fi
 
 echo "=== perf-regression: single jq parse pass ==="
 

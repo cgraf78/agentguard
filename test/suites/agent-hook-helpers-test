@@ -739,7 +739,10 @@ _assert_eq "state_dir: codex process key fallback" "0" "$?"
 # executable NAME (comm) only, never argv, so a bash process with "codex" in its
 # arguments must not yield a codex-* session key when process detection runs.
 # Mock `ps` so this assertion is independent of whether the suite itself is
-# currently being run from Codex.
+# currently being run from Codex. Every mock-`ps` case in this file points
+# _AGENTGUARD_PROC_ROOT at a missing directory, so Linux takes the `ps`
+# fallback too instead of reading the live /proc ancestry
+# (agent-ancestry-snapshot-test covers the /proc path).
 state_mock_ps_args_dir=$(_tmpdir)
 cat >"$state_mock_ps_args_dir/ps" <<'SCRIPT'
 #!/usr/bin/env bash
@@ -772,7 +775,7 @@ chmod +x "$state_mock_ps_args_dir/ps"
     -u CLAUDE_CODE_CURRENT_SESSION_ID -u AGENTGUARD_NAME \
     AGENTGUARD_PROCESS_DETECT=1 \
     bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     source "$2"
     if _hook_codex_process_key >/dev/null 2>&1; then
@@ -2630,9 +2633,9 @@ _assert_eq "agent_name: codex override wins over claude env" "0" "$?"
 ) | _stdin_contains PASS
 _assert_eq "agent_name: codex thread id wins over claude env" "0" "$?"
 
-# Exercise the native ps path. Container process namespaces can legitimately
-# omit host ancestors, in which case the compatibility walk must preserve the
-# same no-match result.
+# Exercise the native snapshot path (/proc on Linux, `ps` elsewhere).
+# Container process namespaces can legitimately omit host ancestors, in which
+# case the compatibility walk must preserve the same no-match result.
 (
   source "$HELPERS"
   _agent_process_tree_snapshot_pid "agentguard-no-such-process-$$" >/dev/null
@@ -2644,7 +2647,7 @@ _assert_eq "agent_name: codex thread id wins over claude env" "0" "$?"
     [ "$snapshot_status" -eq 1 ]
   fi
 )
-_assert_eq "agent_name: native ps snapshot or fallback preserves no match" "0" "$?"
+_assert_eq "agent_name: native snapshot or fallback preserves no match" "0" "$?"
 
 # _hook_agent_name falls back to the process tree for Codex. This covers
 # already-running Codex sessions whose hook subprocesses do not inherit a
@@ -2689,7 +2692,7 @@ chmod +x "$MOCK_PS_DIR/ps"
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     source "$2"
     [ "$(_hook_agent_name)" = "codex" ] && echo "PASS" || echo "FAIL"
@@ -2726,7 +2729,7 @@ snapshot_agent=$(
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT MOCK_PS_SNAPSHOT_CALLS
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     : >"$MOCK_PS_SNAPSHOT_CALLS"
     source "$2"
@@ -2746,7 +2749,7 @@ snapshot_agent=$(
   MOCK_SNAPSHOT_UNRELATED=1
   export AGENTGUARD_PROCESS_DETECT MOCK_PS_SNAPSHOT_CALLS MOCK_SNAPSHOT_UNRELATED
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     : >"$MOCK_PS_SNAPSHOT_CALLS"
     source "$2"
@@ -2799,7 +2802,7 @@ chmod +x "$MOCK_PS_INCOMPLETE_DIR/ps"
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     source "$2"
     [ "$(_hook_agent_name)" = "codex" ] && echo "PASS" || echo "FAIL"
@@ -2815,7 +2818,7 @@ _assert_eq "agent_name: incomplete snapshot uses process fallback" "0" "$?"
   MOCK_SNAPSHOT_MODE=partial-chain
   export AGENTGUARD_PROCESS_DETECT MOCK_SNAPSHOT_MODE
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     source "$2"
     [ "$(_hook_agent_name)" = "codex" ] && echo "PASS" || echo "FAIL"
@@ -2861,7 +2864,7 @@ chmod +x "$MOCK_PS_ARGS_DIR/ps"
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     source "$2"
     [ "$(_hook_agent_name)" = "agent" ] && echo "PASS" || echo "FAIL"
@@ -2905,7 +2908,7 @@ chmod +x "$MOCK_PS_COMM_DIR/ps"
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
   bash -c '
-    export MOCK_CHILD_PID="$$"
+    export MOCK_CHILD_PID="$$" _AGENTGUARD_PROC_ROOT=/nonexistent
     PATH="$1:$PATH"
     source "$2"
     [ "$(_hook_agent_name)" = "codex" ] && echo "PASS" || echo "FAIL"

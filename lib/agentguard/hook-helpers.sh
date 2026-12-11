@@ -445,7 +445,11 @@ fi
 # AGENTGUARD_NAME=codex, which lets us use process ancestry intentionally; for
 # unmanaged environments, keep process-name probing opt-out capable so a random
 # parent command containing "codex" cannot silently claim the hook.
-_hook_codex_process_key() {
+#
+# Sets _HOOK_CODEX_KEY in the current shell (empty on failure) instead of
+# printing, so the source-time state refresh resolves it without a fork.
+_hook_resolve_codex_key() {
+  _HOOK_CODEX_KEY=''
   case "${AGENTGUARD_NAME:-}" in
     codex) ;;
     claude | gemini | grok | muse) return 1 ;;
@@ -456,20 +460,24 @@ _hook_codex_process_key() {
       ;;
   esac
 
-  local saw_codex=''
-  saw_codex=$(_agent_codex_process_pid 2>/dev/null || true)
-
-  if [ -n "$saw_codex" ]; then
-    printf 'codex-%s\n' "$saw_codex"
+  if _agent_process_tree_find codex 2>/dev/null && [ -n "$_AGENT_CHAIN_PID" ]; then
+    _HOOK_CODEX_KEY="codex-$_AGENT_CHAIN_PID"
   elif [ "${AGENTGUARD_NAME:-}" = "codex" ]; then
     # Explicitly managed Codex hooks are allowed to fall back to the immediate
     # parent if argv inspection cannot see a `codex` binary. This keeps tests,
     # packaged launchers, and future process names stable without forcing every
     # hook runner to expose a Codex-specific session variable.
-    printf 'codex-%s\n' "$PPID"
+    _HOOK_CODEX_KEY="codex-$PPID"
   else
     return 1
   fi
+}
+
+# Printing form of _hook_resolve_codex_key. Library code uses the resolver;
+# this form exists for the test suites, which compare printed keys.
+_hook_codex_process_key() {
+  _hook_resolve_codex_key || return 1
+  printf '%s\n' "$_HOOK_CODEX_KEY"
 }
 
 # Per-user root for hook session state. Session markers, counters, and edit
@@ -615,39 +623,38 @@ _hook_session_key_safe() {
 # synthesize a claude-* key
 # (Claude sessions always carry a session id), so emitting one would plant
 # state no hook reads.
-_hook_agent_ancestor_key() {
+#
+# Sets _HOOK_ANCESTOR_KEY in the current shell (empty on failure) instead of
+# printing, so the state refresh resolves it without a fork. An incomplete
+# chain is a plain failure here: every caller already falls back to a
+# runtime-specific key or `$$`.
+_hook_resolve_ancestor_key() {
+  _HOOK_ANCESTOR_KEY=''
   [ "${AGENTGUARD_PROCESS_DETECT:-1}" != "0" ] || return 1
   # Share the one per-process snapshot from detect.sh: this resolver runs on
-  # every state refresh, and a second `ps` would re-read the same table.
+  # every state refresh, and a second fetch would re-read the same chain.
   _agent_process_snapshot || return 1
-  local snapshot="$_AGENT_PROCESS_SNAPSHOT"
-  [ -n "$snapshot" ] || return 1
-  printf '%s\n' "$snapshot" | awk -v start="$$" '
-    {
-      pid = $1
-      parent[pid] = $2
-      $1 = $2 = ""
-      sub(/^[[:space:]]+/, "")
-      command[pid] = $0
-    }
-    END {
-      if (!(start in command)) exit 1
-      pid = start
-      while (pid != "" && pid != "0" && !seen[pid]++) {
-        name = command[pid]
-        sub(/^.*\//, "", name)
-        if (name == "muse.real" || name == "muse" || name ~ /^muse-bin-/) { print pid; exit 0 }
-        if (name == "codex") { print "codex-" pid; exit 0 }
-        if (name == "grok") { print "grok-" pid; exit 0 }
-        if (name == "gemini") { print "gemini-" pid; exit 0 }
-        if (!(pid in parent)) exit 1
-        next_pid = parent[pid]
-        if (next_pid == pid) exit 1
-        pid = next_pid
-      }
-      exit 1
-    }
-  '
+  _agent_chain_find _hook_is_agent_ancestor || return 1
+  case "$_AGENT_CHAIN_NAME" in
+    codex | grok | gemini) _HOOK_ANCESTOR_KEY="$_AGENT_CHAIN_NAME-$_AGENT_CHAIN_PID" ;;
+    *) _HOOK_ANCESTOR_KEY="$_AGENT_CHAIN_PID" ;;
+  esac
+}
+
+# _agent_chain_find matcher for _hook_resolve_ancestor_key: the executable
+# names of the long-lived agents whose pid can key a session.
+_hook_is_agent_ancestor() {
+  case "$1" in
+    muse.real | muse | muse-bin-* | codex | grok | gemini) return 0 ;;
+  esac
+  return 1
+}
+
+# Printing form of _hook_resolve_ancestor_key. Library code uses the
+# resolver; this form exists for the test suites, which compare printed keys.
+_hook_agent_ancestor_key() {
+  _hook_resolve_ancestor_key || return 1
+  printf '%s\n' "$_HOOK_ANCESTOR_KEY"
 }
 
 # Session key for state directory isolation. Prefer stable runtime ids. Codex
@@ -673,7 +680,7 @@ _hook_agent_ancestor_key() {
 # circuit-breaker or Hive Memory markers with the parent. Parent SessionStart
 # and Stop omit subagentType and keep the unsuffixed key.
 _hook_refresh_state_dir() {
-  local session_key='' input_session='' input_subagent='' input_prompt='' input_event='' codex_key='' ancestor=''
+  local session_key='' input_session='' input_subagent='' input_prompt='' input_event='' ancestor=''
   if [ -n "${_HOOK_INPUT+x}" ]; then
     # Grok's hook envelope is camelCase (sessionId, subagentType); Claude/Codex
     # remain snake_case. Prefer snake_case so an existing runtime stays
@@ -731,32 +738,25 @@ _hook_refresh_state_dir() {
     session_key="$input_session"
   fi
 
-  # Prime the shared process snapshot in this shell before the subshell
-  # resolutions below. They cannot persist the cache themselves ($() state
-  # dies with the subshell), but they inherit it — so one fetch here serves
-  # the codex key, the ancestor key, and every later _agent_name probe in
-  # this hook process. The condition matches exactly the processes that will
-  # probe: an empty key means no id vars, and disabled detection probes
-  # nothing anywhere downstream except the explicit codex-name path
-  # (`_hook_codex_process_key` still probes under AGENTGUARD_NAME=codex).
-  if [ -z "$session_key" ] && [ "${AGENTGUARD_PROCESS_DETECT:-1}" != "0" ]; then
-    _agent_process_snapshot || true
-  fi
-
-  if [ -z "$session_key" ] && codex_key=$(_hook_codex_process_key); then
-    session_key="$codex_key"
+  # The resolvers below run in this shell, so the first one to need the
+  # ancestry snapshot caches it for the rest and for every later _agent_name
+  # probe in this hook process, even those run inside $().
+  if [ -z "$session_key" ] && _hook_resolve_codex_key; then
+    session_key="$_HOOK_CODEX_KEY"
   elif [ -z "$session_key" ] && [ "${AGENTGUARD_NAME:-}" = "grok" ]; then
     # Nearest grok ancestor, so hooks spawned through a wrapper resolve the
     # same key as a tool shell in the same session (which cannot see this
     # hook's $PPID). A foreign-runtime ancestor belongs to another session's
     # state, so only a grok-shaped key is accepted here.
-    ancestor=$(_hook_agent_ancestor_key 2>/dev/null) || ancestor=''
+    _hook_resolve_ancestor_key 2>/dev/null || true
+    ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       grok-*) session_key="$ancestor" ;;
       *) session_key="grok-$PPID" ;;
     esac
   elif [ -z "$session_key" ] && [ -n "${GEMINI_PROJECT_DIR:-}" ]; then
-    ancestor=$(_hook_agent_ancestor_key 2>/dev/null) || ancestor=''
+    _hook_resolve_ancestor_key 2>/dev/null || true
+    ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       gemini-*) session_key="$ancestor" ;;
       *) session_key="gemini-$PPID" ;;
@@ -768,7 +768,8 @@ _hook_refresh_state_dir() {
     # agent ancestor pid, matching what a tool shell resolves. Only a bare
     # pid is accepted: a namespaced key belongs to another runtime's session.
     # Unreachable processes and disabled detection keep the historical `$$`.
-    ancestor=$(_hook_agent_ancestor_key 2>/dev/null) || ancestor=''
+    _hook_resolve_ancestor_key 2>/dev/null || true
+    ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       '' | *-* | *[!0-9]*) session_key="$$" ;;
       *) session_key="$ancestor" ;;
@@ -2424,7 +2425,8 @@ _hook_agent_shell_session_keys() {
     seen="$seen$key "
     printf '%s\n' "$key"
   done
-  ancestor=$(_hook_agent_ancestor_key 2>/dev/null) || ancestor=''
+  _hook_resolve_ancestor_key 2>/dev/null || true
+  ancestor="$_HOOK_ANCESTOR_KEY"
   if [ -n "$ancestor" ]; then
     _hook_session_key_safe "$ancestor" || return 0
     case "$seen" in *" $ancestor "*) ;; *) printf '%s\n' "$ancestor" ;; esac

@@ -127,15 +127,15 @@ _ps_count="$_ps_fail_bin/count"
 printf '%s\n' '#!/usr/bin/env bash' 'echo x >> "$PS_COUNT_LOG"' 'exit 1' >"$_ps_fail_bin/ps"
 chmod +x "$_ps_fail_bin/ps"
 : >"$_ps_count"
-# Detection enabled, no ids, `ps` entirely absent: the ancestor lookup
-# fails, the key falls back to the pid, and the failure is cached — a
+# Detection enabled, no ids, no /proc, `ps` entirely absent: the ancestor
+# lookup fails, the key falls back to the pid, and the failure is cached — a
 # second resolution (agent name + reread key) must not re-exec `ps`.
 _ps_out=$(env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u AGENT \
   -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
   -u GEMINI_PROJECT_DIR -u GROK_SESSION_ID \
   -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
   -u MUSE_SESSION_ID \
-  AGENTGUARD_PROCESS_DETECT=1 \
+  AGENTGUARD_PROCESS_DETECT=1 _AGENTGUARD_PROC_ROOT=/nonexistent \
   PATH="$_ps_fail_bin:$PATH" PS_COUNT_LOG="$_ps_count" bash -c '
   source "$1"
   source "$2"
@@ -156,7 +156,8 @@ _assert_eq "session key: key stable across a second resolution" "$_ps_key1" "$_p
 # back to the pre-existing per-pid walk, which fails fast on its first
 # `ps` — so the unit pin below covers the cache, not the walk total.)
 : >"$_ps_count"
-env PATH="$_ps_fail_bin:$PATH" PS_COUNT_LOG="$_ps_count" bash -c '
+env PATH="$_ps_fail_bin:$PATH" PS_COUNT_LOG="$_ps_count" \
+  _AGENTGUARD_PROC_ROOT=/nonexistent bash -c '
   source "$1"
   _agent_process_snapshot || true
   _agent_process_snapshot || true
