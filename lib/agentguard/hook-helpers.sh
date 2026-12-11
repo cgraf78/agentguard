@@ -76,6 +76,10 @@ _HOOK_STDERR_FD=''
 # record (`error_tail`) when the hook failed internally.
 _HOOK_STDERR_TAIL=''
 _HOOK_ERROR_TAIL=''
+# `true` when the first kept line is an earlier internal error rather than
+# plain output, so the record writer gives it space before the lines after it.
+_HOOK_STDERR_TAIL_FIRST=false
+_HOOK_ERROR_TAIL_FIRST=false
 
 # --- Fail-closed exit handling ---
 #
@@ -212,7 +216,10 @@ _hook_release_stderr() {
       # Per-line cap bounds memory; the writer caps the total at 1 KiB.
       tail1="$tail2" tail2="$tail3" tail3="${line:0:1024}"
     done <"$file"
-    [ -z "$error_line" ] || [ "$error_at" -gt $((count - 3)) ] || tail1="$error_line"
+    if [ -n "$error_line" ] && [ "$error_at" -le $((count - 3)) ]; then
+      tail1="$error_line"
+      _HOOK_STDERR_TAIL_FIRST=true
+    fi
     _HOOK_STDERR_TAIL="$tail1"
     [ -z "$tail2" ] || _HOOK_STDERR_TAIL+="${_HOOK_STDERR_TAIL:+$'\n'}$tail2"
     [ -z "$tail3" ] || _HOOK_STDERR_TAIL+="${_HOOK_STDERR_TAIL:+$'\n'}$tail3"
@@ -239,6 +246,7 @@ _hook_exit() {
       status=2
       _HOOK_BLOCKED=1
       _HOOK_ERROR_TAIL="$_HOOK_STDERR_TAIL"
+      _HOOK_ERROR_TAIL_FIRST="$_HOOK_STDERR_TAIL_FIRST"
       printf 'BLOCKED: AgentGuard internal error in %s (%s); refusing to run the tool call unguarded. Report this as an AgentGuard bug.\n' \
         "${_HOOK_SELF##*/}" "$internal" >&2
       _HOOK_TELEMETRY_BLOCKS+="${_HOOK_TELEMETRY_BLOCKS:+$'\x1e'}AgentGuard internal error ($internal)"
@@ -378,11 +386,11 @@ fi
 
 # Close the open phase and open phase $1 (empty opens nothing). $2, when set,
 # is the boundary time in microseconds instead of now. Each closed phase is
-# appended to _HOOK_PHASE_LOG as `name<US>microseconds<RS>`; the record
-# writer's jq sums repeats and clamps clock steps. Appending keeps each
-# boundary constant-time (tens of microseconds at most, a few function calls'
-# worth); summing here in Bash needed an array search per call and measured
-# more than twice as slow.
+# appended to _HOOK_PHASE_LOG as `name<US>microseconds<RS>`, and
+# _hook_phases_json sums repeats once at exit. Appending keeps each boundary
+# constant-time (tens of microseconds at most, a few function calls' worth);
+# summing at every boundary needed an array search per call and measured more
+# than twice as slow.
 _hook_phase() {
   [[ -n "$_HOOK_PHASES_ON" ]] || return 0
   local now="${2:-${EPOCHREALTIME/[.,]/}}"
@@ -416,7 +424,11 @@ if [ -n "$_HOOK_PHASES_ON" ]; then
   case "$_hook_launch_us" in
     '' | *[!0-9]* | 0*) ;;
     *)
-      if ((${#_hook_launch_us} == ${#_HOOK_TELEMETRY_START_US} && _hook_launch_us <= _HOOK_TELEMETRY_START_US)); then
+      # Sanity bound: the launcher reaches this point within milliseconds,
+      # so a stamp more than 60 s old is stale or was inherited (exported by
+      # some parent), not this launcher's, and is dropped.
+      if ((${#_hook_launch_us} == ${#_HOOK_TELEMETRY_START_US} && _hook_launch_us <= _HOOK_TELEMETRY_START_US &&
+        _HOOK_TELEMETRY_START_US - _hook_launch_us <= 60000000)); then
         _HOOK_PHASE_NAME=launch
         _HOOK_PHASE_START="$_hook_launch_us"
         _hook_phase load "$_HOOK_TELEMETRY_START_US"
@@ -4286,19 +4298,6 @@ _hook_telemetry_field() {
 _HOOK_TELEMETRY_JQ='
   def nonempty: select(. != null and . != "" and . != []);
   def list: if . == "" then [] else split("\u001e") end;
-  # _HOOK_PHASE_LOG entries (name, microseconds) to {name: ms}: repeats
-  # summed in first-seen order, clock steps back clamped to zero. Keys arrive
-  # sanitized (_hook_source_extension); a regex here would cost every record.
-  def phases:
-    list | map(split("\u001f") | select(length == 2))
-    | reduce .[] as $e ({}; .[$e[0]] += ([(try ($e[1] | tonumber) catch 0), 0] | max))
-    | map_values(. / 1000);
-  # At most $n UTF-8 bytes, cut on a character boundary. jq counts bytes on
-  # every platform; Bash cannot, because Android libc treats even the C locale
-  # as UTF-8. A string of $n characters has at least $n bytes, and dropping
-  # ceil(excess / 4) characters per pass never overshoots by more than three.
-  def capbytes($n):
-    .[:$n] | until(utf8bytelength <= $n; .[:length - (((utf8bytelength - $n) + 3) / 4 | floor)]);
   split("\u001f") as $f
   | ($f[7:] | join("\u001f")) as $raw
   | (if $raw == "" then null
@@ -4334,13 +4333,42 @@ _HOOK_TELEMETRY_JQ='
       mcp_server: $f[6],
       decision: $decision,
       payload_truncated_chars: (if $truncated == "" or $kind != "event" then null else ($truncated | tonumber) end),
-      phases: (if $phases == "" then null else ($phases | phases) end),
-      phases_unavailable: (if $phases_off == "1" then true else null end),
-      hm_exit: (if $hm_exit == "" then null else ($hm_exit | tonumber) end),
-      error_tail: ($error_tail | capbytes(1024))
+      phases: $phases,
+      phases_unavailable: $phases_off,
+      hm_exit: $hm_exit
     }
   | with_entries(select(.value | nonempty))
   | if $kind == "event" then . + {payload: $payload} else . end
+'
+
+# Definitions prepended to _HOOK_TELEMETRY_JQ, and the step appended to it,
+# only for a record that has an error_tail, so every other record's jq parses
+# none of it.
+#   capbytes($n): at most $n UTF-8 bytes, cut on a character boundary. jq
+#     counts bytes on every platform; Bash cannot, because Android libc treats
+#     even the C locale as UTF-8. A string of $n characters has at least $n
+#     bytes, and dropping ceil(excess / 4) characters per pass never
+#     overshoots by more than three.
+#   captail($n; $first): fit the lines into $n bytes in priority order: the
+#     first line when it holds the kept internal error ($first), then the
+#     last line (where a fatal Bash error lands), then the rest newest first.
+#     Other lines are trimmed before an error is.
+# shellcheck disable=SC2016 # jq variables, not shell expansions.
+_HOOK_TELEMETRY_JQ_TAIL_DEFS='
+  def capbytes($n):
+    .[:$n] | until(utf8bytelength <= $n; .[:length - (((utf8bytelength - $n) + 3) / 4 | floor)]);
+  def captail($n; $first):
+    split("\n") as $l | ($l | length) as $k
+    | ((if $first and $k > 1 then [0] else [] end) + [$k - 1] + [range($k - 2; 0; -1)]
+       + (if ($first | not) and $k > 1 then [0] else [] end)) as $order
+    | reduce $order[] as $i ({b: ($n - $k + 1), o: []};
+        .b as $b | ($l[$i] | capbytes([$b, 0] | max)) as $s
+        | .o[$i] = $s | .b = $b - ($s | utf8bytelength))
+    | .o | join("\n");
+'
+# shellcheck disable=SC2016 # jq variables, not shell expansions.
+_HOOK_TELEMETRY_JQ_TAIL_STEP='
+  | . + {error_tail: ($error_tail | captail(1024; $tail_first))}
 '
 
 # Reduce the value of the variable named by $1, in place, to a portable path
@@ -4398,6 +4426,49 @@ _hook_telemetry_key() {
   printf -v "$1" '%s' "$candidate"
 }
 
+# Close the open phase at microsecond time $2 and store the phases as a JSON
+# object of milliseconds with microsecond precision (`{"load":1.234,...}`)
+# into the variable named by $1: repeats summed in first-seen order, clock
+# steps back clamped to zero. Summing here once at exit (builtins, a few
+# hundred microseconds) is cheaper than doing it in the record's jq, which
+# measurably slowed every record. Keys are reduced to the path-component set,
+# spelled out because ranges and classes follow the locale, so the object is
+# always valid for `--argjson` whatever names extensions pass to
+# _hook_timed. Bash 5 only (the caller checks _HOOK_PHASES_ON).
+_hook_phases_json() {
+  local - entry raw name us total json='' IFS=$'\x1e'
+  # Associative arrays (Bash 4+, fine here) keep each step constant-time: a
+  # linear key search per entry measured three times slower. `keys` keeps
+  # the first-seen order; `safe` caches each raw name's reduced key.
+  local -A sums=() safe=()
+  local -a keys=()
+  set -f
+  _hook_phase '' "$2"
+  for entry in $_HOOK_PHASE_LOG; do
+    raw="${entry%%$'\x1f'*}"
+    us="${entry#*$'\x1f'}"
+    case "$us" in
+      '' | *[!0-9]* | ????????????????*) us=0 ;;
+    esac
+    # An empty subscript is an error for associative arrays.
+    [ -n "$raw" ] || continue
+    name="${safe[$raw]-}"
+    if [ -z "$name" ]; then
+      name="${raw//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]/_}"
+      safe[$raw]="$name"
+    fi
+    total="${sums[$name]-}"
+    [ -n "$total" ] || keys+=("$name")
+    sums[$name]=$((${total:-0} + 10#$us))
+  done
+  for name in "${keys[@]}"; do
+    total="${sums[$name]}"
+    printf -v json '%s%s"%s":%d.%03d' "$json" "${json:+,}" "$name" \
+      "$((total / 1000))" "$((total % 1000))"
+  done
+  printf -v "$1" '{%s}' "$json"
+}
+
 # Called from the EXIT trap (_hook_exit): write one audit record for this hook
 # invocation. Running from the trap rather than _hook_finish covers every exit
 # path, including early no-op exits and fail-closed parse errors, and observes
@@ -4416,7 +4487,8 @@ _hook_telemetry_key() {
 _hook_telemetry_exit() {
   local status="${1:-$?}" hook kind root agent key dir end_us elapsed duration
   local stem tmp event='' raw='' truncated='' max ctx cmd files server
-  local phases='' phases_off='' error_tail=''
+  local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
+  local -a tail_args=()
   _agentguard_telemetry_enabled || return 0
   _agentguard_telemetry_root root 2>/dev/null || return 0
   # Lifecycle hooks may never read stdin (their Hive Memory path skips the
@@ -4464,14 +4536,15 @@ _hook_telemetry_exit() {
   # Event records time agent-hook-telemetry itself, which nobody tunes.
   if [ "$kind" = hook ]; then
     if [ -n "$_HOOK_PHASES_ON" ]; then
-      # Close the open phase at the record's own end time, so the phases
-      # cover duration_ms exactly.
-      _hook_phase '' "$end_us"
-      phases="$_HOOK_PHASE_LOG"
+      _hook_phases_json phases "$end_us"
     else
-      phases_off=1
+      phases_off=true
     fi
-    error_tail="$_HOOK_ERROR_TAIL"
+    if [ -n "$_HOOK_ERROR_TAIL" ]; then
+      program="$_HOOK_TELEMETRY_JQ_TAIL_DEFS$_HOOK_TELEMETRY_JQ$_HOOK_TELEMETRY_JQ_TAIL_STEP"
+      tail_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
+        --argjson tail_first "${_HOOK_ERROR_TAIL_FIRST:-false}")
+    fi
   fi
 
   raw="${_HOOK_INPUT:-}"
@@ -4549,11 +4622,11 @@ _hook_telemetry_exit() {
         --arg duration "$duration" \
         --arg truncated "$truncated" \
         --arg decision "$_HOOK_TELEMETRY_DECISION" \
-        --arg phases "$phases" \
-        --arg phases_off "$phases_off" \
-        --arg hm_exit "$_HOOK_HM_RAN_RC" \
-        --arg error_tail "$error_tail" \
-        "$_HOOK_TELEMETRY_JQ" >"$tmp" &&
+        --argjson phases "$phases" \
+        --argjson phases_off "$phases_off" \
+        --argjson hm_exit "${_HOOK_HM_RAN_RC:-null}" \
+        ${tail_args[@]+"${tail_args[@]}"} \
+        "$program" >"$tmp" &&
       mv -f "$tmp" "$dir/$stem.json"
   } 2>/dev/null
   [ -e "$tmp" ] && rm -f "$tmp" 2>/dev/null
@@ -4632,9 +4705,9 @@ _hook_source_extension() {
   local _hook_extension_file="$1" _hook_extension_prev="$_HOOK_PHASE_NAME" _hook_extension_status=0
   local _hook_extension_phase="ext:${_hook_extension_file##*/}"
   # Reduce the file name to the path-component character set, which also
-  # keeps the phase log's separators out. Spelled out rather than as ranges
-  # or classes, which follow the locale, and done here rather than in the
-  # record's jq, where a regex per phase entry cost about a millisecond.
+  # keeps the phase log's separators out (_hook_phases_json reduces every key
+  # again at exit). Spelled out rather than as ranges or classes, which
+  # follow the locale.
   _hook_phase "${_hook_extension_phase//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]/_}"
   set --
   # shellcheck disable=SC1090

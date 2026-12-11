@@ -579,14 +579,51 @@ _phase_doc_names=$(sed -n '/^### Phase timings/,/^```/p' "$AGENTGUARD_ROOT/docs/
 # Bold words of the man page's phase list (`.B name`, `.BR name ,`,
 # `.RB ( name ,`), from `.B phases` to the end of the list, one per line.
 _phase_man_names=$(sed -n '/^\.B phases$/,/^to its milliseconds/p' \
-  "$AGENTGUARD_ROOT/man/man1/agent-hook-telemetry.1" |
+  "$AGENTGUARD_ROOT/man/man1/agent-hook-telemetry.1" | sed '1d' |
   sed -nE 's/^\.(B|BR|RB \() ([a-z:_-]+).*/\2/p')
-for _phase in $_phase_names launch ext:; do
+# `launch` is opened by assignment and `ext:` is a prefix, so neither appears
+# as a literal _hook_phase argument.
+_phase_known=$(printf '%s\n' "$_phase_names" launch ext:)
+for _phase in $_phase_known; do
   _assert_eq "phase drift: docs table lists $_phase" "true" \
     "$(grep -qFx -- "$_phase" <<<"$_phase_doc_names" && echo true || echo false)"
   _assert_eq "phase drift: man page lists $_phase" "true" \
     "$(grep -qFx -- "$_phase" <<<"$_phase_man_names" && echo true || echo false)"
 done
+# And the other way: nothing documented that the code no longer records.
+for _phase in $(printf '%s\n' "$_phase_doc_names" "$_phase_man_names" | sort -u); do
+  _assert_eq "phase drift: documented $_phase exists in code" "true" \
+    "$(grep -qFx -- "$_phase" <<<"$_phase_known" && echo true || echo false)"
+done
+
+# The launch stamp is trusted only when it is plausibly this launcher's: a
+# stale or inherited one (over 60 s old) is dropped. Helpers sourced directly
+# stand in for a launcher.
+_launch_record() {
+  _fresh_root
+  printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+      bash -c 'n=${EPOCHREALTIME/[.,]/}; n=$((n - $2)); _AGENTGUARD_LAUNCH_TIME="${n:0:${#n}-6}.${n: -6}"
+        _HOOK_SELF=agent-hook-stop; source "$1"; exit 0' _ \
+      "$AGENTGUARD_ROOT/lib/agentguard/hook-helpers.sh" "$1" >/dev/null 2>&1
+  _records | jq -c '.phases // {} | has("launch")'
+}
+if [ "$_env_bash_major" -ge 5 ]; then
+  _assert_eq "launch stamp: a fresh stamp is used" "true" "$(_launch_record 1000)"
+  _assert_eq "launch stamp: a stamp over 60 s old is dropped" "false" "$(_launch_record 120000000)"
+fi
+
+# An extension may time its own work with _hook_timed; any name it passes is
+# reduced to a safe key, so the record stays valid JSON.
+if [ "$_env_bash_major" -ge 5 ]; then
+  _fresh_root
+  odd_home="$(_tmpdir)"
+  _install_hook_fixture "$odd_home" agent-hook-stop
+  printf '%s\n' "_hook_timed 'my step\"} x' :" >"$odd_home/bin/agent-hook-stop-work"
+  _run_hook "$odd_home/bin/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  _assert_eq "extension phase name: reduced to a safe key" "true" \
+    "$(_records | jq '.phases | has("my_step___x")')"
+fi
 
 # Event records time agent-hook-telemetry itself and carry neither field.
 _fresh_root
@@ -636,6 +673,34 @@ if [ "$_pre_bash_major" -gt 4 ] || { [ "$_pre_bash_major" -eq 4 ] && [ "$_pre_ba
     "$(jq -r '.error_tail | split("\n")[0]' <<<"$rec")"
   _assert_eq "error_tail: then the last two lines" "after 3|after 4" \
     "$(jq -r '.error_tail | split("\n")[1:] | join("|")' <<<"$rec")"
+  rm -f "$err_home/lib/agentguard/error-tail-fixture.sh"
+
+  # The byte budget goes to the error first: a long line before a fatal
+  # error is trimmed, not the error.
+  printf '%s\n' "echo '$(printf 'W%.0s' $(seq 1 1100))' >&2" \
+    'echo "$agentguard_error_tail_unset_variable"' >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_contains "error_tail: fatal error survives a long earlier line" \
+    "agentguard_error_tail_unset_variable: unbound variable" "$(jq -r .error_tail <<<"$rec")"
+  _assert_eq "error_tail: long earlier line trimmed within 1024 bytes" "true" \
+    "$(jq '.error_tail | utf8bytelength <= 1024' <<<"$rec")"
+
+  # A kept non-fatal internal error outranks the long lines after it.
+  printf '%s\n' 'x=$(echo "$agentguard_error_tail_subshell_unset")' \
+    >"$err_home/lib/agentguard/error-tail-fixture.sh"
+  printf '%s\n' 'source "$_AGENTGUARD_LIB_DIR/error-tail-fixture.sh"' \
+    "for i in 1 2 3; do echo '$(printf 'L%.0s' $(seq 1 900))' >&2; done" \
+    >"$err_home/bin/agent-hook-pre-bash-work"
+  _fresh_root
+  _run_hook "$err_home/bin/agent-hook-pre-bash" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+  rec=$(_records)
+  _assert_contains "error_tail: kept internal error survives long later lines" \
+    "agentguard_error_tail_subshell_unset: unbound variable" \
+    "$(jq -r '.error_tail | split("\n")[0]' <<<"$rec")"
+  _assert_eq "error_tail: later lines trimmed within 1024 bytes" "true" \
+    "$(jq '.error_tail | utf8bytelength <= 1024' <<<"$rec")"
   rm -f "$err_home/lib/agentguard/error-tail-fixture.sh"
 
   long_line=$(printf 'x%.0s' $(seq 1 700))
