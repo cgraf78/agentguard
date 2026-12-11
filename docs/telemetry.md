@@ -253,7 +253,7 @@ agentguard-telemetry show all --json |
 | `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Records older than this are deleted, one by one, even inside a session that is still active; `0` keeps records of any age. |
 | `AGENTGUARD_TELEMETRY_MAX_MB` | `2048` | Size cap for the store in MiB of disk use; above it, the oldest records are deleted first. `0` turns the cap off. |
 | `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` | `5` | Also delete records older than a day while the filesystem holding the store has less free space than this percentage of its size (and at least 1 GiB), but never below half of `MAX_MB` (1 GiB when the cap is off). `0` turns it off; values above 50 fall back to the default. |
-| `AGENTGUARD_TELEMETRY_MAX_FIELD_KB` | `64` | Tool output, tool input, and prompt strings longer than this many KiB (characters) are trimmed when the record is written. `0` keeps them whole. |
+| `AGENTGUARD_TELEMETRY_MAX_FIELD_KB` | `64` | Tool output, tool input, and prompt strings longer than this many KiB are trimmed when the record is written. The cap counts characters, not bytes (64 means 65536 characters). `0` keeps them whole. |
 | `AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS` | `1048576` | Payloads still longer after trimming keep a prefix and record their length. `0` keeps no payload at all, only its length. |
 
 Values must be plain digits, at most 15 of them; anything else falls back to

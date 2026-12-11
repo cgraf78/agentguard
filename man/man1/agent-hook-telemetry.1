@@ -236,7 +236,7 @@ turns it off; values above 50 mean 5.
 .B AGENTGUARD_TELEMETRY_MAX_FIELD_KB
 Tool output, tool input, and prompt strings longer than this many KiB keep
 their first three quarters and last quarter of it (default 64); 0 keeps them
-whole.
+whole. The cap counts characters, not bytes (64 means 65536 characters).
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_PAYLOAD_CHARS
 Payload length, after trimming, above which only a prefix is kept (default

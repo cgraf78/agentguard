@@ -55,9 +55,10 @@ _agentguard_telemetry_prune() {
   # created it for a resumed session.
   find "$root/sessions" -mindepth 3 -maxdepth 3 -type f -mtime "+$days" \
     -exec rm -f {} + 2>/dev/null
-  # Drop agent directories emptied by the pass; rmdir refuses non-empty ones.
-  find "$root/sessions" -mindepth 1 -maxdepth 1 -type d -empty \
-    -exec rmdir {} + 2>/dev/null
+  # Agent directories this empties are left to _agentguard_telemetry_sweep,
+  # which waits until they are idle: the writer creates an agent directory
+  # and its first session directory in two steps, and removing a brand-new
+  # one between them would drop that agent's first record.
   return 0
 }
 

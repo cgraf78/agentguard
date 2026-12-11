@@ -427,6 +427,13 @@ _run_cli prune --days 0
 _assert_eq "sweep: an empty session directory idle 10 min goes" "false" "$(_exists "$SESSIONS/agent/old")"
 _assert_eq "sweep: a fresh empty session directory stays" "true" "$(_exists "$SESSIONS/agent/fresh")"
 
+# Retention must not remove a brand-new empty agent directory either: the
+# writer may be between creating it and creating its session directory.
+_fresh_root
+mkdir -p "$SESSIONS/fresh_agent" "$SESSIONS/a/s"
+_maintain 90
+_assert_eq "retention: a brand-new empty agent directory stays" "true" "$(_exists "$SESSIONS/fresh_agent")"
+
 # A stale lock taken over by another pass between this pass's rm and mkdir
 # means that pass holds it now (3), not an unusable lock (4). An rm stub
 # that removes nothing reproduces losing the race.
