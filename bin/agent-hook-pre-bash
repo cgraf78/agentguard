@@ -927,6 +927,17 @@ case "$-" in
     # in mind and run the broad pre-bash guard suites; otherwise it is easy to
     # regain latency or leave the fast dispatcher out of sync with the helpers.
 
+    # The grep guard's substitution mask (hook-grep-mask.sh) is sourced only
+    # when a grep with a substitution already looks recursive. A module that
+    # fails to load or define the function makes _hook_lazy_call report an
+    # internal error and fail: the block stays and the hook fails closed.
+    _HOOK_GREP_MASK_LOADED=''
+    # shellcheck disable=SC2329 # Called by name through _hook_lazy_call.
+    _hook_load_grep_mask() {
+      _hook_load_module _HOOK_GREP_MASK_LOADED hook-grep-mask.sh _HOOK_GREP_MASK_MODULE_READY
+    }
+    _grep_mask_clears() { _hook_lazy_call _hook_load_grep_mask _grep_mask_clears "$@"; }
+
     _hook_run_guards() {
       _GUARD_GREP_RECURSIVE=0
       _GUARD_FIND_BLOCK=0
@@ -948,7 +959,7 @@ case "$-" in
 
       [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-      local frag cw word i grep_frag grep_rest grep_recursive
+      local frag cw word i grep_recursive
       local -a words=()
 
       while IFS= read -r frag; do
@@ -1008,28 +1019,14 @@ case "$-" in
               # A `-r` inside a substitution belongs to the command it runs
               # (`grep X <(sl cat -r REV f)`), which is classified as its own
               # fragment. When the scan above flags one, rescan with the
-              # substitutions masked out; the builtin match keeps every other
-              # fragment off the mask. The rescan can only clear a block,
-              # never add one. The payload extractor stops at two nesting
-              # levels, so a substitution holding a grep keeps the verdict.
+              # substitutions masked out (_grep_mask_clears); the builtin match
+              # keeps every other fragment off the mask. The rescan can only
+              # clear a block, never add one.
               # shellcheck disable=SC2016 # Literal substitution openers.
               if [ "$grep_recursive" -eq 1 ]; then
                 case "$frag" in
                   *'$('* | *'<('* | *'>('* | *'`'*)
-                    if _mask_substitutions "$frag" grep_frag; then
-                      # Compare `grep` counts with quotes, backslashes, and
-                      # `$` removed, so `gr\ep` or `gr$'e'p` still counts.
-                      word="${frag//[\'\"\\\$]/}"
-                      grep_rest="${grep_frag//[\'\"\\\$]/}"
-                      i=$((${#word} - ${#grep_rest}))
-                      word="${word//grep/}"
-                      grep_rest="${grep_rest//grep/}"
-                      if [ $((${#word} - ${#grep_rest})) -eq "$i" ]; then
-                        words=()
-                        _fragment_token_words "$grep_frag" words
-                        _grep_words_recursive 1 "${words[@]}" || grep_recursive=0
-                      fi
-                    fi
+                    _grep_mask_clears "$frag" && grep_recursive=0
                     ;;
                 esac
               fi

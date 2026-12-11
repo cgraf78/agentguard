@@ -1,11 +1,14 @@
 # shellcheck shell=bash
-# hook-timeout.sh — external timeout guard for slow hook subprocesses.
+# hook-timeout.sh — time budgets for slow hook work: the external timeout
+# guard, opt-in host-signal traps, and the phase rename for a run that hit
+# its budget.
 #
 # hook-helpers.sh sources this file on first use through _hook_load_timeout
-# (its _hook_timeout_prefix is a stub that loads it and calls again). Only
-# some paths need a timeout (a Hive Memory call, post-edit's lint budget, the
-# Claude session-end namer), and Bash parses a whole file on source, so other
-# hook calls skip it.
+# (its _hook_timeout_prefix, _hook_trap_signals, and _hook_phase_rename are
+# stubs that load it and call again). Only some paths need these (a Hive
+# Memory call, post-edit's lint budget and signal traps, the Claude
+# session-end namer), and Bash parses a whole file on source, so other hook
+# calls skip it.
 # Requires hook-helpers.sh. Sourcing defines functions and constants only.
 
 # Inline `bash -c` script backing _hook_timeout_prefix's fallback when
@@ -225,6 +228,39 @@ _hook_timeout_prefix() {
     gtimeout) _HOOK_TIMEOUT_PREFIX=(gtimeout ${kill_after[@]+"${kill_after[@]}"} "$seconds") ;;
     *) _HOOK_TIMEOUT_PREFIX=(bash -c "$_HOOK_PORTABLE_TIMEOUT_SCRIPT" _ ${kill_after[@]+"${kill_after[@]}"} "$seconds") ;;
   esac
+}
+
+# Handler behind _hook_trap_signals: remember the signal ($1) and exit with
+# its conventional status ($2), so the exit trap records the hook as killed.
+# A signal during the exit trap is ignored so it cannot replace a verdict
+# already decided.
+_hook_signal() {
+  [ -z "$_HOOK_EXITING" ] || return 0
+  _HOOK_SIGNAL="$1"
+  exit "$2"
+}
+
+# Opt-in TERM/INT/HUP traps for a hook whose host timeout matters. Without
+# them Bash still runs the EXIT trap on a fatal signal, at once, but with `$?`
+# left at the last command's status, so a hook the host killed at its timeout
+# is recorded `ok` (and post-edit's 60 s records were). With them, the record
+# says `killed` and carries the signal; the price is that Bash runs a trap
+# only once the current foreground command returns, so the hook should wait
+# on its long children with an interruptible `wait` or bound them in time.
+# That is why this is opt-in: the Stop hook relies on the immediate EXIT trap
+# to settle the turn (_hook_stop_arm).
+_hook_trap_signals() {
+  trap '_hook_signal TERM 143' TERM
+  trap '_hook_signal INT 130' INT
+  trap '_hook_signal HUP 129' HUP
+}
+
+# Rename the open phase to $1: the time since it opened is charged to the new
+# name. A step that learns its outcome only at the end (a lint run that hit
+# its budget) can record that outcome as its own phase.
+_hook_phase_rename() {
+  [[ -n "$_HOOK_PHASES_ON" && -n "$_HOOK_PHASE_NAME" ]] || return 0
+  _HOOK_PHASE_NAME="$1"
 }
 
 # Last line: the whole file was read (see _hook_load_module).

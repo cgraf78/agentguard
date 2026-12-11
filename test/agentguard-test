@@ -39,6 +39,7 @@ runtime_shell_files=(
   "$root/lib/agentguard/detect.sh"
   "$root/lib/agentguard/hook-command-classifier.sh"
   "$root/lib/agentguard/hook-helpers.sh"
+  "$root/lib/agentguard/hook-grep-mask.sh"
   "$root/lib/agentguard/hook-hive-memory.sh"
   "$root/lib/agentguard/hook-record.sh"
   "$root/lib/agentguard/hook-timeout.sh"

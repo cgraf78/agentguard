@@ -280,31 +280,6 @@ _hook_exit() {
   exit "$status"
 }
 
-# Handler behind _hook_trap_signals: remember the signal ($1) and exit with
-# its conventional status ($2), so the exit trap records the hook as killed.
-# A signal during the exit trap is ignored so it cannot replace a verdict
-# already decided.
-_hook_signal() {
-  [ -z "$_HOOK_EXITING" ] || return 0
-  _HOOK_SIGNAL="$1"
-  exit "$2"
-}
-
-# Opt-in TERM/INT/HUP traps for a hook whose host timeout matters. Without
-# them Bash still runs the EXIT trap on a fatal signal, at once, but with `$?`
-# left at the last command's status, so a hook the host killed at its timeout
-# is recorded `ok` (and post-edit's 60 s records were). With them, the record
-# says `killed` and carries the signal; the price is that Bash runs a trap
-# only once the current foreground command returns, so the hook should wait
-# on its long children with an interruptible `wait` or bound them in time.
-# That is why this is opt-in: the Stop hook relies on the immediate EXIT trap
-# to settle the turn (_hook_stop_arm).
-_hook_trap_signals() {
-  trap '_hook_signal TERM 143' TERM
-  trap '_hook_signal INT 130' INT
-  trap '_hook_signal HUP 129' HUP
-}
-
 # Single front door for "this guard cannot do its job": block with a clear
 # reason and emit the response now.
 _hook_fail_closed() {
@@ -449,14 +424,6 @@ _hook_timed() {
   "$@" || _hook_timed_status=$?
   _hook_phase "$_hook_timed_prev"
   return "$_hook_timed_status"
-}
-
-# Rename the open phase to $1: the time since it opened is charged to the new
-# name. A step that learns its outcome only at the end (a lint run that hit
-# its budget) can record that outcome as its own phase.
-_hook_phase_rename() {
-  [[ -n "$_HOOK_PHASES_ON" && -n "$_HOOK_PHASE_NAME" ]] || return 0
-  _HOOK_PHASE_NAME="$1"
 }
 
 # The first phase starts at the launcher's own stamp when it left one (the
@@ -3529,13 +3496,16 @@ _hook_tool_status_known() {
   printf -v "$1" '%s' "$_sk_status"
 }
 
-# _hook_timeout_prefix lives in hook-timeout.sh, sourced on first use (see its
-# header); loading defines the real function under this name.
+# _hook_timeout_prefix, _hook_trap_signals, and _hook_phase_rename live in
+# hook-timeout.sh, sourced on first use (see its header); loading defines the
+# real functions under these names.
 _HOOK_TIMEOUT_LOADED=''
 _hook_load_timeout() {
   _hook_load_module _HOOK_TIMEOUT_LOADED hook-timeout.sh _HOOK_TIMEOUT_MODULE_READY
 }
 _hook_timeout_prefix() { _hook_lazy_call _hook_load_timeout _hook_timeout_prefix "$@"; }
+_hook_trap_signals() { _hook_lazy_call _hook_load_timeout _hook_trap_signals; }
+_hook_phase_rename() { _hook_lazy_call _hook_load_timeout _hook_phase_rename "$@"; }
 
 # Optional $1 overrides the derived status, for hooks that already know
 # whether the tool call failed in a runtime-specific shape.

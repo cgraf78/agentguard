@@ -31,6 +31,7 @@ program	lib/agentguard/agentguard.sh
 program	lib/agentguard/detect.sh
 program	lib/agentguard/hook-command-classifier.sh
 program	lib/agentguard/hook-helpers.sh
+program	lib/agentguard/hook-grep-mask.sh
 program	lib/agentguard/hook-hive-memory.sh
 program	lib/agentguard/hook-record.sh
 program	lib/agentguard/hook-timeout.sh

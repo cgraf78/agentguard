@@ -229,7 +229,7 @@ for cmd in 'grep X <(a -r) $(b -r) `c -r` >(d -r)' 'grep "$(a)" '\''$(b)'\'' \$(
   'grep $(a $(b) `c`) x' "grep \$(echo \$'a)' ')') x" 'grep $(echo `a #b` -r) x'; do
   result=$(
     bash -c '
-      source "$1" || exit 1
+      source "$1" && source "${1%/*}/hook-grep-mask.sh" || exit 1
       _mask_substitutions "$2" m || { echo "mask failed"; exit 0; }
       rebuilt=$2
       while IFS= read -r -d "" p; do
@@ -250,7 +250,7 @@ done
 # A mask cut short by the deadline fails rather than hiding the rest.
 result=$(
   bash -c '
-    source "$1" || exit 1
+    source "$1" && source "${1%/*}/hook-grep-mask.sh" || exit 1
     _AGENTGUARD_DEADLINE=$SECONDS
     big=$(printf "x%.0s" $(seq 1 600))
     _mask_substitutions "grep $big \$(a) -r ." m && echo masked || echo failed

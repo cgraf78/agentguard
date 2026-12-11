@@ -51,8 +51,7 @@ _HOOK_TELEMETRY_JQ='
       pid: ($pid | tonumber),
       ppid: ($ppid | tonumber),
       exit_status: ($status | tonumber),
-      outcome: (if $signal != "" then "killed" elif $status == "0" then "ok" elif $status == "2" then "blocked" else "error" end),
-      signal: $signal,
+      outcome: (if $status == "0" then "ok" elif $status == "2" then "blocked" else "error" end),
       duration_ms: ($duration | tonumber),
       blocked: ($f[0] | list),
       warnings: ($f[1] | list),
@@ -65,11 +64,24 @@ _HOOK_TELEMETRY_JQ='
       payload_truncated_chars: (if $truncated == "" or $kind != "event" then null else ($truncated | tonumber) end),
       phases: $phases,
       phases_unavailable: $phases_off,
-      hm_exit: $hm_exit,
-      timeouts: ($timeouts | list)
+      hm_exit: $hm_exit
     }
   | with_entries(select(.value | nonempty))
   | if $kind == "event" then . + {payload: $payload} else . end
+'
+
+# Step appended to _HOOK_TELEMETRY_JQ only for a record of a hook a host
+# signal ended or whose time budget ran out, so no other record's jq compiles
+# it (about 1.2M instructions each). It keeps the keys where they belong:
+# `signal` right after `outcome` (now `killed`), and `timeouts` after every
+# other field, ahead of an event's `payload`.
+# shellcheck disable=SC2016 # jq variables, not shell expansions.
+_HOOK_TELEMETRY_JQ_ENDED='
+  | def insert($i; $k; $v): to_entries | .[:$i] + [{key: $k, value: $v}] + .[$i:] | from_entries;
+    (if $signal == "" then . else
+       .outcome = "killed" | insert(keys_unsorted | index("outcome") + 1; "signal"; $signal) end)
+  | ($timeouts | list) as $t
+  | if $t == [] then . else insert(keys_unsorted | index("payload") // length; "timeouts"; $t) end
 '
 
 # Reduce the value of the variable named by $1, in place, to a portable path
@@ -235,6 +247,8 @@ _hook_telemetry_exit() {
   elapsed=$((end_us - ${_HOOK_TELEMETRY_START_US:-$end_us}))
   [ "$elapsed" -ge 0 ] || elapsed=0
   printf -v duration '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
+  # Before the error-tail and trim wrappers, which extend the record program.
+  [ -z "$_HOOK_SIGNAL$_HOOK_TELEMETRY_TIMEOUTS" ] || program+="$_HOOK_TELEMETRY_JQ_ENDED"
   # Event records time agent-hook-telemetry itself, which nobody tunes.
   if [ "$kind" = hook ]; then
     if [ -n "$_HOOK_PHASES_ON" ]; then
@@ -248,7 +262,7 @@ _hook_telemetry_exit() {
       tail_def=''
       IFS= read -r -d '' tail_def <"$_AGENTGUARD_LIB_DIR/telemetry-error-tail.jq" 2>/dev/null
       if [ -n "$tail_def" ]; then
-        program="$tail_def$_HOOK_TELEMETRY_JQ | add_error_tail"
+        program="$tail_def$program | add_error_tail"
         tail_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
           --argjson tail_first "${_HOOK_ERROR_TAIL_FIRST:-false}")
       fi

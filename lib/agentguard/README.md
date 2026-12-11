@@ -48,14 +48,19 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   failed; the writer reads each only for such a record. The layout and
   schema are documented in `docs/telemetry.md`.
 - `hook-hive-memory.sh` (the `hm` exchange and delivery tracking) and
-  `hook-timeout.sh` (`_hook_timeout_prefix`) are loaded on first use through
+  `hook-timeout.sh` (`_hook_timeout_prefix`, `_hook_trap_signals`,
+  `_hook_phase_rename`) are loaded on first use through
   `_hook_load_hive_memory` and `_hook_load_timeout`; their entry points in
   `hook-helpers.sh` are stubs that load the module and call again. Bash parses
   a whole file on every source, so code most hook calls never run stays out
-  of `hook-helpers.sh`. Extensions may call the stubbed entry points
-  (`_hook_hm_session_start`, `_hook_hm_prompt_submit`,
-  `_hook_hm_context_reset`, `_hook_hm_project_hint`, and
-  `_hook_timeout_prefix`) and the Hive Memory helpers that stay in
+  of `hook-helpers.sh`. `hook-grep-mask.sh` (the `grep -r` guard's
+  substitution mask) is likewise loaded by `agent-hook-pre-bash` only when a
+  grep with a substitution already looks recursive; a module that fails to
+  load blocks the call as an internal error. Extensions may call the stubbed
+  entry points (`_hook_hm_session_start`, `_hook_hm_prompt_submit`,
+  `_hook_hm_context_reset`, `_hook_hm_project_hint`, `_hook_timeout_prefix`,
+  `_hook_trap_signals`, and `_hook_phase_rename`) and the Hive Memory helpers
+  that stay in
   `hook-helpers.sh` (`_hook_hm_tool_complete`, `_hook_hm_tool_status`,
   `_hook_hm_prompt_text`, `_hook_hm_stop`). Every other function in these
   modules and in `hook-record.sh` (for example `_hook_hm_delivery_policy`,
