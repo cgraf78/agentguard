@@ -1014,10 +1014,11 @@ case "$-" in
               case "$frag" in
                 *'$('* | *'<('* | *'>('* | *'`'*)
                   if _mask_substitutions "$frag" grep_frag; then
-                    # Compare `grep` counts with quotes and backslashes
-                    # removed, so `gr\ep` inside a substitution still counts.
-                    word="${frag//[\'\"\\]/}"
-                    grep_rest="${grep_frag//[\'\"\\]/}"
+                    # Compare `grep` counts with quotes, backslashes, and `$`
+                    # removed, so `gr\ep` or `gr$'e'p` inside a substitution
+                    # still counts.
+                    word="${frag//[\'\"\\\$]/}"
+                    grep_rest="${grep_frag//[\'\"\\\$]/}"
                     i=$((${#word} - ${#grep_rest}))
                     word="${word//grep/}"
                     grep_rest="${grep_rest//grep/}"
@@ -1037,10 +1038,11 @@ case "$-" in
                 # A `-d`/`--directories` value of `recurse` (or ugrep's
                 # `dereference-recurse`, in any unambiguous abbreviation)
                 # recurses too. A redirection in its place counts, since it
-                # leaves the value to the next word.
+                # leaves the value to the next word, and so does a
+                # substitution, which may spell `recurse`.
                 if [ "$grep_dir_value" -eq 1 ]; then
                   case "$word" in
-                    [0-9]*[\<\>]* | [\<\>]* | \&[\<\>]*)
+                    [0-9]*[\<\>]* | [\<\>]* | \&[\<\>]* | *"$_MASKED_SUBSTITUTION"*)
                       grep_recursive=1
                       ;;
                     rec* | dereference-r*)
@@ -1087,7 +1089,9 @@ case "$-" in
                   esac
                 elif [[ "${word#-}" == *[rR]* ]]; then
                   grep_recursive=1
-                elif [[ "$word" == *d ]]; then
+                elif [ "${word#"$grep_rest"}" = d ]; then
+                  # The cluster ends in `-d` itself, not in the value of an
+                  # earlier option (`-ed` searches for `d`).
                   grep_dir_value=1
                 fi
               done

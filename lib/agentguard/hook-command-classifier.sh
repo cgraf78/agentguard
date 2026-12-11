@@ -3166,10 +3166,11 @@ _MASKED_SUBSTITUTION='$_'
 # them as options of the outer command. Quotes follow the shell: single quotes
 # are inert, and inside double quotes only `$(...)` and backticks substitute.
 # Fails, storing nothing, whenever the end of a substitution is in doubt: it
-# never closes, or it holds a comment, a heredoc, a quoted nested
-# substitution, or a quote, backtick, or substitution inside `${...}`, any of
-# which could hide a parenthesis. An unclosed quote fails too. Callers then
-# scan the unmasked text, exactly as before masking existed.
+# never closes, or it holds a comment, a heredoc, a double-quoted nested
+# substitution, backtick, or `${...}`, or a quote, backtick, or substitution
+# inside `${...}`, any of which could hide a parenthesis. An unclosed quote
+# fails too. Callers then scan the unmasked text, exactly as before masking
+# existed.
 _mask_substitutions() {
   local quote="" inner="" escaped=0 depth=0 tick=0 brace=0 _ms_out="" prev=" "
   local ch next next2 i

@@ -54,10 +54,12 @@ backticks) belongs to the command it runs, which is checked on its own, so
 is allowed. An option name built partly from a substitution counts as
 recursive, as does a substitution in a
 .B -d
-value. A substitution whose end is in doubt (unclosed, or holding a comment,
-heredoc, quoted nested substitution, or a quote inside
-.BR ${...} ),
-or one that holds a
+value. A substitution whose end is in doubt (unclosed; holding a comment, a
+heredoc, a double-quoted nested substitution, backtick, or
+.BR ${...} ,
+or a quote, backtick, or substitution inside
+.BR ${...} ;
+or followed by an unclosed quote), or one that holds a
 .BR grep ,
 leaves every word to the outer grep, as before.
 .PP

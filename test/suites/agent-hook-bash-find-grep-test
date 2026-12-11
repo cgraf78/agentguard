@@ -217,8 +217,23 @@ done
 
 # More ways a substitution's end or contents stay in doubt.
 _grep_blocked 'grep X $(: ${x:-{}) -r . $(: })' "grep brace inside a parameter expansion"
+_grep_blocked "grep X \$(echo \${x:-'}'}) -r . ')'\\'" "grep quote inside a parameter expansion"
+_grep_blocked 'grep X $(echo ${x:-${y}(}) -r . ${z:-${w})}' "grep nested parameter expansion"
+_grep_blocked $'grep X $(echo ${x:-$(echo })} # $((\n) -r . <(case a in a) :\nesac)' \
+  "grep substitution inside a parameter expansion"
+_grep_blocked 'grep X $(echo "${x:-"("}") -r . "${y:-")"}"' "grep quoted parameter expansion in a substitution"
+_grep_blocked "grep X \$(echo \"\`echo \")\"\`\") -r . '\`\"'\\'" "grep quoted backtick in a substitution"
 _grep_blocked 'grep X f <(cat <(cat <(grep -r Y >&2)))' "grep -r nested under process substitutions"
 _grep_blocked 'grep X <(cat <(cat <(gr\ep -r Y .)))' "grep -r nested with an escaped name"
+_grep_blocked "grep -n X \$(: \$(: \$(gr\$'e'p -r Y .)))" "grep -r nested with an ANSI-quoted name"
+_grep_blocked 'grep -d $(echo recurse) X .' "grep substitution as a separate -d value"
+_grep_blocked 'grep --directories $(echo recurse) X .' "grep substitution as a separate --directories value"
+# `-ed` searches for `d`; only a cluster ending in -d itself takes a value.
+_grep_blocked 'grep -id recurse X .' "grep cluster ending in -d"
+for cmd in 'grep -ed recurse f' 'grep -Ad recurse f'; do
+  _grep_case "$cmd"
+  _assert_eq "grep option value ending in d: not blocked: $cmd" "0" "$GREP_EXIT"
+done
 
 # Every other recursive grep stays blocked, even over plain files.
 for cmd in 'grep -rn X a.py' 'grep -rn X a.py b.py' 'grep -n X -r file.py' 'grep -rn X dir/*.py'; do

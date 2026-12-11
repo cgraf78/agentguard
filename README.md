@@ -649,9 +649,9 @@ To add a new managed agent runtime:
 
 - `agent-hook-pre-bash` blocks destructive `rm -rf` targets such as `/`,
   `~`, `$HOME`, `$HOME`'s parent, `.`, `..`, and their `/*` globs, and warns on
-  other `rm -rf` usage. It also blocks `grep -r`/`-R`/`--recursive` and
-  their `egrep`/`fgrep`/`rgrep` and long-option spellings (use
-  `rg`; a `-r` inside a substitution belongs to the command it runs, see
+  other `rm -rf` usage. It also blocks `grep -r`/`-R`/`--recursive`, their
+  `-d recurse` and long-option spellings, and `egrep`/`fgrep`/`rgrep` (use
+  `rg`; a `-r` inside a substitution belongs to the command it runs; see
   agent-hook-pre-bash(1)),
   tree-walking `find` (use `fd`), raw `git absorb` (use
   `git absorb-and-rebase`), `sudo`/`doas`, `git reset --hard`,
