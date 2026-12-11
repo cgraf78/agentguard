@@ -3395,6 +3395,7 @@ _assert_eq "hook_finish: blocked strict context keeps multibyte text past 4 KiB"
 # character would add bytes).
 utf8_size=$(
   source "$HELPERS"
+  _hook_load_hive_memory
   _HOOK_HM_LIMIT_KIND=stdout
   _hook_hm_size "$utf8_body" utf8_units
   printf '%s' "$utf8_units"
@@ -3469,6 +3470,127 @@ _assert_eq "hook_finish: exits 2 when blocked" "2" "$?"
   _hook_finish >/dev/null 2>/dev/null
 )
 _assert_eq "hook_finish: exits 0 when not blocked" "0" "$?"
+
+echo ""
+echo "=== hook-helpers: lazy modules ==="
+
+# Each stub in hook-helpers.sh that loads a module and calls itself again
+# (`_hook_load_x && <same function> "$@"`), as "function loader" lines.
+lazy_stubs=$(awk '
+  /^_hook_[a-z_]*\(\) *\{/ { fn = $1; sub(/\(\).*/, "", fn) }
+  fn != "" && match($0, /_hook_load_[a-z_]+ && /) {
+    loader = substr($0, RSTART, RLENGTH - 4)
+    if (index($0, "&& " fn " \"$@\"")) print fn, loader
+  }
+  /^}/ { fn = "" }' "$HELPERS")
+_assert_eq "lazy modules: stub list found" "true" \
+  "$([ "$(printf '%s\n' "$lazy_stubs" | wc -l)" -ge 8 ] && echo true || echo "false: $lazy_stubs")"
+
+# A stub its module does not redefine would call itself forever. Each subshell
+# reads /dev/null: sourcing the helpers here installs the hook EXIT trap (this
+# file's name matches agent-hook-*), whose record writer reads stdin and would
+# swallow the rest of the list.
+lazy_checked=0 lazy_unreplaced=''
+while read -r lazy_fn lazy_loader; do
+  lazy_checked=$((lazy_checked + 1))
+  (
+    source "$HELPERS"
+    before=$(declare -f "$lazy_fn")
+    "$lazy_loader" || exit 1
+    [ "$(declare -f "$lazy_fn")" != "$before" ]
+  ) </dev/null 2>/dev/null || lazy_unreplaced+="$lazy_fn "
+done <<<"$lazy_stubs"
+_assert_eq "lazy modules: every stub checked" \
+  "$(printf '%s\n' "$lazy_stubs" | wc -l | tr -d ' ')" "$lazy_checked"
+_assert_eq "lazy modules: every stub is replaced by its module" "" "$lazy_unreplaced"
+
+_assert_eq "lazy modules: sourcing hook-helpers.sh loads none" "" "$(
+  {
+    source "$HELPERS"
+    declare -F _hook_hm_run >/dev/null && printf 'hive-memory '
+    declare -F _hook_telemetry_exit >/dev/null && printf 'record '
+    [ -z "$_HOOK_TIMEOUT_LOADED" ] || printf 'timeout '
+  } </dev/null
+)"
+
+# Sourcing the helpers again after a load redefines the stubs; they must load
+# again rather than call themselves. (LC_ALL=C keeps Bash's "nesting" error
+# untranslated for these checks.)
+_assert_not_contains "lazy modules: stubs survive sourcing the helpers again" "nesting" "$(
+  {
+    FUNCNEST=50 LC_ALL=C
+    source "$HELPERS"
+    _hook_load_hive_memory
+    _hook_load_timeout
+    source "$HELPERS"
+    _hook_hm_project_hint 2>&1 >/dev/null
+    _hook_timeout_prefix 1 2>&1
+  } </dev/null
+)"
+
+lazy_root=$(_tmpdir)
+_install_hook_fixture "$lazy_root" agent-hook-pre-bash agent-hook-post-bash agent-hook-stop
+rm -f "$lazy_root/lib/agentguard/hook-hive-memory.sh" "$lazy_root/lib/agentguard/hook-timeout.sh"
+
+# A call that needs a missing module fails instead of recursing.
+lazy_missing_err=$(
+  {
+    FUNCNEST=50 LC_ALL=C
+    source "$lazy_root/lib/agentguard/hook-helpers.sh"
+    _hook_hm_exchange stop 2>&1 && echo "unexpected success"
+    _hook_timeout_prefix 1 2>&1 && echo "unexpected success"
+  } </dev/null
+)
+_assert_not_contains "lazy modules: missing module does not recurse" "nesting" "$lazy_missing_err"
+_assert_not_contains "lazy modules: missing module fails the call" "unexpected success" "$lazy_missing_err"
+
+# Which hooks load which module: each fixture module touches a marker named
+# after it, then sources the real file.
+lazy_mark=$(_tmpdir)
+_install_hook_fixture "$lazy_mark" agent-hook-pre-bash agent-hook-post-bash agent-hook-stop
+for lazy_module in hook-hive-memory hook-timeout hook-record; do
+  mv "$lazy_mark/lib/agentguard/$lazy_module.sh" "$lazy_mark/lib/agentguard/$lazy_module.real"
+  printf '%s\n' "# shellcheck shell=bash" ": >>\"\$LAZY_MARKERS/$lazy_module\"" \
+    "source \"\${BASH_SOURCE[0]%.sh}.real\"" >"$lazy_mark/lib/agentguard/$lazy_module.sh"
+done
+LAZY_MARKERS=$(_tmpdir)
+export LAZY_MARKERS
+# Run hook $1 with payload $2 (and environment assignments after it); print
+# the markers it left.
+_lazy_loaded() {
+  rm -f "${LAZY_MARKERS:?}"/*
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME=agent CODEX_THREAD_ID= "${@:3}")
+  _run_hook_env "$1" "$2"
+  local marker
+  for marker in "$LAZY_MARKERS"/*; do
+    [ ! -e "$marker" ] || printf '%s ' "${marker##*/}"
+  done
+}
+_assert_eq "lazy modules: pre-bash loads only the record writer" "hook-record " \
+  "$(_lazy_loaded "$lazy_mark/bin/agent-hook-pre-bash" \
+    '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}')"
+_assert_eq "lazy modules: post-bash without hm loads only the record writer" "hook-record " \
+  "$(_lazy_loaded "$lazy_mark/bin/agent-hook-post-bash" \
+    '{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"ok"}}')"
+# Its Hive Memory event bails before the exchange when `hm` is unavailable.
+_assert_eq "lazy modules: stop without hm loads only the record writer" "hook-record " \
+  "$(_lazy_loaded "$lazy_mark/bin/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}')"
+_assert_eq "lazy modules: telemetry off loads no module" "" \
+  "$(_lazy_loaded "$lazy_mark/bin/agent-hook-pre-bash" \
+    '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}' AGENTGUARD_TELEMETRY=0)"
+unset LAZY_MARKERS
+
+# Without the record writer, telemetry on costs the record only, never the
+# hook's result.
+rm -f "$lazy_root/lib/agentguard/hook-record.sh"
+lazy_telemetry=$(_tmpdir)
+AGENTGUARD_TELEMETRY_DIR="$lazy_telemetry" _run_hook "$lazy_root/bin/agent-hook-pre-bash" \
+  '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+_assert_eq "lazy modules: missing hook-record.sh leaves the result" "0:" "$HOOK_EXIT:$HOOK_STDERR"
+_assert_eq "lazy modules: missing hook-record.sh writes no record" "" \
+  "$(find "$lazy_telemetry" -name '*.json' 2>/dev/null)"
 
 # ---------------------------------------------------------------------------
 # Tests: hook-helpers.sh — _hook_parse_command / AGENTGUARD_CMD_LINE1
