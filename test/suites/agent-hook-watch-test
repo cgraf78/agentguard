@@ -9,7 +9,7 @@ AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &
 
 # Settings a developer's environment may export for real sessions.
 unset AGENTGUARD_WATCH AGENTGUARD_WATCH_BLOCK AGENTGUARD_PR_WATCH_HINT \
-  AGENTGUARD_PR_WATCH_UNCHECKED GIT_PR_WATCH_STATE
+  GIT_PR_WATCH_STATE
 _mock_home
 export AGENTGUARD_TELEMETRY=0
 
@@ -356,16 +356,6 @@ _new_sid
 _seed_key o_r_12 1000 o_r
 _run "$EXT_POST" claude "$(_bg_payload "wrap -- git push")"
 _assert_eq "API: a backgrounded wrapped push re-arms all" 1 "$([ "$(_key_epoch o_r_12)" != 1000 ] && echo 1)"
-# A wrapped push to a repository without checks, whose wrapper printed the
-# push summary: the pass marks the reminder handled, so post-bash's
-# output-evidence reminder does not stand in for it.
-_new_sid
-WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED=o/r)
-_run "$EXT_POST" claude "$(_payload "wrap -- git push" $'To github.com:o/r.git\n   1111111..2222222  main -> main')"
-WATCH_ENV=()
-_assert_eq "API: an unchecked wrapped push is handled without a reminder" \
-  "PASS-RC=0 LABELS= REMINDED= ANY=1" "$(_pass_line)"
-_assert_eq "API: and post-bash's output evidence adds none" 0 "$(_gates)"
 
 # Explicit status and background override the payload.
 _new_sid
@@ -1604,137 +1594,25 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 echo ""
-echo "=== AGENTGUARD_PR_WATCH_UNCHECKED: repositories without checks ==="
+echo "=== background creates and repositories without CI ==="
 
-# Repositories named here run no checks: a watcher could only stall on "no
-# checks", so their pull requests are never recorded or re-armed and draw no
-# reminder, while a checked repository in the same command still does.
-_unchecked_case() {
-  # $1: list, $2: command, $3: stdout, $4: stderr; prints the recorded keys
-  # and whether the call reminded.
-  local -a WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED="$1")
-  _run "$POST_BASH" claude "$(_payload "$2" "$3" 0 "${4:-}")"
-  local f keys=''
-  for f in "$(_session_tool)"/keys/*; do
-    [ -e "$f" ] && keys="$keys${f##*/} "
-  done
-  printf '%s|' "$keys"
-  if [ -n "$(_context)" ]; then printf 'reminded'; else printf 'quiet'; fi
-}
+# A background call reports before the command printed any URL, so it
+# records nothing, but its create still keeps the general reminder.
 _new_sid
-_assert_eq "unchecked: a create there records nothing and reminds nothing" "|quiet" \
-  "$(_unchecked_case "owner/repo" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: owner and repo match case-insensitively" "|quiet" \
-  "$(_unchecked_case "OWNER/Repo" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: one of several entries matches" "|quiet" \
-  "$(_unchecked_case "a/b  owner/repo c/d" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: another repository still records" "owner_repo_12 |reminded" \
-  "$(_unchecked_case "owner/other" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: no globs" "owner_repo_12 |reminded" \
-  "$(_unchecked_case "owner/*" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: no prefix match" "owner_repo_12 |reminded" \
-  "$(_unchecked_case "owner/rep" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: empty keeps today's behavior" "owner_repo_12 |reminded" \
-  "$(_unchecked_case "" "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked: malformed entries are skipped" "owner_repo_12 |reminded" \
-  "$(_unchecked_case "owner repo/ /x a/b/c" "gh pr create --fill" "$URL")"
-# Two creates in one command: the checked one records and reminds by name.
-_new_sid
-_unchecked_case "owner/repo" "gh pr create --fill && gh pr create --fill" \
-  "$URL"$'\n'"https://github.com/o/r/pull/7" >/dev/null
-_assert_eq "unchecked and checked creates: only the checked one records" "o_r_7" \
-  "$(ls "$(_session_tool)/keys" 2>/dev/null)"
-_assert_contains "unchecked and checked creates: the reminder names the checked one" \
-  "https://github.com/o/r/pull/7" "$(_context)"
-_assert_not_contains "unchecked and checked creates: and not the unchecked one" "$URL" "$(_context)"
-# A push to an unchecked repository re-arms none of its keys (a key recorded
-# before the setting named it) and nothing through the repository-name
-# fallback, and reminds nothing even without recorded keys; a push that
-# also updates a checked repository still re-arms that one.
-_new_sid
-_seed_key o_r_12 1000 o_r
-_unchecked_case "o/r" "git push" "" "$_ff" >/dev/null
-_assert_eq "unchecked push: its key is not re-armed" 1000 "$(_key_epoch o_r_12)"
-_assert_eq "unchecked push: no reminder" "" "$(_context)"
-_new_sid
-_seed_key z_r_12 1000 z_r
-_unchecked_case "o/r" "git push" "" "$_ff" >/dev/null
-_assert_eq "unchecked fork push: the checked upstream still re-arms" moved "$(_epoch_moved z_r_12)"
-_assert_contains "unchecked fork push: and reminds for it" "z_r_12" "$(_context)"
-_new_sid
-_seed_key o_r_12 1000 o_r
-_unchecked_case "o/r" "git push" "" $'To github.com:me/r.git\n   1111111..2222222  main -> main' >/dev/null
-_assert_eq "checked fork push: an unchecked upstream is not re-armed" 1000 "$(_key_epoch o_r_12)"
-# Everything-re-arms (a quiet push, `gh pr ready` with no argument) skips
-# an unchecked repository's keys and still re-arms the others.
-_new_sid
-_seed_key o_r_12 1000 o_r
-_seed_key x_y_5 1000 x_y
-_unchecked_case "o/r" "git push -q" "" "" >/dev/null
-_assert_eq "quiet push: the unchecked key stays" 1000 "$(_key_epoch o_r_12)"
-_assert_eq "quiet push: the checked key re-arms" moved "$(_epoch_moved x_y_5)"
-_new_sid
-_seed_key o_r_12 1000 o_r
-_seed_key x_y_5 1000 x_y
-_unchecked_case "o/r" "gh pr ready" "" >/dev/null
-_assert_eq "bare ready: the unchecked key stays" 1000 "$(_key_epoch o_r_12)"
-_assert_eq "bare ready: the checked key re-arms" moved "$(_epoch_moved x_y_5)"
-# A background call still judges its create: a create in a checked
-# repository keeps the general reminder.
-_new_sid
-WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED=z/u)
 _run "$POST_BASH" claude "$(_bg_payload "gh pr create --fill && gh pr ready 3 -R z/u")"
+_assert_contains "background create beside a re-arm: reminds" "$GATE" "$(_context)"
+_assert_eq "background create beside a re-arm: records nothing" "" \
+  "$(ls "$(_session_tool)/keys" 2>/dev/null)"
+# git pr-watch detects repositories without CI itself, so the removed
+# repository list is inert: a host that still exports it gets its pull
+# requests recorded and reminded like any other.
+_new_sid
+WATCH_ENV=(AGENTGUARD_PR_WATCH_UNCHECKED=owner/repo)
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill" "$URL")"
 WATCH_ENV=()
-_assert_contains "background create beside an unchecked re-arm: reminds" "PR checks gate" "$(_context)"
-# A re-arm behind an unproven merge in an unchecked repository is not made
-# (the repository is listed) and gets no one-shot check: nothing to confirm.
-_new_sid
-_seed_key o_r_12 1000 o_r https://github.com/o/r/pull/12
-_unchecked_case "o/r" "gh pr ready 12 -R o/r; gh pr merge 12 -R o/r --squash" "" >/dev/null
-_assert_eq "unchecked unproven merge: not re-armed" 1000 "$(_key_epoch o_r_12)"
-_assert_not_contains "unchecked unproven merge: no one-shot check" "git pr-watch" "$(_context)"
-# A newline-separated list works too.
-_new_sid
-_assert_eq "unchecked: newline-separated entries" "|quiet" \
-  "$(_unchecked_case $'a/b\nowner/repo' "gh pr create --fill" "$URL")"
-_new_sid
-_assert_eq "unchecked push without recorded keys: no reminder" "|quiet" \
-  "$(_unchecked_case "o/r" "git push" "" "$_ff")"
-_new_sid
-_seed_key o_r_12 1000 o_r
-_seed_key x_y_5 1000 x_y
-_unchecked_case "o/r" "git push --all" "" "$_ff"$'\nTo github.com:x/y.git\n   1111111..2222222  main -> main' >/dev/null
-_assert_eq "mixed push: the checked repository re-arms" "1000 x" \
-  "$(_key_epoch o_r_12) $([ "$(_key_epoch x_y_5)" != 1000 ] && echo x)"
-_assert_contains "mixed push: reminds for the checked repository" "x_y_5" "$(_context)"
-_new_sid
-_assert_eq "quiet push: cannot be placed, still reminds" "|reminded" \
-  "$(_unchecked_case "o/r" "git push -q" "" "")"
-# Re-arms: a target named by URL or -R plus a number is placed; a bare
-# number is not, so it keeps today's behavior.
-_new_sid
-_seed_key o_r_12 1000 o_r
-_unchecked_case "o/r" "gh pr ready 12 -R o/r" "" >/dev/null
-_assert_eq "unchecked re-arm by -R: key untouched" 1000 "$(_key_epoch o_r_12)"
-_assert_eq "unchecked re-arm by -R: no reminder" "" "$(_context)"
-_new_sid
-_seed_key o_r_12 1000 o_r
-_unchecked_case "o/r" "gh pr ready https://github.com/o/r/pull/12" "" >/dev/null
-_assert_eq "unchecked re-arm by URL: key untouched" 1000 "$(_key_epoch o_r_12)"
-_new_sid
-_seed_key o_r_12 1000 o_r
-_unchecked_case "o/r" "gh pr ready 12" "" >/dev/null
-_assert_eq "unchecked re-arm by bare number: an unchecked key stays" 1000 "$(_key_epoch o_r_12)"
-_new_sid
-_assert_eq "bare-number re-arm without keys: not placed, still reminds" "|reminded" \
-  "$(_unchecked_case "o/r" "gh pr ready 12" "")"
+_assert_file_exists "leftover AGENTGUARD_PR_WATCH_UNCHECKED: the create is recorded" \
+  "$(_session_tool)/keys/owner_repo_12"
+_assert_contains "leftover AGENTGUARD_PR_WATCH_UNCHECKED: the create reminds" "$URL" "$(_context)"
 
 echo ""
 echo "=== stop: end to end from post-bash ==="
