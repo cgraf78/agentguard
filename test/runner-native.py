@@ -236,6 +236,51 @@ class NativeRunnerTest(unittest.TestCase):
         with patch.object(module.Path, "iterdir", side_effect=AssertionError("global scan")):
             self.assertEqual(module.live_members(set()), {})
 
+    def test_slow_ps_snapshot_is_retried_within_budget(self) -> None:
+        module = self.load_runner()
+        snapshot = subprocess.CompletedProcess(
+            args=["/bin/ps"], returncode=0, stdout="42 42 S\n43 42 Z\n44 99 S\n"
+        )
+        with (
+            patch.object(module, "Path", lambda _path: SimpleNamespace(is_file=lambda: False)),
+            patch.object(
+                module.subprocess,
+                "run",
+                side_effect=[subprocess.TimeoutExpired("/bin/ps", 2), snapshot],
+            ) as run,
+        ):
+            self.assertEqual(module.live_members({42}), {42: [42]})
+        self.assertEqual(run.call_count, 2)
+
+    def test_ps_snapshot_still_fails_closed_after_budget(self) -> None:
+        module = self.load_runner()
+        with (
+            patch.object(module, "Path", lambda _path: SimpleNamespace(is_file=lambda: False)),
+            patch.object(
+                module.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired("/bin/ps", 2),
+            ) as run,
+            patch.object(module.time, "monotonic", side_effect=[0.0, 0.0, 3.0, 3.0, 7.0]),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            module.live_members({42})
+        self.assertEqual(run.call_count, 2)
+
+    def test_ps_snapshot_error_is_not_retried(self) -> None:
+        module = self.load_runner()
+        with (
+            patch.object(module, "Path", lambda _path: SimpleNamespace(is_file=lambda: False)),
+            patch.object(
+                module.subprocess,
+                "run",
+                side_effect=subprocess.CalledProcessError(1, "/bin/ps"),
+            ) as run,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            module.live_members({42})
+        self.assertEqual(run.call_count, 1)
+
     def test_android_hidden_owner_with_denied_signal_is_foreign(self) -> None:
         self.assertEqual(
             self.restricted_snapshot(
@@ -491,7 +536,7 @@ class NativeRunnerTest(unittest.TestCase):
             write_fd = None
             # stop() settles completed workers serially. Keep a finite budget
             # per declared launch. The stall/drain budget allows two active
-            # workers' serialized TERM(5), KILL(2), snapshot(2), and reap(2)
+            # workers' serialized TERM(5), KILL(2), snapshot(6), and reap(2)
             # stages plus scheduling margin. This is not a performance test.
             # Only a target's ACK resets the stall clock.
             absolute = started + count * CASE_TIMEOUT
