@@ -363,13 +363,22 @@ def kill_group(signum):
 
 def group_has_live_members():
     """Check the exact group while its unreaped leader still reserves its ID."""
-    result = subprocess.run(
-        ["/bin/ps", "-axo", "pgid=,stat="],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=2,
-    )
+    # One slow snapshot on a loaded host is not loss of observation:
+    # retry the read-only `ps` within a bounded budget, then fail closed.
+    deadline = time.monotonic() + 6
+    while True:
+        try:
+            result = subprocess.run(
+                ["/bin/ps", "-axo", "pgid=,stat="],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=min(2, max(0.01, deadline - time.monotonic())),
+            )
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
     for row in result.stdout.splitlines():
         group, status = row.split()
         if int(group) == process.pid and not status.startswith("Z"):

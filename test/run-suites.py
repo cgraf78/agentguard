@@ -24,6 +24,11 @@ HANDLED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
 # Bound on how long a backpressured replay waits before re-checking for a
 # recorded signal. Keeps TERM response far inside the caller's 2s bound.
 REPLAY_POLL_TIMEOUT = 0.05
+# A macOS `ps` snapshot is a read-only observation. One attempt exceeding
+# its bound on a loaded host is not loss of observation: retry within a
+# bounded budget and fail closed only if no snapshot completes in time.
+PS_SNAPSHOT_TIMEOUT = 2
+PS_SNAPSHOT_BUDGET = 6
 _libc_waitid = None
 
 
@@ -141,13 +146,20 @@ def live_members(groups: set[int]) -> dict[int, list[int]]:
     else:
         # macOS has no procfs. These explicit machine fields avoid process
         # names, command quoting, and a dependency on GNU/BusyBox ps options.
-        result = subprocess.run(
-            ["/bin/ps", "-axo", "pid=,pgid=,stat="],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=2,
-        )
+        deadline = time.monotonic() + PS_SNAPSHOT_BUDGET
+        while True:
+            try:
+                result = subprocess.run(
+                    ["/bin/ps", "-axo", "pid=,pgid=,stat="],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=min(PS_SNAPSHOT_TIMEOUT, max(0.01, deadline - time.monotonic())),
+                )
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
         for row in result.stdout.splitlines():
             pid, group, state = row.split()
             if int(group) in groups and not state.startswith("Z"):
