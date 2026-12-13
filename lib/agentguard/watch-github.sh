@@ -72,32 +72,6 @@ _hook_gh_owner_repo_ok() {
     _hook_gh_name_ok "$1" && _hook_gh_name_ok "$2"
 }
 
-# Whether scope $1 belongs to a repository AGENTGUARD_PR_WATCH_UNCHECKED
-# names: space-separated `owner/repo` entries of repositories that run no
-# checks, compared whole and case-insensitively as GitHub compares names
-# (no globs). A watcher there could only report "no checks" after its grace
-# period, so their pull requests are not recorded or re-armed. Unset or
-# empty matches nothing. Builtins only. The list is the operator's: a
-# repository that gains checks must leave it, or its pull requests go
-# unwatched.
-_hook_gh_scope_unchecked() {
-  local entry owner repo scope
-  local -a entries=()
-  [ -n "${AGENTGUARD_PR_WATCH_UNCHECKED:-}" ] || return 1
-  # `read -a` splits without pathname expansion; it stops at a newline, so
-  # newlines count as spaces first.
-  read -r -a entries <<<"${AGENTGUARD_PR_WATCH_UNCHECKED//$'\n'/ }"
-  for entry in ${entries[@]+"${entries[@]}"}; do
-    case "$entry" in */*/* | /* | */) continue ;; */*) ;; *) continue ;; esac
-    owner="${entry%/*}"
-    repo="${entry#*/}"
-    _hook_gh_owner_repo_ok "$owner" "$repo" || continue
-    _hook_gh_lower scope "${owner}_$repo"
-    [ "$scope" != "$1" ] || return 0
-  done
-  return 1
-}
-
 # _hook_gh_pr_key_scope <url>
 #
 # Map a pull-request URL (`https://<any host>/<owner>/<repo>/pull/<number>`,
@@ -287,11 +261,7 @@ _hook_gh_push_blocks() {
 #     nothing;
 #   - an up-to-date, rejected-only, or tag-only push re-arms nothing;
 #   - more than 64 distinct counted `To` URLs re-arm ALL (no push has that
-#     many remotes; the cap bounds the work on hostile output);
-#   - a recorded scope of a repository without checks
-#     (AGENTGUARD_PR_WATCH_UNCHECKED) is never printed, but a printed `ALL`
-#     does not apply that list: the watch pass re-arms everything through
-#     _hook_gh_rearm_all, which does.
+#     many remotes; the cap bounds the work on hostile output).
 # The caller checks the push succeeded; a failed push never re-arms.
 _hook_gh_push_scopes() {
   local output="$1" command="${2:-}" recorded='' pair scope repo rscope pushed
@@ -320,11 +290,6 @@ _hook_gh_push_scopes() {
     case "$recorded" in *" $rscope "*) ;; *) recorded="$recorded $rscope " ;; esac
   done < <(_hook_watch_list "$_HOOK_GH_PR_TOOL_DIR" forgotten)
   for rscope in $recorded; do
-    # A repository without checks (AGENTGUARD_PR_WATCH_UNCHECKED) has
-    # nothing to watch, so no push re-arms its keys. The filter applies to
-    # the recorded scope, not the pushed one: a push to an unchecked fork
-    # still re-arms the upstream pull request, whose checks do run.
-    ! _hook_gh_scope_unchecked "$rscope" || continue
     for pair in $pushed; do
       scope="${pair%/*}"
       repo="${pair#*/}"
@@ -856,8 +821,7 @@ _hook_gh_drop_ended_arms() {
 # target $1 ("<repo> <arg>", a key: see _hook_gh_target_key) names when the
 # session recorded or forgot it (a key-named re-arm brings it back), or
 # empty when no check is due: the producer already reports it ended after it
-# was recorded (not for op $2 `revive`: a reopen makes that report stale),
-# or its repository runs no checks.
+# was recorded (not for op $2 `revive`: a reopen makes that report stale).
 _hook_gh_reconcile_label() {
   local op="${2:-rearm}" key base id
   _HOOK_GH_W_RECONCILE_LABEL=''
@@ -868,7 +832,6 @@ _hook_gh_reconcile_label() {
   # A key-named re-arm revives a forgotten key too (_hook_watch_rearm_key).
   _hook_watch_read_key "$base/$id/keys/$key" ||
     _hook_watch_read_key "$base/$id/forgotten/$key" || return 0
-  ! _hook_gh_scope_unchecked "$_HOOK_WATCH_KEY_SCOPE" || return 0
   if [ "$op" != revive ] && _hook_watch_roots "$_HOOK_GH_PR_TOOL_DIR" &&
     _hook_watch_terminal "$key" &&
     [ "$_HOOK_WATCH_DONE_EPOCH" -gt "$_HOOK_WATCH_KEY_EPOCH" ]; then
@@ -893,10 +856,9 @@ _hook_gh_add_labels() {
 
 # Record each pull request whose bare URL line output $1 holds, with hint
 # $2. Only with `git pr-watch` installed: without the producer the
-# obligation could never be met. A repository without checks
-# (_hook_gh_scope_unchecked) records nothing. A create the same command then
-# merges or closes is still recorded, so a proven forget can move it to
-# forgotten/ and a later reopen can revive it.
+# obligation could never be met. A create the same command then merges or
+# closes is still recorded, so a proven forget can move it to forgotten/ and
+# a later reopen can revive it.
 _hook_gh_record_output() {
   local line
   command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1 || return 0
@@ -904,54 +866,10 @@ _hook_gh_record_output() {
     [[ "$line" =~ ^$_HOOK_GH_PR_URL_RE ]] || continue
     line="${line%%[[:space:]]*}"
     _hook_gh_pr_key_scope "$line" >/dev/null || continue
-    ! _hook_gh_scope_unchecked "$_HOOK_GH_PR_SCOPE" || continue
     _hook_watch_record "$_HOOK_GH_PR_TOOL_DIR" "$_HOOK_GH_PR_KEY" "$_HOOK_GH_PR_SCOPE" \
       "$_HOOK_GH_PR_WATCH_ARGV" "$line" "$2" &&
       _HOOK_GH_W_LABELS="$_HOOK_GH_W_LABELS $line"
   done <<<"$1"
-}
-
-# Whether everything the classified command started checks for belongs to a
-# repository without checks (_hook_gh_scope_unchecked), so no reminder is
-# due: every created pull request's URL in output $1 (at least one), every
-# counted push block (at least one; the hook payload's stderr is read too,
-# as _hook_gh_rearm_pushed does), and every re-arm target named by URL or by
-# `-R` plus a number. Anything it cannot place (a bare number, a branch, a
-# quiet push) counts as checked, so the reminder stays.
-_hook_gh_starts_unchecked_only() {
-  local output="$1" line target pair any
-  [ -n "${AGENTGUARD_PR_WATCH_UNCHECKED:-}" ] && [ -n "$_HOOK_GH_W_STARTS" ] || return 1
-  if [ -n "$_HOOK_GH_W_CREATES" ]; then
-    any=0
-    while IFS= read -r line; do
-      [[ "$line" =~ ^$_HOOK_GH_PR_URL_RE ]] || continue
-      _hook_gh_pr_key_scope "${line%%[[:space:]]*}" >/dev/null || return 1
-      _hook_gh_scope_unchecked "$_HOOK_GH_PR_SCOPE" || return 1
-      any=1
-    done <<<"$output"
-    [ "$any" = 1 ] || return 1
-  fi
-  if [ -n "$_HOOK_GH_W_PUSH" ]; then
-    # The re-arm already read the payload's stderr when it ran; else read
-    # it here (stderr: the setlocale warning a local C locale prints).
-    line="${_HOOK_GH_W_PUSH_TEXT:-}"
-    if [ -z "$line" ]; then
-      line="$output"
-      _hook_tool_response_is_string 2>/dev/null || line="$line"$'\n'"$(_hook_tool_stderr)"
-    fi
-    _hook_gh_push_blocks "$line"
-    [ "$_HOOK_GH_PUSH_OVERFLOW" = 0 ] && [ -n "$_HOOK_GH_PUSHED" ] || return 1
-    for pair in $_HOOK_GH_PUSHED; do
-      _hook_gh_scope_unchecked "${pair%/*}" || return 1
-    done
-  fi
-  for target in ${_HOOK_GH_W_TARGETS[@]+"${_HOOK_GH_W_TARGETS[@]}"}; do
-    [ "${target%% *}" != forget ] || continue
-    # A key is "<scope>_<number>"; no key, no place.
-    _hook_gh_target_key line "${target#* }"
-    [ -n "$line" ] && _hook_gh_scope_unchecked "${line%_*}" || return 1
-  done
-  return 0
 }
 
 # Remove label $1 from _HOOK_GH_W_LABELS (space-led, space-separated),
@@ -994,7 +912,7 @@ _hook_gh_drop_label() {
 # as $1, but never change obligations: a producer must confirm the result.
 _hook_gh_apply_targets() {
   local forget="$1" reconcile="${2:-0}" target op repo arg key owner name state count open
-  local base id label scope
+  local base id label
   for target in ${_HOOK_GH_W_TARGETS[@]+"${_HOOK_GH_W_TARGETS[@]}"}; do
     op="${target%% *}"
     target="${target#* }"
@@ -1025,10 +943,9 @@ _hook_gh_apply_targets() {
         [ "$count" = 1 ] && [ -n "$open" ] || continue
         key="$open"
       else
-        while read -r key scope state; do
+        while read -r key _ state; do
           [[ "$key" == *"_$arg" ]] || continue
           [ "$state" != forgotten ] || [ "$op" = revive ] || continue
-          ! _hook_gh_scope_unchecked "$scope" || continue
           _hook_gh_add_labels "$(_hook_watch_rearm_key "$_HOOK_GH_PR_TOOL_DIR" "$key")"
         done < <(_hook_watch_list "$_HOOK_GH_PR_TOOL_DIR" forgotten)
         continue
@@ -1059,16 +976,12 @@ _hook_gh_apply_targets() {
         esac
       fi
     elif [ -n "$key" ]; then
-      # A key is "<scope>_<number>"; an unchecked repository's key stays as
-      # it was (one recorded before the setting named it).
-      _hook_gh_scope_unchecked "${key%_*}" && continue
       _hook_gh_add_labels "$(_hook_watch_rearm_key "$_HOOK_GH_PR_TOOL_DIR" "$key")"
     else
-      _hook_gh_add_labels "$(_hook_gh_rearm_all)"
+      _hook_gh_add_labels "$(_hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" ALL)"
       [ "$op" = revive ] || continue
-      while read -r key scope state; do
+      while read -r key _ state; do
         [ "$state" = forgotten ] || continue
-        ! _hook_gh_scope_unchecked "$scope" || continue
         _hook_gh_add_labels "$(_hook_watch_rearm_key "$_HOOK_GH_PR_TOOL_DIR" "$key")"
       done < <(_hook_watch_list "$_HOOK_GH_PR_TOOL_DIR" forgotten)
     fi
@@ -1083,36 +996,15 @@ _hook_gh_rearm_pushed() {
   local text="$1" scope scopes=()
   # stderr: the setlocale warning a local C locale prints on restore.
   _hook_tool_response_is_string 2>/dev/null || text="$text"$'\n'"$(_hook_tool_stderr)"
-  # For the watch pass's unchecked-repository judgment, which reads the same.
-  _HOOK_GH_W_PUSH_TEXT="$text"
   while IFS= read -r scope; do
     [ -n "$scope" ] && scopes+=("$scope")
   done < <(_hook_gh_push_scopes "$text" "$_HOOK_GH_W_PUSH_FRAGMENT")
   [ "${#scopes[@]}" -gt 0 ] || return 0
   if [ "${scopes[0]}" = ALL ]; then
-    _hook_gh_add_labels "$(_hook_gh_rearm_all)"
+    _hook_gh_add_labels "$(_hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" ALL)"
     return 0
   fi
   _hook_gh_add_labels "$(_hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" "${scopes[@]}")"
-}
-
-# Re-arm every recorded pull request, printing their labels, except those of
-# repositories without checks (_hook_gh_scope_unchecked): with that list
-# set, the recorded scopes are re-armed one by one instead of with `ALL`.
-_hook_gh_rearm_all() {
-  local key scope seen=' '
-  local -a keep=()
-  if [ -z "${AGENTGUARD_PR_WATCH_UNCHECKED:-}" ]; then
-    _hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" ALL
-    return
-  fi
-  while read -r key scope _; do
-    [ -n "$key" ] || continue
-    case "$seen" in *" $scope "*) continue ;; esac
-    seen="$seen$scope "
-    _hook_gh_scope_unchecked "$scope" || keep+=("$scope")
-  done < <(_hook_watch_list "$_HOOK_GH_PR_TOOL_DIR")
-  [ "${#keep[@]}" -eq 0 ] || _hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" "${keep[@]}"
 }
 
 # Store in the variable named by $1 how to run a watcher in the background
@@ -1241,8 +1133,7 @@ _hook_gh_checks_reminder() {
 # and so does a re-arm the command then merged or closed without a status
 # that proves it, beside its usual re-arm and reminder
 # (_hook_gh_drop_ended_arms). A re-arm a proven merge or close of the same
-# pull request ended, and checks started only in repositories without checks
-# (AGENTGUARD_PR_WATCH_UNCHECKED), get no reminder.
+# pull request ended gets no reminder.
 # AGENTGUARD_WATCH=0 turns recording, re-arming, and forgetting
 # off; AGENTGUARD_PR_WATCH_HINT replaces the advice,
 # its `<labels>` token filled in. Needs Bash 4 (the command classifier).
@@ -1262,11 +1153,6 @@ _hook_gh_watch_pass() {
   [ "${_HOOK_COMMAND_CWD_VALID:-1}" = 1 ] || return 0
   _hook_gh_watch_prefilter "$text" || return 1
   _hook_gh_classify "$text" || return 1
-  # The bookkeeping below can empty or extend the targets; the unchecked
-  # judgment at the reminder reads them as classified.
-  local -a classified=(${_HOOK_GH_W_TARGETS[@]+"${_HOOK_GH_W_TARGETS[@]}"})
-  local classified_creates="$_HOOK_GH_W_CREATES"
-  _HOOK_GH_W_PUSH_TEXT=''
   _HOOK_GH_W_DROPPED_IDX=' '
   # Merge/close-only calls do not start checks. Without existing obligations
   # there is nothing to forget or reconcile, so no reason to read the status.
@@ -1331,7 +1217,7 @@ _hook_gh_watch_pass() {
     _hook_gh_apply_targets "$forget" "$reconcile"
     if [ -n "$_HOOK_GH_W_PUSH" ] && [ -d "$_HOOK_STATE_DIR/watch" ]; then
       if [ "$background" = 1 ]; then
-        _hook_gh_add_labels "$(_hook_gh_rearm_all)"
+        _hook_gh_add_labels "$(_hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" ALL)"
       else
         _hook_gh_rearm_pushed "$output"
       fi
@@ -1366,23 +1252,6 @@ _hook_gh_watch_pass() {
     # nothing is due, so post-bash's output evidence must not stand in.
     [ "$_HOOK_GH_W_DROPPED_IDX" = ' ' ] || _HOOK_GH_WATCH_REMINDED=1
     return 0
-  fi
-  # Checks started only in repositories that run none: nothing to watch, and
-  # a watcher would only stall on "no checks". Marked handled so post-bash's
-  # output-evidence reminder does not stand in for it.
-  if [ -z "$_HOOK_GH_WATCH_LABELS" ] && [ -n "${AGENTGUARD_PR_WATCH_UNCHECKED:-}" ]; then
-    # Judge what the command started as classified (the bookkeeping above
-    # may have cleared targets and creates), less the re-arms it ended.
-    _HOOK_GH_W_TARGETS=()
-    for ((key = 0; key < ${#classified[@]}; key++)); do
-      case "$_HOOK_GH_W_DROPPED_IDX" in *" $key "*) continue ;; esac
-      _HOOK_GH_W_TARGETS+=("${classified[key]}")
-    done
-    _HOOK_GH_W_CREATES="$classified_creates"
-    if _hook_gh_starts_unchecked_only "$output"; then
-      _HOOK_GH_WATCH_REMINDED=1
-      return 0
-    fi
   fi
   if [ -n "$_HOOK_GH_WATCH_LABELS" ]; then
     # Every record or re-arm is new work, so it always reminds, even when the
