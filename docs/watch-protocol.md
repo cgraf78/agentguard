@@ -65,7 +65,8 @@ because the hook's environment may differ from the agent shell's.
   stalled). A run cut short (a signal, an internal error, GitHub unreadable),
   and a pull request still pending when the run ended, get `-`, which counts
   as before any event. The engine reads the second field, the state, and
-  that epoch: an exit with state `done` (green or merged) and an epoch
+  that epoch: an exit with state `done` (a done result: green, no CI, or
+  merged) and an epoch
   strictly newer than the key's counts like a newer `done/` record. The
   file's mtime matters only for re-arming an opted-in block (see below).
 
@@ -157,7 +158,7 @@ turn ends; a subagent's own Stop enforces nothing.
   one matches every key; a scoped one matches keys recorded with exactly that
   scope, so never a key recorded with scope `-`), a `done/` record (green,
   merged, or closed) whose epoch is newer than the key's, or an `exited/`
-  record with state `done` (a green or merged result) whose epoch is newer
+  record with state `done` (a done result) whose epoch is newer
   than the key's. A red,
   needs-action, stalled, pending, or cut-short exit does not satisfy. All
   epoch comparisons are strict: a check that started in the key's own second
@@ -350,12 +351,13 @@ missed one, and the producer's push-race guard covers an early check).
 
 No setting is needed: pull requests in a repository without CI are recorded
 and re-armed like any other. `git pr-watch` reports such a pull request
-`done` (reason `no-ci`) once it is mergeable with a `CLEAN` merge state,
-writing a `green` `done/` record and a `done` `exited/` record, which
-satisfy the key like any green result. Older producers, and producers that
-read checks through the Actions API, report "no checks" instead and stall
-after their grace period: the record or re-arm still arms its one opted-in
-Stop block, and the stall never re-arms it.
+`done` (reason `no-ci`) once it is mergeable with a `CLEAN` (or
+`HAS_HOOKS`) merge state, writing a `green` `done/` record and a `done`
+`exited/` record, which satisfy the key like any green result. A pull request
+it holds `BLOCKED` or `BEHIND` (a required review or check), older producers,
+and producers that read checks through the Actions API report "no checks"
+instead and stall after their grace period: the record or re-arm still arms
+its one opted-in Stop block, and the stall never re-arms it.
 
 ## API for hook extensions
 

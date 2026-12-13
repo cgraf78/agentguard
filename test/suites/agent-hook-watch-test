@@ -1613,6 +1613,15 @@ WATCH_ENV=()
 _assert_file_exists "leftover AGENTGUARD_PR_WATCH_UNCHECKED: the create is recorded" \
   "$(_session_tool)/keys/owner_repo_12"
 _assert_contains "leftover AGENTGUARD_PR_WATCH_UNCHECKED: the create reminds" "$URL" "$(_context)"
+# Two creates in one command: both record, and the reminder names both.
+_new_sid
+_run "$POST_BASH" claude "$(_payload "gh pr create --fill && gh pr create --fill" \
+  "$URL"$'\n'"https://github.com/o/r/pull/7")"
+_assert_eq "two creates: both record" $'o_r_7\nowner_repo_12' \
+  "$(ls "$(_session_tool)/keys" 2>/dev/null)"
+_assert_contains "two creates: the reminder names the first" "$URL" "$(_context)"
+_assert_contains "two creates: the reminder names the second" \
+  "https://github.com/o/r/pull/7" "$(_context)"
 
 echo ""
 echo "=== stop: end to end from post-bash ==="
