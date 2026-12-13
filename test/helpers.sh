@@ -364,7 +364,7 @@ def kill_group(signum):
 def group_has_live_members():
     """Check the exact group while its unreaped leader still reserves its ID."""
     # One slow snapshot on a loaded host is not loss of observation:
-    # retry the read-only `ps` within a bounded budget, then fail closed.
+    # retry the read-only ps within a bounded budget, then fail closed.
     deadline = time.monotonic() + 6
     while True:
         try:
