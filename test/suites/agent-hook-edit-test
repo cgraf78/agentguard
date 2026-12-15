@@ -913,6 +913,27 @@ _assert_contains "post-edit config: code findings reach the agent context" \
   "$config_dir/code.py:1:1: Test schema: value is not valid" \
   "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
 
+# Stock macOS runs hooks under /bin/bash 3.2, which once rejected the lint
+# code outright (a bare case pattern inside `$(...)`), so post-edit exited 2
+# on every edit. Run it there when a Bash 3 is available.
+_bash3="${AGENTGUARD_TEST_BASH3:-}"
+if [ -z "$_bash3" ] && [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" = 3 ]; then
+  _bash3=/bin/bash
+fi
+if [ -n "$_bash3" ]; then
+  : >"$config_log"
+  _bash3_status=0
+  _bash3_out=$(printf '%s' "{\"tool_input\":{\"file_path\":\"$config_dir/invalid.toml\"}}" |
+    HOME="$config_home" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=claude \
+      TMPDIR="$TEST_TMPDIR" CODEX_THREAD_ID="" SLEY_HOOK_LOG="$config_log" \
+      "$_bash3" "$config_home/.local/bin/agent-hook-post-edit" 2>/dev/null) || _bash3_status=$?
+  _assert_eq "post-edit under bash 3.2: exits 0" 0 "$_bash3_status"
+  _assert_contains "post-edit under bash 3.2: finding reaches the agent" \
+    "value is not valid" "$_bash3_out"
+else
+  echo "  SKIP: post-edit under bash 3.2 (no Bash 3; set AGENTGUARD_TEST_BASH3)"
+fi
+
 printf 'key: NOLINT\n' >"$config_dir/unavailable.yaml"
 _post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/unavailable.yaml\"}}"
 _assert_eq "post-edit config: lint that cannot run adds no context" "{}" "$HOOK_STDOUT"

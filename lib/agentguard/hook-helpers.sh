@@ -3507,6 +3507,28 @@ _hook_timeout_prefix() { _hook_lazy_call _hook_load_timeout _hook_timeout_prefix
 _hook_trap_signals() { _hook_lazy_call _hook_load_timeout _hook_trap_signals; }
 _hook_phase_rename() { _hook_lazy_call _hook_load_timeout _hook_phase_rename "$@"; }
 
+# Edit-time lint (hook-edit-lint.sh) and shell-edit detection
+# (hook-shell-edit.sh) are sourced on first use: post-edit lints every edit,
+# but post-bash needs either only for a command that wrote files in place.
+_HOOK_EDIT_LINT_LOADED=''
+_hook_load_edit_lint() {
+  _hook_load_module _HOOK_EDIT_LINT_LOADED hook-edit-lint.sh _HOOK_EDIT_LINT_MODULE_READY
+}
+_HOOK_SHELL_EDIT_LOADED=''
+_hook_load_shell_edit() {
+  _hook_load_module _HOOK_SHELL_EDIT_LOADED hook-shell-edit.sh _HOOK_SHELL_EDIT_MODULE_READY
+}
+
+# Edit-time lint is on unless AGENTGUARD_POST_EDIT_LINT is set to a false
+# value. It costs a lint run per edit, so hosts where that latency matters can
+# turn it off; the commit gate still lints every file either way. Like the
+# churn knobs, it is read from the hook's environment (the agent launcher), not
+# from an agent tool shell, which cannot reach hook processes. Builtin only,
+# so callers check it before loading anything.
+_hook_edit_lint_enabled() {
+  ! _hook_flag_disabled "${AGENTGUARD_POST_EDIT_LINT:-}"
+}
+
 # Optional $1 overrides the derived status, for hooks that already know
 # whether the tool call failed in a runtime-specific shape.
 _hook_hm_tool_complete() {

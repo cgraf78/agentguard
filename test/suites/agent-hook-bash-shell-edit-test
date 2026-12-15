@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# agent-hook-bash-shell-edit-test — post-bash lints files a shell command
+# rewrote in place (Python writes, `sed -i`, `perl -i`).
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+echo ""
+echo "=== post-bash: shell-edit lint ==="
+
+# The hook skips files under /tmp, /var/tmp, and $TMPDIR, where the test temp
+# root lives, so the edited fixtures need a directory outside them: an
+# ignored scratch directory in the checkout (.gitignore: /test/.scratch.*/).
+_shell_edit_root=$(mktemp -d "$AGENTGUARD_TEST_DIR/.scratch.XXXXXX") || exit 1
+CLEANUP_DIRS+=("$_shell_edit_root")
+for _temp_dir in /tmp /var/tmp /private/tmp /private/var/tmp "${TMPDIR:-/tmp}" "$TEST_TMPDIR"; do
+  case "$_shell_edit_root/" in
+    "${_temp_dir%/}"/*)
+      echo "  SKIP: the checkout is under $_temp_dir, which the hook never lints"
+      _test_summary
+      ;;
+  esac
+done
+
+# Logging sley stub, first on PATH: one `lint:<caller>:<cwd>:<files>` line
+# per lint batch, and one finding per file containing BAD. Any other entry
+# point logs too, so a format call (which this hook must never make) shows.
+_shell_edit_bin="$TEST_TMPDIR/shell-edit-bin"
+_shell_edit_log="$TEST_TMPDIR/shell-edit-sley.log"
+mkdir -p "$_shell_edit_bin"
+cat >"$_shell_edit_bin/sley" <<'MOCK'
+#!/usr/bin/env bash
+if [ "$1 $2" != "hook lint" ]; then
+  printf 'unexpected:%s\n' "$*" >>"$SLEY_HOOK_LOG"
+  exit 0
+fi
+files=$(cat)
+printf 'lint:%s:%s:%s\n' "${SLEY_CALLER:-}" "$PWD" "$(printf '%s' "$files" | tr '\n' ',')" >>"$SLEY_HOOK_LOG"
+status=0
+while IFS= read -r file; do
+  [ -n "$file" ] || continue
+  if grep -q BAD "$file"; then
+    printf '%s:1:1: stub finding\n' "$file"
+    status=1
+  fi
+done <<<"$files"
+exit "$status"
+MOCK
+chmod +x "$_shell_edit_bin/sley"
+
+# A fresh fixture tree for each case: proj/{a.py,b.py,c.py,d.py,notes.txt},
+# proj/sub/e.py, and proj/other/f.py, each holding a lint finding.
+_shell_edit_fixture() {
+  rm -rf "$_shell_edit_root/proj"
+  mkdir -p "$_shell_edit_root/proj/sub" "$_shell_edit_root/proj/other"
+  local f
+  for f in a.py b.py c.py d.py notes.txt sub/e.py other/f.py; do
+    printf 'x = "BAD"\n' >"$_shell_edit_root/proj/$f"
+  done
+  : >"$_shell_edit_log"
+}
+
+# Run post-bash on command $1 from the fixture project. $2 is the payload's
+# tool_response JSON (default: Claude's success shape), $3 the agent name.
+# Extra NAME=value words after them go into the hook's environment.
+_shell_edit_run() {
+  local cmd="$1" response="${2:-}" agent="${3:-claude}" payload
+  shift 3 2>/dev/null || shift $#
+  [ -n "$response" ] || response='{"stdout":"","stderr":"","interrupted":false}'
+  payload=$(jq -nc --arg cmd "$cmd" --argjson r "$response" \
+    '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:$r}')
+  # shellcheck disable=SC2034 # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="$agent"
+    CODEX_THREAD_ID=
+    PATH="$_shell_edit_bin:$PATH"
+    SLEY_HOOK_LOG="$_shell_edit_log"
+    "$@"
+  )
+  (cd "$_shell_edit_root/proj" && _run_hook_env "$BIN_DIR/agent-hook-post-bash" "$payload" &&
+    printf '%s\n%s\n' "$HOOK_EXIT" "$HOOK_STDOUT") >"$TEST_TMPDIR/shell-edit-run.out"
+  { IFS= read -r HOOK_EXIT && HOOK_STDOUT=$(cat); } <"$TEST_TMPDIR/shell-edit-run.out"
+  HOOK_CONTEXT=$(jq -r '.hookSpecificOutput.additionalContext // empty' <<<"$HOOK_STDOUT" 2>/dev/null)
+  SLEY_LOG=$(cat "$_shell_edit_log")
+}
+
+P="$_shell_edit_root/proj"
+
+# --- Python writes ---
+
+_shell_edit_fixture
+_shell_edit_run "python3 - <<'PY'
+p = 'a.py'
+s = open(p).read()
+open(p, 'w').write(s)
+PY"
+_assert_eq "python heredoc: exit 0" 0 "$HOOK_EXIT"
+_assert_eq "python heredoc: lints the written file once, from its directory" \
+  "lint:claude:$P:$P/a.py" "$SLEY_LOG"
+_assert_contains "python heredoc: finding reaches the agent" "$P/a.py:1:1: stub finding" "$HOOK_CONTEXT"
+_assert_contains "python heredoc: says the files came from a shell edit" \
+  "files this shell command edited" "$HOOK_CONTEXT"
+
+_shell_edit_fixture
+_shell_edit_run "python3 -c \"open(\\\"b.py\\\", 'w').write('x')\""
+_assert_eq "python -c with escaped quotes: lints the file" "lint:claude:$P:$P/b.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "python3 - <<'PY'
+from pathlib import Path
+Path('c.py').write_text('x')
+q = Path(\"d.py\")
+q.write_bytes(b'x')
+with open('notes.txt', mode='a') as fh:
+    fh.write('x')
+PY"
+_assert_eq "python Path writes and append mode: every file in one batch" \
+  "lint:claude:$P:$P/c.py,$P/d.py,$P/notes.txt" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "python3 - <<'PY'
+print(open('a.py').read())
+print(open('b.py', 'rb').read())
+PY"
+_assert_eq "python reads: nothing linted" "" "$SLEY_LOG"
+_assert_eq "python reads: no context" "{}" "$HOOK_STDOUT"
+
+_shell_edit_fixture
+_shell_edit_run "python3 - <<PY
+import sys
+open(sys.argv[0], 'w')
+open(f'{name}.py', 'w')
+PY"
+_assert_eq "python computed paths: not guessed" "" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "cat > scratch.md <<'EOF'
+open('a.py', 'w')
+EOF"
+_assert_eq "python-looking text without python: nothing linted" "" "$SLEY_LOG"
+
+# --- sed -i ---
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' a.py"
+_assert_eq "GNU sed -i: lints the file" "lint:claude:$P:$P/a.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i.bak -e 's/x/y/' -e 's/y/z/' a.py b.py"
+_assert_eq "GNU sed -i.bak with -e scripts: every operand is a file" \
+  "lint:claude:$P:$P/a.py,$P/b.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -Ei 's/x/y/' a.py && sed --in-place=.orig 's/x/y/' b.py"
+_assert_eq "sed -Ei and --in-place=SUF: both files" "lint:claude:$P:$P/a.py,$P/b.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i '' 's/x/y/' a.py; sed -i .bak 's/x/y/' b.py"
+_assert_eq "BSD sed -i '' and -i .bak: the suffix is not taken as the script" \
+  "lint:claude:$P:$P/a.py,$P/b.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' a.py 2>/dev/null > /dev/null"
+_assert_eq "sed -i with redirections: redirection targets are not files" \
+  "lint:claude:$P:$P/a.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed 's/x/y/' a.py > b.py; sed -n '/x/p' c.py | sort"
+_assert_eq "sed without -i: nothing linted" "" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' *.py \"\$f\" \$(ls d.py)"
+_assert_eq "sed -i on globs, variables, and substitutions: not expanded" "" "$SLEY_LOG"
+
+# --- perl -i ---
+
+_shell_edit_fixture
+_shell_edit_run "perl -pi -e 's/x/y/' a.py"
+_assert_eq "perl -pi -e: lints the file" "lint:claude:$P:$P/a.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "perl -i.bak -pe 's/x/y/' a.py && perl -0777 -pi -e 's/x/y/g' -- b.py"
+_assert_eq "perl -i.bak and -0777 -pi: both files" "lint:claude:$P:$P/a.py,$P/b.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "perl -pe 's/x/y/' a.py > c.py"
+_assert_eq "perl without -i: nothing linted" "" "$SLEY_LOG"
+
+# --- directories ---
+
+_shell_edit_fixture
+_shell_edit_run "cd sub && sed -i 's/x/y/' e.py"
+_assert_eq "cd DIR && relative path: resolved in DIR" "lint:claude:$P/sub:$P/sub/e.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "cd sub && python3 - <<'PY'
+open('e.py', 'w').write('x')
+open('../other/f.py', 'w').write('x')
+PY"
+_assert_eq "cd DIR && python: each directory linted from itself" \
+  "lint:claude:$P/sub:$P/sub/e.py
+lint:claude:$P/other:$P/other/f.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' $P/other/f.py"
+_assert_eq "absolute path: linted" "lint:claude:$P/other:$P/other/f.py" "$SLEY_LOG"
+
+# --- what is skipped ---
+
+_shell_edit_fixture
+printf 'x = "BAD"\n' >"$TEST_TMPDIR/scratch.py"
+_tmp_scratch=$(mktemp /tmp/agentguard-shell-edit.XXXXXX) || exit 1
+printf 'x = "BAD"\n' >"$_tmp_scratch"
+_shell_edit_run "sed -i 's/x/y/' $TEST_TMPDIR/scratch.py $_tmp_scratch"
+rm -f "$_tmp_scratch"
+_assert_eq "temp paths (/tmp and \$TMPDIR): not linted" "" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' missing.py sub"
+_assert_eq "missing files and directories: not linted" "" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' a.py" '{"stdout":"","stderr":"boom","exit_code":1}'
+_assert_eq "failed command: not linted" "" "$SLEY_LOG"
+
+# A host that sends a failed call to post-bash as PostToolUseFailure may
+# report no status at all.
+_shell_edit_fixture
+_failure_payload=$(jq -nc --arg cmd "sed -i 's/x/y/' a.py" \
+  '{hook_event_name:"PostToolUseFailure",tool_name:"Bash",tool_input:{command:$cmd},error:"boom"}')
+(cd "$P" && printf '%s' "$_failure_payload" |
+  env AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=claude CODEX_THREAD_ID= \
+    PATH="$_shell_edit_bin:$PATH" SLEY_HOOK_LOG="$_shell_edit_log" \
+    "$BIN_DIR/agent-hook-post-bash" >/dev/null 2>&1)
+_assert_eq "PostToolUseFailure event: not linted" "" "$(cat "$_shell_edit_log")"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i -e 's/x/y/' a.py && sed -Ei '' 's/x/y/' b.py"
+_assert_eq "sed -i before -e, and -Ei '': option after -i is not a suffix" \
+  "lint:claude:$P:$P/a.py,$P/b.py" "$SLEY_LOG"
+
+for _value in 0 false off; do
+  _shell_edit_fixture
+  _shell_edit_run "sed -i 's/x/y/' a.py" '' claude AGENTGUARD_POST_EDIT_LINT="$_value"
+  _assert_eq "AGENTGUARD_POST_EDIT_LINT=$_value: not linted" "" "$SLEY_LOG"
+done
+
+_shell_edit_fixture
+_cap_files=''
+for _i in 01 02 03 04 05 06 07 08 09 10 11 12; do
+  printf 'x = 1\n' >"$P/cap$_i.txt"
+  _cap_files+=" cap$_i.txt"
+done
+_shell_edit_run "sed -i 's/x/y/'$_cap_files"
+_assert_eq "cap: at most 10 files linted" \
+  "lint:claude:$P:$P/cap01.txt,$P/cap02.txt,$P/cap03.txt,$P/cap04.txt,$P/cap05.txt,$P/cap06.txt,$P/cap07.txt,$P/cap08.txt,$P/cap09.txt,$P/cap10.txt" \
+  "$SLEY_LOG"
+_assert_eq "cap: clean files add no context" "{}" "$HOOK_STDOUT"
+
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' a.py" '' claude PATH="$TEST_TMPDIR/hermetic-bin:/usr/bin:/bin"
+_assert_eq "sley missing: still exits 0" 0 "$HOOK_EXIT"
+_assert_eq "sley missing: no block" "{}" "$HOOK_STDOUT"
+
+# Codex reports a combined output string with no exit status: an unknown
+# status is not a failure, so the edit is linted.
+_shell_edit_fixture
+_shell_edit_run "sed -i 's/x/y/' a.py" '"Exit code: 0\nOutput:\n"' codex
+_assert_eq "codex: lints with its own caller name" "lint:codex:$P:$P/a.py" "$SLEY_LOG"
+_assert_contains "codex: finding reaches the agent" "stub finding" "$HOOK_CONTEXT"
+
+# --- ordinary commands never load the shell-edit modules ---
+
+_shell_edit_install="$TEST_TMPDIR/shell-edit-install"
+_shell_edit_marker="$TEST_TMPDIR/shell-edit-modules-loaded"
+_install_hook_fixture "$_shell_edit_install" agent-hook-post-bash
+for _module in hook-shell-edit.sh hook-edit-lint.sh; do
+  _module_path="$_shell_edit_install/lib/agentguard/$_module"
+  mv "$_module_path" "$_module_path.original"
+  {
+    # shellcheck disable=SC2016 # The fixture module expands the marker path.
+    printf 'printf "%%s\\n" %s >>"$SHELL_EDIT_MARKER"\n' "$_module"
+    cat "$_module_path.original"
+  } >"$_module_path"
+done
+
+_shell_edit_marked_run() {
+  local payload
+  payload=$(jq -nc --arg cmd "$1" \
+    '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:{stdout:"",stderr:"",interrupted:false}}')
+  rm -f "$_shell_edit_marker"
+  : >"$_shell_edit_log"
+  # shellcheck disable=SC2034 # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME=claude
+    CODEX_THREAD_ID=
+    PATH="$_shell_edit_bin:$PATH"
+    SLEY_HOOK_LOG="$_shell_edit_log"
+    SHELL_EDIT_MARKER="$_shell_edit_marker"
+  )
+  (cd "$_shell_edit_root/proj" && _run_hook_env "$_shell_edit_install/bin/agent-hook-post-bash" "$payload")
+  MARKER=$(cat "$_shell_edit_marker" 2>/dev/null)
+  SLEY_LOG=$(cat "$_shell_edit_log")
+}
+
+_shell_edit_fixture
+for _cmd in 'ls -la' 'git status --short' 'echo used and closed' 'rg -n perl src' \
+  'cat notes.txt | python3 -m json.tool'; do
+  _shell_edit_marked_run "$_cmd"
+  _assert_eq "ordinary command '$_cmd': modules not loaded" "" "$MARKER"
+  _assert_eq "ordinary command '$_cmd': nothing linted" "" "$SLEY_LOG"
+done
+
+# Prefilter hits that are not edits load the detector but lint nothing: a
+# commit message that mentions sed -i lives in a heredoc body, not a command.
+_shell_edit_marked_run "git commit -F - <<'EOF'
+Use sed -i 's/x/y/' a.py to fix it
+EOF"
+_assert_eq "sed -i inside a heredoc body: nothing linted" "" "$SLEY_LOG"
+
+_shell_edit_marked_run "sed -i 's/x/y/' a.py"
+_assert_contains "a shell edit loads the detector" "hook-shell-edit.sh" "$MARKER"
+_assert_contains "a shell edit loads the lint module" "hook-edit-lint.sh" "$MARKER"
+
+# --- Bash 3.2 (stock macOS /bin/bash) ---
+
+_bash3="${AGENTGUARD_TEST_BASH3:-}"
+if [ -z "$_bash3" ] && [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo ${BASH_VERSINFO[0]}')" = 3 ]; then
+  _bash3=/bin/bash
+fi
+if [ -n "$_bash3" ]; then
+  _shell_edit_fixture
+  _bash3_payload=$(jq -nc --arg cmd "cd sub && sed -i '' 's/x/y/' e.py && perl -pi -e 's/x/y/' ../a.py && python3 - <<'PY'
+open('../b.py', 'w').write('x')
+PY" '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:{stdout:"",stderr:"",interrupted:false}}')
+  _bash3_out=$(cd "$P" && printf '%s' "$_bash3_payload" |
+    env AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=claude CODEX_THREAD_ID= \
+      PATH="$_shell_edit_bin:$PATH" SLEY_HOOK_LOG="$_shell_edit_log" \
+      "$_bash3" "$BIN_DIR/agent-hook-post-bash" 2>/dev/null)
+  _assert_eq "bash 3.2: sed, perl, and python edits linted by directory" \
+    "lint:claude:$P/sub:$P/sub/e.py
+lint:claude:$P:$P/a.py,$P/b.py" "$(cat "$_shell_edit_log")"
+  _assert_contains "bash 3.2: finding reaches the agent" "stub finding" "$_bash3_out"
+else
+  echo "  SKIP: no Bash 3 (set AGENTGUARD_TEST_BASH3)"
+fi
+
+_test_summary

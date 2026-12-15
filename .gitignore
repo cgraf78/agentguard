@@ -1,1 +1,3 @@
 .worktrees/
+# Fixtures that must live outside temp directories (agent-hook-bash-shell-edit-test).
+/test/.scratch.*/

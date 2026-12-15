@@ -66,6 +66,49 @@ and the gaps, are in
 .I docs/watch-protocol.md
 in the AgentGuard checkout.
 .PP
+After a command that did not report failure, it lints files the command
+rewrote in place through the shell instead of the agent's edit tools, the
+same way
+.BR agent-hook-post-edit (1)
+lints edited files: one
+.B sley hook lint \-\-stdin
+batch per directory, findings returned as agent context. It never formats
+those files, since rewriting them would break the agent's next exact-match
+edit. Detection reads the command text only and keeps to literal paths:
+.B sed \-i
+(GNU and BSD forms, including
+.B \-i ''
+and
+.BR \-\-in\-place ),
+.BR "perl \-i" ,
+and Python source in a command that runs
+.B python
+(a heredoc or
+.BR \-c )
+that calls
+.BR open ()
+with a write, append, exclusive, or update mode, or
+.BR write_text ()
+or
+.BR write_bytes ()
+on a
+.BR Path ,
+directly or through a name assigned a literal path. Relative paths resolve
+against the hook's directory and each top-level
+.B cd
+before the edit. Paths built at run time (variables, globs, substitutions,
+f-strings) are not found. Only existing regular files outside
+.BR /tmp ,
+.BR /var/tmp ,
+and
+.B $TMPDIR
+are linted, at most 10 per command. Commands that mention none of
+.BR sed ,
+.BR perl ,
+or
+.B python
+skip this with a builtin check.
+.PP
 The hook centralizes output extraction so agent-specific payload field names do
 not leak into local extension policy. It reads output objects, a combined
 output string (Codex), and a JSON output envelope string (Muse). The envelope
@@ -99,12 +142,32 @@ to stop recording, re-arming, and forgetting watch obligations.
 .B AGENTGUARD_PR_WATCH_HINT
 Replaces the advice on how to watch recorded pull requests, here and in the
 Stop hook's message.
+.TP
+.B AGENTGUARD_POST_EDIT_LINT
+Set to
+.BR 0 ,
+.BR false ,
+.BR no ,
+or
+.B off
+to skip linting shell edits, as for
+.BR agent-hook-post-edit (1).
+.TP
+.B AGENTGUARD_POST_EDIT_LINT_TIMEOUT
+Seconds of shell-edit lint per command (default 20,
+.B 0
+for no limit), with the same stop rules as
+.BR agent-hook-post-edit (1).
 .SH EXIT STATUS
 .TP
 .B 0
-The post-command checks completed. Credential findings and pull-request
-reminders are reported as warnings or reminders rather than blocks.
+The post-command checks completed. Credential findings, pull-request
+reminders, and shell-edit lint findings are reported as warnings or
+reminders rather than blocks; a missing
+.B sley
+skips shell-edit lint.
 .SH SEE ALSO
+.BR agent-hook-post-edit (1),
 .BR agent-hook-pre-bash (1),
 .BR agent-hook-stop (1),
 .BR git-pr-watch (1)

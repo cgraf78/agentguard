@@ -167,6 +167,64 @@ elif ! [[ "$AGENTGUARD_CMD_TRIMMED" =~ (^|[[:space:];\&\|\(])gh[[:space:]] ]]; t
   _pr_checks_output_pending=1
 fi
 
+# Shell edits: agents often rewrite files with a Python heredoc, `sed -i`,
+# or `perl -i` instead of their edit tools, which skips post-edit's lint.
+# Lint the files such a command wrote the same way post-edit does
+# (hook-shell-edit.sh finds them, hook-edit-lint.sh lints), under the same
+# AGENTGUARD_POST_EDIT_LINT switch and budget. Lint only, never format:
+# rewriting a file behind the agent's back would break its next exact-match
+# edit of the text it just wrote.
+#
+# Every other command must stay fork-free here, so builtin glob matches on
+# the command text gate everything, a superset of what the detector accepts:
+# a `sed`, `gsed`, or `perl` word with an `-i`-shaped option somewhere, or a
+# `python` mention with a write call. Globs, not a regex: Bash's regex
+# matching with groups and `.*` went quadratic on a 1 MiB command (minutes),
+# while each one-literal glob here is a linear scan. Only a match pays for
+# the exit status (a jq read; a failed command's edits are not linted, and a
+# status the payload does not report counts as success) and for loading the
+# detector and lint modules.
+_post_bash_may_edit_files() {
+  case "$1" in
+    sed[[:space:]]* | gsed[[:space:]]* | perl[[:space:]]* | \
+      *[[:space:]/\;\&\|\(]sed[[:space:]]* | *[[:space:]/\;\&\|\(]gsed[[:space:]]* | \
+      *[[:space:]/\;\&\|\(]perl[[:space:]]*)
+      case "$1" in
+        *-i* | *-?i* | *-??i*) return 0 ;;
+      esac
+      ;;
+  esac
+  case "$1" in
+    *python*)
+      case "$1" in
+        *open\(* | *open\ \(* | *.write_text* | *.write_bytes*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+_post_bash_shell_edits() {
+  local caller i
+  _hook_load_shell_edit && _hook_load_edit_lint || return 0
+  _hook_shell_edit_files "$AGENTGUARD_CMD_TRIMMED"
+  [ -n "$_HOOK_SHELL_EDIT_FILES" ] || return 0
+  _hook_edit_group_dirs "$_HOOK_SHELL_EDIT_FILES"
+  # Unlike post-edit, a missing sley is not an incomplete install for this
+  # hook's own job, so skip quietly rather than block a finished command.
+  command -v sley >/dev/null 2>&1 || return 0
+  _hook_agent_name caller
+  i=0
+  while [ "$i" -lt "${#_HOOK_EDIT_DIRS[@]}" ]; do
+    _hook_timed lint _hook_edit_lint_dir "${_HOOK_EDIT_DIRS[i]}" "${_HOOK_EDIT_LISTS[i]}" "$caller" \
+      'Lint reported findings in files this shell command edited (shell edits are linted, not formatted; prefer the edit tools).'
+    i=$((i + 1))
+  done
+}
+if _post_bash_may_edit_files "$AGENTGUARD_CMD_TRIMMED" && _hook_edit_lint_enabled &&
+  [ "${_HOOK_INPUT_EVENT:-}" != PostToolUseFailure ] && [ "$(_hook_hm_tool_status)" = 0 ]; then
+  _post_bash_shell_edits
+fi
+
 # Let `hm` decide whether this completed tool event changes memory context.
 # The bash hook only passes the observed status/path facts.
 _hook_hm_tool_complete
