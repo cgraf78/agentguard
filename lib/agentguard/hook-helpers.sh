@@ -3519,6 +3519,33 @@ _hook_load_shell_edit() {
   _hook_load_module _HOOK_SHELL_EDIT_LOADED hook-shell-edit.sh _HOOK_SHELL_EDIT_MODULE_READY
 }
 
+# Whether command text $1 may rewrite files in place, a superset of what
+# hook-shell-edit.sh accepts: a `sed`, `gsed`, or `perl` word with an
+# `-i`-shaped option somewhere, or a `python` mention with a write call.
+# Builtin globs only, so a command that does not match costs no fork and
+# never loads the module. Globs, not one regex: Bash's regex matching with groups
+# and `.*` went quadratic on long commands (minutes on 1 MiB), while each
+# glob here is a linear scan.
+_hook_shell_edit_prefilter() {
+  case "$1" in
+    sed[[:space:]]* | gsed[[:space:]]* | perl[[:space:]]* | \
+      *[[:space:]/\;\&\|\(]sed[[:space:]]* | *[[:space:]/\;\&\|\(]gsed[[:space:]]* | \
+      *[[:space:]/\;\&\|\(]perl[[:space:]]*)
+      case "$1" in
+        *-i* | *-?i* | *-??i*) return 0 ;;
+      esac
+      ;;
+  esac
+  case "$1" in
+    *python*)
+      case "$1" in
+        *open\(* | *open\ \(* | *.write_text* | *.write_bytes*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
 # Edit-time lint is on unless AGENTGUARD_POST_EDIT_LINT is set to a false
 # value. It costs a lint run per edit, so hosts where that latency matters can
 # turn it off; the commit gate still lints every file either way. Like the

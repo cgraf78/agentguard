@@ -75,8 +75,9 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `_hook_load_shell_edit`. Post-edit loads the lint module for every edit;
   post-bash loads both only after a builtin match on the command text, so
   ordinary commands parse neither. `_hook_edit_lint_enabled` (the
-  `AGENTGUARD_POST_EDIT_LINT` switch) stays in `hook-helpers.sh` so both
-  hooks check it before loading anything.
+  `AGENTGUARD_POST_EDIT_LINT` switch) and `_hook_shell_edit_prefilter` (that
+  builtin match) stay in `hook-helpers.sh` so hooks check them before loading
+  anything.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,

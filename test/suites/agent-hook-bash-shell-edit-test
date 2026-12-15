@@ -327,6 +327,42 @@ _shell_edit_marked_run "sed -i 's/x/y/' a.py"
 _assert_contains "a shell edit loads the detector" "hook-shell-edit.sh" "$MARKER"
 _assert_contains "a shell edit loads the lint module" "hook-edit-lint.sh" "$MARKER"
 
+# --- the builtin prefilter ---
+
+_prefilter() {
+  (
+    source "$HELPERS"
+    _hook_shell_edit_prefilter "$1" && echo hit || echo miss
+  ) 2>/dev/null
+}
+for _cmd in "sed -i 's/x/y/' f" "cd d && /usr/bin/sed -Ei '' 's/x/y/' f" "perl -0777 -pi -e 's/x/y/' f" \
+  "gsed --in-place 's/x/y/' f" "python3 -c \"open('f', 'w')\"" "python - <<'PY'
+Path('f').write_text('x')
+PY"; do
+  _assert_eq "prefilter: hit for '$_cmd'" hit "$(_prefilter "$_cmd")"
+done
+for _cmd in "ls -la" "sed 's/x/y/' f" "echo used -i" "perl -pe 's/x/y/' f" "python3 -m pytest" \
+  "cat f | python3 -m json.tool" "git commit -m 'opened (sed) issue'"; do
+  _assert_eq "prefilter: miss for '$_cmd'" miss "$(_prefilter "$_cmd")"
+done
+
+# A regex prefilter here once took minutes on a 1 MiB command naming sed,
+# perl, and python; the globs scan it in milliseconds. The ceiling has wide
+# headroom over that and still fails a quadratic scan by orders of magnitude.
+_long_words=$(for _i in $(seq 1 28000); do printf 'we used sed and perl and python here; '; done)
+_long_result=$(
+  source "$HELPERS" 2>/dev/null
+  _started=$SECONDS
+  _hook_shell_edit_prefilter "echo '$_long_words'" && _verdict=hit || _verdict=miss
+  printf '%s %s\n' "$_verdict" "$((SECONDS - _started))"
+)
+_assert_eq "prefilter: 1 MiB of mentions is a miss" miss "${_long_result% *}"
+if [ "${_long_result#* }" -le 5 ]; then
+  _pass "prefilter: 1 MiB of mentions scans in linear time (${_long_result#* } s)"
+else
+  _fail "prefilter: 1 MiB of mentions took ${_long_result#* } s"
+fi
+
 # --- Bash 3.2 (stock macOS /bin/bash) ---
 
 _bash3="${AGENTGUARD_TEST_BASH3:-}"
