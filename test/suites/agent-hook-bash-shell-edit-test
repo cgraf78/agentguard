@@ -212,10 +212,14 @@ _assert_eq "absolute path: linted" "lint:claude:$P/other:$P/other/f.py" "$SLEY_L
 
 _shell_edit_fixture
 printf 'x = "BAD"\n' >"$TEST_TMPDIR/scratch.py"
-_tmp_scratch=$(mktemp /tmp/agentguard-shell-edit.XXXXXX) || exit 1
-printf 'x = "BAD"\n' >"$_tmp_scratch"
+# Termux has no /tmp; there only the $TMPDIR half runs.
+_tmp_scratch=''
+if [ -d /tmp ] && [ -w /tmp ]; then
+  _tmp_scratch=$(mktemp /tmp/agentguard-shell-edit.XXXXXX) || _tmp_scratch=''
+fi
+[ -z "$_tmp_scratch" ] || printf 'x = "BAD"\n' >"$_tmp_scratch"
 _shell_edit_run "sed -i 's/x/y/' $TEST_TMPDIR/scratch.py $_tmp_scratch"
-rm -f "$_tmp_scratch"
+[ -z "$_tmp_scratch" ] || rm -f "$_tmp_scratch"
 _assert_eq "temp paths (/tmp and \$TMPDIR): not linted" "" "$SLEY_LOG"
 
 _shell_edit_fixture
