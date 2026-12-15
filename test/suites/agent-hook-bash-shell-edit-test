@@ -353,14 +353,20 @@ _prefilter() {
     _hook_shell_edit_prefilter "$1" && echo hit || echo miss
   ) 2>/dev/null
 }
-for _cmd in "sed -i 's/x/y/' f" "cd d && /usr/bin/sed -Ei '' 's/x/y/' f" "perl -0777 -pi -e 's/x/y/' f" \
-  "gsed --in-place 's/x/y/' f" "python3 -c \"open('f', 'w')\"" "python - <<'PY'
+for _cmd in "sed -i 's/x/y/' f" "sed -Ei 's/x/y/' f" "cd d && /usr/bin/sed -Ei '' 's/x/y/' f" \
+  "perl -pi -e 's/x/y/' f" "perl -0777 -pi -e 's/x/y/' f" "gsed --in-place 's/x/y/' f" \
+  "sed --in-place=.bak 's/x/y/' f" "sed '-i' 's/x/y/' f" "rg -n x f; sed -i 's/x/y/' f" \
+  "python3 -c \"open('f', 'w')\"" "python - <<'PY'
 Path('f').write_text('x')
 PY"; do
   _assert_eq "prefilter: hit for '$_cmd'" hit "$(_prefilter "$_cmd")"
 done
+# Path text and flags that only look like -i: agents read files with
+# `sed -n` constantly, and each false pass costs a jq read and the module.
 for _cmd in "ls -la" "sed 's/x/y/' f" "echo used -i" "perl -pe 's/x/y/' f" "python3 -m pytest" \
-  "cat f | python3 -m json.tool" "git commit -m 'opened (sed) issue'"; do
+  "cat f | python3 -m json.tool" "git commit -m 'opened (sed) issue'" \
+  "sed -n 1,20p lib/hook-install.sh" "sed -n '1,80p' lib/agent-hook-post-edit" \
+  "rg -i sed lib/" "perl -ne print hook-lint.pl"; do
   _assert_eq "prefilter: miss for '$_cmd'" miss "$(_prefilter "$_cmd")"
 done
 
