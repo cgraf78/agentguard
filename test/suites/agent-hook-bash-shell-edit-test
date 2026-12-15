@@ -264,10 +264,24 @@ _assert_eq "cap: at most 10 files linted" \
   "$SLEY_LOG"
 _assert_eq "cap: clean files add no context" "{}" "$HOOK_STDOUT"
 
-_shell_edit_fixture
-_shell_edit_run "sed -i 's/x/y/' a.py" '' claude PATH="$TEST_TMPDIR/hermetic-bin:/usr/bin:/bin"
-_assert_eq "sley missing: still exits 0" 0 "$HOOK_EXIT"
-_assert_eq "sley missing: no block" "{}" "$HOOK_STDOUT"
+# PATH without any directory that holds a sley (Termux keeps jq and bash
+# outside /usr/bin, so a fixed PATH would lose them too), and a HOME without
+# .local/bin, which the hook would otherwise put back on PATH.
+_no_sley_home="$TEST_TMPDIR/no-sley-home"
+mkdir -p "$_no_sley_home"
+_no_sley_path=''
+IFS=: read -r -a _path_dirs <<<"$PATH"
+for _dir in "${_path_dirs[@]}"; do
+  [ -x "$_dir/sley" ] || _no_sley_path+="${_no_sley_path:+:}$_dir"
+done
+if PATH="$_no_sley_path" command -v jq >/dev/null 2>&1; then
+  _shell_edit_fixture
+  _shell_edit_run "sed -i 's/x/y/' a.py" '' claude PATH="$_no_sley_path" HOME="$_no_sley_home"
+  _assert_eq "sley missing: still exits 0" 0 "$HOOK_EXIT"
+  _assert_eq "sley missing: no block" "{}" "$HOOK_STDOUT"
+else
+  echo "  SKIP: sley missing (jq shares a directory with sley)"
+fi
 
 # Codex reports a combined output string with no exit status: an unknown
 # status is not a failure, so the edit is linted.
