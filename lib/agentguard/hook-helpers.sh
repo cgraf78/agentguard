@@ -3507,6 +3507,100 @@ _hook_timeout_prefix() { _hook_lazy_call _hook_load_timeout _hook_timeout_prefix
 _hook_trap_signals() { _hook_lazy_call _hook_load_timeout _hook_trap_signals; }
 _hook_phase_rename() { _hook_lazy_call _hook_load_timeout _hook_phase_rename "$@"; }
 
+# Edit-time lint (hook-edit-lint.sh) and shell-edit detection
+# (hook-shell-edit.sh) are sourced on first use: post-edit lints every edit,
+# but post-bash needs either only for a command that wrote files in place.
+_HOOK_EDIT_LINT_LOADED=''
+_hook_load_edit_lint() {
+  _hook_load_module _HOOK_EDIT_LINT_LOADED hook-edit-lint.sh _HOOK_EDIT_LINT_MODULE_READY
+}
+_HOOK_SHELL_EDIT_LOADED=''
+_hook_load_shell_edit() {
+  _hook_load_module _HOOK_SHELL_EDIT_LOADED hook-shell-edit.sh _HOOK_SHELL_EDIT_MODULE_READY
+}
+
+# Whether command text $1 may rewrite files in place, a superset of what
+# hook-shell-edit.sh accepts: a `sed`, `gsed`, or `perl` word followed
+# somewhere by an `-i`-shaped option at a word start (`-i`, `-Ei`, `-0pi`,
+# `--in-place`, a quoted `'-i'`), or a `python` mention with a write call.
+# Path text such as `hook-install` or `-edit`, and an `-i` before the word
+# (`rg -i sed lib/`), do not count: agents read files with `sed -n` all
+# the time, and each false pass costs the jq status read and the module.
+# Builtin only, so a command that does not match costs no fork and never
+# loads the module. Long commands need care: Bash's regex matching with
+# groups and `.*` went quadratic (minutes on 1 MiB), and so do `%%` and
+# globs with two inner stars. Single-star globs are linear, so they decide
+# first; the ordering check (the option after the word), which needs the
+# quadratic `%%` cut, runs only on commands up to
+# _HOOK_SHELL_EDIT_ORDER_MAX bytes (well under a millisecond there). A
+# longer command that passes the globs goes to the detector, whose own
+# deadline bounds it.
+_HOOK_SHELL_EDIT_ORDER_MAX=8192
+
+# Whether text $1 holds an in-place option at a word start: `-i`, `-Ei`,
+# `-0pi` (up to two option letters before the i), `--in-place`, or one of
+# them quoted.
+_hook_shell_edit_in_place_option() {
+  case "$1" in
+    *[[:space:]\"\']-i* | *[[:space:]\"\']-[[:alnum:]]i* | \
+      *[[:space:]\"\']-[[:alnum:]][[:alnum:]]i* | *[[:space:]\"\']--in-place*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Set _HOOK_SHELL_EDIT_CUT to the offset in $1 of the earliest sed, gsed, or
+# perl word (the separator before it, or 0 at the start). Callers keep $1
+# short: `%%` scans quadratically.
+_HOOK_SHELL_EDIT_CUT=0
+_hook_shell_edit_word_start() {
+  local _sep_word _sep_head
+  _HOOK_SHELL_EDIT_CUT=${#1}
+  for _sep_word in sed gsed perl; do
+    case "$1" in
+      "$_sep_word"[[:space:]]*)
+        _HOOK_SHELL_EDIT_CUT=0
+        return 0
+        ;;
+    esac
+    _sep_head="${1%%[[:space:]/\;\&\|\(]"$_sep_word"[[:space:]]*}"
+    [ "${#_sep_head}" -ge "$_HOOK_SHELL_EDIT_CUT" ] || _HOOK_SHELL_EDIT_CUT=${#_sep_head}
+  done
+}
+
+_hook_shell_edit_prefilter() {
+  case "$1" in
+    sed[[:space:]]* | gsed[[:space:]]* | perl[[:space:]]* | \
+      *[[:space:]/\;\&\|\(]sed[[:space:]]* | *[[:space:]/\;\&\|\(]gsed[[:space:]]* | \
+      *[[:space:]/\;\&\|\(]perl[[:space:]]*)
+      if _hook_shell_edit_in_place_option "$1"; then
+        [ "${#1}" -le "$_HOOK_SHELL_EDIT_ORDER_MAX" ] || return 0
+        _hook_shell_edit_word_start "$1"
+        _hook_shell_edit_in_place_option "${1:_HOOK_SHELL_EDIT_CUT}" && return 0
+      fi
+      ;;
+  esac
+  case "$1" in
+    *python*)
+      case "$1" in
+        *open\(* | *open\ \(* | *.write_text* | *.write_bytes*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+# Edit-time lint is on unless AGENTGUARD_POST_EDIT_LINT is set to a false
+# value. It costs a lint run per edit, so hosts where that latency matters can
+# turn it off; the commit gate still lints every file either way. Like the
+# churn knobs, it is read from the hook's environment (the agent launcher), not
+# from an agent tool shell, which cannot reach hook processes. Builtin only,
+# so callers check it before loading anything.
+_hook_edit_lint_enabled() {
+  ! _hook_flag_disabled "${AGENTGUARD_POST_EDIT_LINT:-}"
+}
+
 # Optional $1 overrides the derived status, for hooks that already know
 # whether the tool call failed in a runtime-specific shape.
 _hook_hm_tool_complete() {

@@ -68,6 +68,16 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   its module loads, and a load replaces any same-named function an
   extension defined before it, so extensions cannot override module
   functions.
+- `hook-edit-lint.sh` (edit-time lint: `_hook_edit_group_dirs`,
+  `_hook_edit_lint_dir`, and its time budget) and `hook-shell-edit.sh`
+  (`_hook_shell_edit_files`, which finds files a shell command rewrote in
+  place) are internal modules loaded through `_hook_load_edit_lint` and
+  `_hook_load_shell_edit`. Post-edit loads the lint module for every edit;
+  post-bash loads both only after a builtin match on the command text, so
+  ordinary commands parse neither. `_hook_edit_lint_enabled` (the
+  `AGENTGUARD_POST_EDIT_LINT` switch) and `_hook_shell_edit_prefilter` (that
+  builtin match) stay in `hook-helpers.sh` so hooks check them before loading
+  anything.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,

@@ -30,10 +30,12 @@ program	support/install-checkout.sh
 program	lib/agentguard/agentguard.sh
 program	lib/agentguard/detect.sh
 program	lib/agentguard/hook-command-classifier.sh
+program	lib/agentguard/hook-edit-lint.sh
 program	lib/agentguard/hook-helpers.sh
 program	lib/agentguard/hook-grep-mask.sh
 program	lib/agentguard/hook-hive-memory.sh
 program	lib/agentguard/hook-record.sh
+program	lib/agentguard/hook-shell-edit.sh
 program	lib/agentguard/hook-timeout.sh
 program	lib/agentguard/telemetry-due.sh
 program	lib/agentguard/telemetry-store.sh
@@ -64,6 +66,7 @@ program	test/suites/agent-hook-bash-parse-test
 program	test/suites/agent-hook-bash-pr-checks-test
 program	test/suites/agent-hook-bash-protected-git-control-test
 program	test/suites/agent-hook-bash-protected-git-core-test
+program	test/suites/agent-hook-bash-shell-edit-test
 program	test/suites/agent-hook-bash-protected-git-nested-test
 program	test/suites/agent-hook-bash-protected-git-scoped-test
 program	test/suites/agent-hook-bash-protected-git-state-test
