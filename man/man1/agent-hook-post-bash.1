@@ -97,12 +97,14 @@ directly or through a name assigned a literal path. Relative paths resolve
 against the hook's directory and each top-level
 .B cd
 before the edit. Paths built at run time (variables, globs, substitutions,
-f-strings) are not found. Only existing regular files outside
+f-strings) are not found, and Python source lines longer than 4096
+characters are not scanned. Only existing regular files outside
 .BR /tmp ,
 .BR /var/tmp ,
 and
 .B $TMPDIR
-are linted, at most 10 per command. Commands that mention none of
+are linted, at most 10 per command; detection stops after 3 seconds and
+keeps what it found. Commands that mention none of
 .BR sed ,
 .BR perl ,
 or

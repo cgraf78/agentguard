@@ -356,7 +356,9 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
   which the linter's process group is stopped and the agent is told lint was
-  stopped).
+  stopped). `agent-hook-post-bash` also runs `sley hook lint --stdin` on
+  files a shell command rewrote in place, under the same switch and budget,
+  and skips that lint when sley is missing.
   Commit readiness belongs in native VCS hooks so human and agent workflows
   share one path; edit-time lint only reports earlier, and also covers files
   that no commit checks.
@@ -740,10 +742,11 @@ To add a new managed agent runtime:
   `write_bytes` on one. Findings reach the agent as they do from post-edit,
   under the same `AGENTGUARD_POST_EDIT_LINT` switch and
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` budget. Only literal paths count
-  (relative ones resolve through top-level `cd`s), only existing regular
+  (relative ones resolve through top-level `cd`s; Python source lines
+  longer than 4096 characters are not scanned), only existing regular
   files outside `/tmp`, `/var/tmp`, and `$TMPDIR`, at most 10 per command;
-  commands that name none of `sed`, `perl`, or `python` skip it with a
-  builtin check.
+  detection stops after 3 s and keeps what it found. Commands that name
+  none of `sed`, `perl`, or `python` skip it with a builtin check.
 
 - `agent-hook-pre-edit` parses edited paths, blocks edits to secret and
   credential files (such as `.env`, SSH keys, `*.pem`, `credentials`, and
