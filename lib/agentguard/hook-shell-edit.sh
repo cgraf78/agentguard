@@ -79,6 +79,9 @@ _shell_edit_is_temp() {
 _shell_edit_add() {
   local word="$1" base="$2" target
   [ "$_shell_edit_count" -lt "$_HOOK_SHELL_EDIT_MAX" ] || return 1
+  # Every literal candidate forks a normalization below, so thousands of
+  # operands (`sed -i ... f1 ... f20000`) must also stop at the deadline.
+  _agentguard_deadline_ok || return 1
   case "$word" in
     '' | - | *'$'* | *'`'* | *'*'* | *'?'* | *'['* | *$'\n'*) return 0 ;;
     "~") return 0 ;;
@@ -308,10 +311,6 @@ _shell_edit_python() {
   local text="$1" base="$2" line rest match lit name mode
   local -a _shell_edit_names=() _shell_edit_values=()
   local _shell_edit_value
-  # A `python -c "open(\"f\", 'w')"` reads like the source once its
-  # backslash-escaped quotes are plain.
-  text="${text//\\\"/\"}"
-  text="${text//\\\'/\'}"
   while IFS= read -r line; do
     _agentguard_deadline_ok || return 0
     [ "${#line}" -le "$_HOOK_SHELL_EDIT_LINE_MAX" ] || continue
@@ -319,6 +318,12 @@ _shell_edit_python() {
       *=* | *open* | *write_*) ;;
       *) continue ;;
     esac
+    # A `python -c "open(\"f\", 'w')"` reads like the source once its
+    # backslash-escaped quotes are plain. Per line, after the deadline and
+    # length checks: over the whole command, each replacement costs its
+    # length times its matches (seconds on a long heredoc).
+    line="${line//\\\"/\"}"
+    line="${line//\\\'/\'}"
     rest="$line"
     while [[ "$rest" =~ $_SHELL_EDIT_RE_ASSIGN ]]; do
       match="${BASH_REMATCH[0]}"

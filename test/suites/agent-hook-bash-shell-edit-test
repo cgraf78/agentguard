@@ -381,6 +381,53 @@ else
   _fail "prefilter: 1 MiB of mentions took ${_long_result#* } s"
 fi
 
+# --- the detection deadline bounds every scan ---
+
+# Each case runs a detector stage with its deadline already passed, so a
+# stage that honors it returns at once, while one that does work before its
+# first deadline check pays for the whole input: seconds even at these
+# modest sizes, where the honoring stage takes well under one.
+_deadline_case() {
+  (
+    source "$HELPERS" 2>/dev/null
+    _hook_load_command_classifier && _hook_load_shell_edit || exit 2
+    local _shell_edit_count=0 _started
+    local -a _shell_edit_words=()
+    _HOOK_SHELL_EDIT_FILES=''
+    _AGENTGUARD_DEADLINE=$SECONDS
+    _started=$SECONDS
+    case "$1" in
+      python) _shell_edit_python "$2" "$P" ;;
+      sed)
+        read -r -a _shell_edit_words <<<"$2"
+        _shell_edit_sed 1 "$P"
+        ;;
+    esac
+    echo "$((SECONDS - _started))"
+  )
+}
+
+# About 360 KiB of Python lines, each with backslash-escaped quotes:
+# unescaping the whole command up front cost its length times its matches
+# (6.5 s here, against 11 ms per line after the deadline check).
+_escaped_body=$(for _i in $(seq 1 12000); do printf 'open(\\"a%s.py\\", \\"w\\")  # x\n' "$_i"; done)
+_elapsed=$(_deadline_case python "$_escaped_body")
+if [ -n "$_elapsed" ] && [ "$_elapsed" -le 1 ]; then
+  _pass "deadline: escaped-quote unescaping is per line, after the deadline check"
+else
+  _fail "deadline: a passed deadline still took '${_elapsed}' s over escaped Python lines"
+fi
+
+# 4000 literal operands that name no file: each used to fork a path
+# normalization before any deadline check.
+_many_operands="sed -i s/x/y/ $(for _i in $(seq 1 4000); do printf 'missing%s.py ' "$_i"; done)"
+_elapsed=$(_deadline_case sed "$_many_operands")
+if [ -n "$_elapsed" ] && [ "$_elapsed" -le 1 ]; then
+  _pass "deadline: sed operands stop at the deadline"
+else
+  _fail "deadline: a passed deadline still took '${_elapsed}' s over 4000 sed operands"
+fi
+
 # --- Bash 3.2 (stock macOS /bin/bash) ---
 
 _bash3="${AGENTGUARD_TEST_BASH3:-}"
