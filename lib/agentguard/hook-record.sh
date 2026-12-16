@@ -29,8 +29,10 @@ _HOOK_TELEMETRY_JQ='
   def list: if . == "" then [] else split("\u001e") end;
   split("\u001f") as $f
   | ($f[7:] | join("\u001f")) as $raw
-  | (if $raw == "" then null
-     else ($raw | try fromjson catch {unparsed: $raw}) end) as $payload
+  | (if $raw == "" then [null, $input_status]
+     else ($raw | try [fromjson, null]
+           catch [{unparsed: $raw}, (if $truncated == "" then "invalid_json" else null end)]) end)
+    as [$payload, $input_state]
   | ($payload | if type == "object" then . else {} end) as $p
   | ($sec | tonumber | todate | rtrimstr("Z") + ".\($frac)Z") as $ts
   | {
@@ -53,6 +55,7 @@ _HOOK_TELEMETRY_JQ='
       exit_status: ($status | tonumber),
       outcome: (if $status == "0" then "ok" elif $status == "2" then "blocked" else "error" end),
       duration_ms: ($duration | tonumber),
+      input_status: $input_state,
       blocked: ($f[0] | list),
       warnings: ($f[1] | list),
       reminders: ($f[2] | list),
@@ -248,6 +251,9 @@ _hook_telemetry_exit() {
   [ "$elapsed" -ge 0 ] || elapsed=0
   printf -v duration '%d.%03d' "$((elapsed / 1000))" "$((elapsed % 1000))"
   # Before the error-tail and trim wrappers, which extend the record program.
+  if [ "$_HOOK_INPUT_STATUS" = timeout ]; then
+    _hook_telemetry_note _HOOK_TELEMETRY_TIMEOUTS input
+  fi
   [ -z "$_HOOK_SIGNAL$_HOOK_TELEMETRY_TIMEOUTS" ] || program+="$_HOOK_TELEMETRY_JQ_ENDED"
   # Event records time agent-hook-telemetry itself, which nobody tunes.
   if [ "$kind" = hook ]; then
@@ -371,6 +377,7 @@ _hook_telemetry_exit() {
         --arg ppid "$PPID" \
         --arg status "$status" \
         --arg duration "$duration" \
+        --arg input_status "$_HOOK_INPUT_STATUS" \
         --arg signal "$_HOOK_SIGNAL" \
         --arg timeouts "$_HOOK_TELEMETRY_TIMEOUTS" \
         --arg truncated "$truncated" \
