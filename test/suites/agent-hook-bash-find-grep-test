@@ -147,6 +147,18 @@ done
 _grep_blocked 'grep -n X <(sl cat -r REV f) -r .' "grep -r beside a substitution"
 _grep_blocked 'grep -n X $(cat f) -r .' "grep -r after a command substitution"
 _grep_blocked 'grep -n X "$(grep -r Y .)" f' "grep -r inside a substitution, classified itself"
+
+# The pipeline splitter leaves the end of one substitution and the start
+# of the next in a single fragment. Only sort receives -r here.
+_grep_case "diff <(sort a | grep -E '^\+') <(sort -r b | grep -E '^\+')"
+_assert_eq "grep before a sibling pipeline: allowed" "0" "$GREP_EXIT"
+_grep_blocked 'diff <(sort a | grep -E ok -r .) <(sort -r b | grep -E ok)' "recursive grep in the first pipeline"
+_grep_blocked 'diff <(sort a | grep -E ok) <(grep -r ok b | sort)' "recursive grep in the second pipeline"
+_grep_blocked 'grep x <(sort a | grep ok) <(sort -r b | head) -r .' "trailing -r on the enclosing grep"
+_grep_blocked 'grep x <(sort a | grep ok) <(sort -r b | cat) --recursive .' "trailing --recursive on the enclosing grep"
+_grep_blocked 'grep X \) <(sort -r b' "escaped closer before an unclosed substitution"
+_grep_blocked 'grep X <(cat a) <(sort -r b' "matched closer before an unclosed substitution"
+
 # A substitution glued into an option word may spell -r.
 _grep_blocked 'grep -$(printf r)n X .' "grep option built from a substitution"
 # Openers that do not substitute stay grep's words: quoted ones are prose, an

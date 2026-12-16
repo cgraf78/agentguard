@@ -230,10 +230,22 @@ _mask_substitutions() {
 # might never be classified. `grep` is counted with quotes, backslashes, and
 # `$` removed, so `gr\ep` or `gr$'e'p` still counts.
 _grep_mask_clears() {
-  local masked plain rest before
+  local masked plain rest before prefix=''
   local -a words=()
-  _mask_substitutions "$1" masked || return 1
-  plain="${1//[\'\"\\\$]/}"
+  if ! _mask_substitutions "$1" masked; then
+    # Splitting at pipes can leave `grep ok) <(sort -r b` between sibling
+    # pipelines. Check the grep prefix on its own. A quoted, escaped, or
+    # nested closer leaves that prefix incomplete, so masking still fails.
+    local sibling='^(.*)\)[[:blank:]]+[<>]\([^()]*$'
+    [[ "$1" =~ $sibling ]] || return 1
+    _mask_substitutions "${BASH_REMATCH[1]}" masked || return 1
+    # Include everything before the last occurrence in the grep count.
+    # An enclosing grep could have a trailing -r in a later fragment.
+    prefix=${AGENTGUARD_CMD_TRIMMED%"$1"*}
+    [[ "$prefix" != "$AGENTGUARD_CMD_TRIMMED" && "$prefix" == *[\<\>]'('* ]] || return 1
+  fi
+  plain="$prefix$1"
+  plain="${plain//[\'\"\\\$]/}"
   rest="${masked//[\'\"\\\$]/}"
   before=$((${#plain} - ${#rest}))
   plain="${plain//grep/}"

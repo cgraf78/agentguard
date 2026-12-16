@@ -41,7 +41,12 @@ inside a command or process substitution
 .BR >(...) ,
 backticks) belongs to the command it runs, which is checked on its own, so
 .B grep -n PAT <(sl cat -r REV file)
-is allowed. Masking only clears a block the plain scan would raise; an option
+is allowed. The same applies across adjacent process substitutions, as in
+.BR "diff <(sort a | grep ok) <(sort -r b | grep ok)" .
+An earlier
+.B grep
+in the command keeps the block in this case because it may enclose both pipelines.
+Masking only clears a block the plain scan would raise. An option
 word built partly from a substitution keeps it. A substitution whose end is in
 doubt (unclosed; holding a comment, a heredoc, a double-quoted nested
 substitution, backtick, or
