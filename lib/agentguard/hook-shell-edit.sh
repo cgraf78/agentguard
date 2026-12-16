@@ -429,7 +429,7 @@ _hook_shell_edit_files() {
         if [ -z "$python_seen" ]; then
           for word in "${_shell_edit_words[@]}"; do
             case "${word##*/}" in
-              python | python[0-9]*)
+              python | python[0-9]* | "${AGENTGUARD_EXTRA_PYTHON:-python}")
                 python_seen=1
                 python_base="$base"
                 break

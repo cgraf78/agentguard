@@ -5,6 +5,7 @@
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
 . "$AGENTGUARD_TEST_HELPERS"
+unset AGENTGUARD_EXTRA_PYTHON
 
 echo ""
 echo "=== post-bash: shell-edit lint ==="
@@ -90,6 +91,28 @@ _shell_edit_run() {
 P="$_shell_edit_root/proj"
 
 # --- Python writes ---
+
+_wrapped_write="cd sub && /opt/bin/project-py - <<'PY'
+p = Path('e.py')
+p.write_text('x')
+PY"
+_shell_edit_fixture
+_shell_edit_run "$_wrapped_write"
+_assert_eq "unconfigured interpreter: no lint" "" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "$_wrapped_write" '' claude AGENTGUARD_EXTRA_PYTHON=project-py
+_assert_contains "configured interpreter: relative Path write reaches the agent" \
+  "$P/sub/e.py:1:1: stub finding" "$HOOK_CONTEXT"
+
+_shell_edit_fixture
+_shell_edit_run "project-py -c \"open('b.py','w').write('x')\" && sed -i s/x/y/ a.py" \
+  '' claude AGENTGUARD_EXTRA_PYTHON=project-py
+_assert_eq "mixed edits: one lint batch" "lint:claude:$P:$P/a.py,$P/b.py" "$SLEY_LOG"
+
+_shell_edit_fixture
+_shell_edit_run "$_wrapped_write" '' claude 'AGENTGUARD_EXTRA_PYTHON=project-*'
+_assert_eq "extra interpreter is a literal basename" "" "$SLEY_LOG"
 
 _shell_edit_fixture
 _shell_edit_run "python3 - <<'PY'

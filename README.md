@@ -754,8 +754,10 @@ To add a new managed agent runtime:
   (relative ones resolve through top-level `cd`s; Python source lines
   longer than 4096 characters are not scanned), only existing regular
   files outside `/tmp`, `/var/tmp`, and `$TMPDIR`, at most 10 per command;
-  detection stops after 3 s and keeps what it found. Commands that name
-  none of `sed`, `perl`, or `python` skip it with a builtin check.
+  detection stops after 3 s and keeps what it found. To recognize one more
+  Python launcher, set `AGENTGUARD_EXTRA_PYTHON` in the hook environment
+  to its exact executable basename (for example, `project-py`). A builtin
+  check skips commands that mention none of the supported tools.
 
 - `agent-hook-pre-edit` parses edited paths, blocks edits to secret and
   credential files (such as `.env`, SSH keys, `*.pem`, `credentials`, and
