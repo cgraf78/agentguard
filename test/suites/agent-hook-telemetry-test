@@ -680,6 +680,44 @@ printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
 rec=$(_records)
 _assert_eq "phases unavailable: flagged" "true" "$(jq -r .phases_unavailable <<<"$rec")"
 _assert_eq "phases unavailable: no phases object" "false" "$(jq 'has("phases")' <<<"$rec")"
+_assert_eq "counters: absent when unused" "false" "$(jq 'has("counters")' <<<"$rec")"
+
+# A sourced extension can count work independently of the phase clock.
+count_home="$(_tmpdir)"
+_install_hook_fixture "$count_home" agent-hook-stop
+count_hook="$count_home/bin/agent-hook-stop"
+cat >"$count_hook-work" <<'EOF'
+_hook_count ext:example:files 3
+_hook_count ext:example:skipped 0
+_hook_count ext:example:files 08
+_hook_count 'bad key' 1
+_hook_count $'key\x1finjected' 2
+printf -v long_name '%0129d' 1
+_hook_count "$long_name" 1
+_hook_count '' 1
+_hook_count ext:example:files -3
+_hook_count ext:example:files 1+2
+f="$TMPDIR/count.unsafe"
+_hook_count ext:example:files 'a[$(>"$f")]'
+_hook_count ext:example:files 1234567890123
+_hook_count ext:example:files
+EOF
+_fresh_root
+_run_hook "$count_hook" '{"hook_event_name":"Stop","session_id":"s"}'
+rec=$(_records)
+_assert_eq "counters: repeated additions, zero and invalid input" \
+  '{"ext:example:files":11,"ext:example:skipped":0}' "$(jq -cS .counters <<<"$rec")"
+_assert_eq "counters: unchanged exit" 0 "$HOOK_EXIT"
+_assert_eq "counters: unchanged response" '{}' "$HOOK_STDOUT"
+_assert_eq "counters: silent" '' "$HOOK_STDERR"
+_assert_eq "counters: no arithmetic evaluation" false "$([ -e "$TEST_TMPDIR/count.unsafe" ] && echo true || echo false)"
+if [ "$_env_bash_major" -ge 5 ]; then
+  if _phases_sum_to_duration "$rec"; then
+    _pass "counters: phase totals still match duration_ms"
+  else
+    _fail "counters: phase totals still match duration_ms"
+  fi
+fi
 
 # A real Bash 3 when the host has one (AGENTGUARD_TEST_BASH3, or a Bash 3
 # /bin/bash as on stock macOS).
@@ -691,8 +729,9 @@ if [ -n "$_bash3" ]; then
   _fresh_root
   printf '%s' '{"hook_event_name":"Stop","session_id":"s"}' |
     AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
-      "$_bash3" "$BIN_DIR/agent-hook-stop" >/dev/null 2>&1
+      "$_bash3" "$count_hook" >/dev/null 2>&1
   rec=$(_records)
+  _assert_eq "counters (bash 3): summed without phases" "11" "$(jq '.counters["ext:example:files"]' <<<"$rec")"
   _assert_eq "phases unavailable (bash 3): flagged" "true" "$(jq -r .phases_unavailable <<<"$rec")"
   _assert_eq "phases unavailable (bash 3): no phases object" "false" "$(jq 'has("phases")' <<<"$rec")"
   # The maintenance trigger under Bash 3: a session start still starts a
@@ -718,6 +757,12 @@ if [ -n "$_bash3" ]; then
   _assert_eq "maintain trigger (bash 3): a session start runs a pass" "true" \
     "$([ -e "$AGENTGUARD_TELEMETRY_DIR/sessions/.maintain.due" ] && echo true || echo false)"
 fi
+
+_fresh_root
+printf '%s\n' 'for ((i = 0; i < 129; i++)); do _hook_count ext:example:steps 1; done' \
+  >"$count_hook-work"
+_run_hook "$count_hook" '{"hook_event_name":"Stop","session_id":"s"}'
+_assert_eq "counters: per-hook limit" "128" "$(_records | jq '.counters["ext:example:steps"]')"
 
 # Every literal phase name in the code is documented in the schema doc's
 # phase table and in agent-hook-telemetry(1), so neither can drift.

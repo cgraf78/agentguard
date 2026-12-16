@@ -49,6 +49,10 @@ add up to
 Older shells record
 .B phases_unavailable
 instead.
+When extensions call
+.BR _hook_count ,
+.B counters
+maps each name to its total for this invocation, including zero.
 .B hm_exit
 is the status of the hook's last Hive Memory call when one ran, and a guard
 hook that failed internally keeps the last three lines of its stderr (the

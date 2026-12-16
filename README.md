@@ -593,6 +593,8 @@ knob gate before anything else runs.
   read as not working
 - target directory setup: `_hook_cd_to_target`
 - extension loading: `_hook_source_agent`, `_hook_source_work`
+- telemetry: `_hook_count ext:example:files 3` adds three to the current
+  hook's [extension counters](docs/telemetry.md#extension-counters)
 - final JSON emission: `_hook_finish`; `_hook_allow_permission` makes it
   answer a PermissionRequest with allow (unless the hook also blocked)
 
