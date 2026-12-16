@@ -204,7 +204,7 @@ _hook_telemetry_exit() {
   local status="${1:-$?}" hook kind root agent key dir end_us elapsed duration
   local stem tmp event='' raw='' truncated='' max ctx cmd files server
   local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
-  local -a tail_args=()
+  local -a extra_args=()
   local field_kb bound rawlen rawbytes limit trim_def tail_def
   _agentguard_telemetry_enabled || return 0
   _agentguard_telemetry_root root 2>/dev/null || return 0
@@ -269,9 +269,14 @@ _hook_telemetry_exit() {
       IFS= read -r -d '' tail_def <"$_AGENTGUARD_LIB_DIR/telemetry-error-tail.jq" 2>/dev/null
       if [ -n "$tail_def" ]; then
         program="$tail_def$program | add_error_tail"
-        tail_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
+        extra_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
           --argjson tail_first "${_HOOK_ERROR_TAIL_FIRST:-false}")
       fi
+    fi
+    if [ -n "$_HOOK_COUNT_LOG" ]; then
+      extra_args+=(--argjson counts "[$_HOOK_COUNT_LOG]")
+      # shellcheck disable=SC2016 # jq variables, not shell expansions.
+      program+=' | .counters = (reduce $counts[] as $c ({}; .[$c[0]] += $c[1]))'
     fi
   fi
 
@@ -387,7 +392,7 @@ _hook_telemetry_exit() {
         --argjson phases "$phases" \
         --argjson phases_off "$phases_off" \
         --argjson hm_exit "${_HOOK_HM_RAN_RC:-null}" \
-        ${tail_args[@]+"${tail_args[@]}"} \
+        ${extra_args[@]+"${extra_args[@]}"} \
         "\$fields | $program" >"$tmp" &&
       mv -f "$tmp" "$dir/$stem.json"
   } 2>/dev/null

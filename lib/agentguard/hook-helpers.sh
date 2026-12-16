@@ -374,6 +374,25 @@ source "$_AGENTGUARD_LIB_DIR/telemetry.sh"
 # resolution and payload parsing, not just the hook's policy logic.
 _agentguard_telemetry_now_us _HOOK_TELEMETRY_START_US
 
+# Extension counters are independent of the phase clock. Collect bounded
+# [name, increment] pairs for the record's jq to sum at exit. Validate both
+# fields before building JSON or treating decimal (possibly padded) input as
+# arithmetic. Even 128 maximum increments sum exactly in jq.
+_HOOK_COUNT_LOG=''
+_HOOK_COUNT_ENTRIES=0
+_hook_count() {
+  (($# == 2 && _HOOK_COUNT_ENTRIES < 128)) || return 0
+  ((${#1} <= 128 && ${#2} <= 12)) || return 0
+  case "$1" in
+    '' | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-]*) return 0 ;;
+  esac
+  case "$2" in
+    '' | *[!0123456789]*) return 0 ;;
+  esac
+  _HOOK_COUNT_LOG+="${_HOOK_COUNT_LOG:+,}[\"$1\",$((10#$2))]"
+  _HOOK_COUNT_ENTRIES=$((_HOOK_COUNT_ENTRIES + 1))
+}
+
 # --- Phase timings ---
 #
 # Hook records carry `phases`: wall-clock milliseconds spent in each named

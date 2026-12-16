@@ -190,6 +190,7 @@ normal finish path.
 | `decision` | hook | Permission decision a PermissionRequest hook answered with (`allow`); omitted when it left the prompt to the user. |
 | `phases` | hook | Milliseconds (microsecond precision) per hook phase; see [Phase timings](#phase-timings). Bash 5 only. |
 | `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
+| `counters` | hook | [Extension counters](#extension-counters) summed by name for this invocation. Omitted when unused. |
 | `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
 | `timeouts` | all | Names of exhausted time budgets. `input` marks a first-byte timeout at `AGENTGUARD_HOOK_STDIN_TIMEOUT`. `lint` marks a lint run stopped at `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` by post-edit or post-bash (the outcome stays `ok`, see agent-hook-post-edit(1)). |
 | `error_tail` | hook | Last three stderr lines of a guard hook that failed internally (an unexpected exit status or a Bash runtime error, recorded as `blocked`), capped at 1024 UTF-8 bytes on a character boundary (bytes that are not UTF-8 count as U+FFFD). A fatal Bash error is the last line; a non-fatal one in a command substitution, followed by more output, replaces the oldest of the three. The byte budget goes to that kept error first, then the last line, then the rest newest first, so long earlier output is trimmed before an error is. Only guard (PreToolUse) hooks capture stderr, and only under Bash 4.1+. |
@@ -200,6 +201,19 @@ normal finish path.
 Empty and null fields are omitted, except that an `event` record always has
 `payload` (null when the host sent none). Additive fields do not change the schema
 version; a renamed or removed field will.
+
+### Extension counters
+
+A sourced extension can call `_hook_count ext:example:files 3` to record how
+many files it checked. A second call with the same name and an increment of
+two gives `"counters":{"ext:example:files":5}`. A zero increment records zero
+even when no files were checked. Counters work with or without phase timings.
+
+Use fixed names such as `ext:example:files` to avoid logging sensitive input.
+Names accept 1–128 ASCII letters, digits, dots, underscores, colons or hyphens.
+Increments accept 1–12 decimal digits, including leading zeros. The helper
+silently ignores invalid calls and any additions after the first 128 valid
+calls per hook invocation.
 
 ### Phase timings
 
