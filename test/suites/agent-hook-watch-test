@@ -2041,15 +2041,24 @@ fi
 # body's process tree counts: the secure launcher's bootstrap runs fixed
 # platform tools that differ between distributions. The body is the last
 # process that exec'd a bash (the launcher re-execs a validated candidate);
-# its creations are those made by it or its descendants.
+# its creations are those made by it or its descendants. Creations by a
+# process after it exec'd a program other than bash are that program's
+# internals, not the hook's: they depend on whatever PATH resolves (Claude
+# Code's rm guard, a native shim) and would make the count vary by caller.
+# The hook's own fork that starts the program still counts. A shim that execs
+# bash through env would still become the body and fail the count loudly.
 _body_forks_awk='
 {
   pid = $1
   if (($2 ~ /^execve\(/ || $0 ~ /execve resumed/) && $0 ~ /= 0$/) {
     if ($2 ~ /^execve\(/) { p = $2; sub(/^execve\("/, "", p); sub(/".*/, "", p); exe[pid] = p }
     n = split(exe[pid], parts, "/")
-    if (parts[n] == "bash") body = pid
+    # The launcher reaches bash through env in one PID, so a later bash exec
+    # makes that process the hook again.
+    if (parts[n] == "bash") { body = pid; foreign[pid] = 0 }
+    else foreign[pid] = 1
   }
+  if (foreign[pid]) next
   if ($0 ~ /(clone3?|v?fork)\(/) made[NR] = pid
   if ($0 !~ /unfinished/ && $NF ~ /^[0-9]+$/ && ($0 ~ /(clone3?|v?fork)\(/ || $0 ~ /<\.\.\. (clone3?|v?fork) resumed>/))
     parent[$NF] = pid
