@@ -345,7 +345,11 @@ missed one, and the producer's push-race guard covers an early check).
   fires once per prompt per command or output: it names
   `AGENTGUARD_PR_WATCH_HINT` when set, else `git pr-watch --wait <pr>` with
   the runtime's background advice when `git-pr-watch` is on `PATH`, else
-  `gh pr checks <pr> --repo <owner/repo> --watch --fail-fast`.
+  `gh pr checks <pr> --repo <owner/repo> --watch --fail-fast`. On Codex the
+  default reminder and the saved Stop hint prefer a pull-request MCP watcher
+  when the turn has one. The shell fallback still gives the command to run.
+  An explicit hint or extension watcher command takes precedence. Claude
+  Code uses its native background completion with `run_in_background: true`.
 
 ### Repositories without CI
 
