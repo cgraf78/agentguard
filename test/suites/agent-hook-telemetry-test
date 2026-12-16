@@ -105,6 +105,11 @@ _fresh_root
 _run_hook "$TELEMETRY_HOOK" 'not json {'
 _assert_eq "invalid json: exit 0" "0" "$HOOK_EXIT"
 _assert_eq "invalid json: raw text kept" "not json {" "$(_records | jq -r .payload.unparsed)"
+_assert_eq "invalid json: parse failure recorded" "invalid_json" "$(_records | jq -r .input_status)"
+
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" '{"unparsed":"valid field"}'
+_assert_eq "valid json: unparsed field is ordinary data" "false" "$(_records | jq 'has("input_status")')"
 
 # A payload above Linux's 128 KiB single-argument limit must still be recorded
 # intact: the recorder passes it through stdin, never argv or the environment.
@@ -201,6 +206,7 @@ _run_hook "$TELEMETRY_HOOK" ''
 _assert_eq "no payload: exit 0" "0" "$HOOK_EXIT"
 _assert_eq "no payload: invocation still recorded" "1" "$(_record_count)"
 _assert_eq "no payload: payload is null" "null" "$(_records | jq -c .payload)"
+_assert_eq "no payload: immediate EOF recorded" "eof" "$(_records | jq -r .input_status)"
 
 _fresh_root
 prompt_payload='{"session_id":"s","hook_event_name":"UserPromptSubmit","prompt":"line one\nline two"}'
@@ -210,6 +216,39 @@ _assert_eq "multi-line prompt kept" $'line one\nline two' "$(_records | jq -r .p
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== guard hooks: decision records ==="
+
+# A host can attach the pipe well before it schedules the writer. The old
+# 50 ms deadline let this command through without inspecting it.
+for hook in "$PRE_BASH" "$BIN_DIR/agent-hook-post-bash" "$TELEMETRY_HOOK"; do
+  _fresh_root
+  expected_exit=0
+  [ "$hook" != "$PRE_BASH" ] || expected_exit=2
+  AGENTGUARD_HOOK_STDIN_TIMEOUT='' AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent \
+    _with_timeout 3 "$hook" < <(
+      sleep 0.15
+      printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
+    ) >/dev/null 2>&1
+  _assert_eq "delayed payload: ${hook##*/} exit status" "$expected_exit" "$?"
+  _assert_eq "delayed payload: ${hook##*/} received the command" "rm -rf /" \
+    "$(_records | jq -r '.command // .payload.tool_input.command')"
+done
+
+# Keep a writer open with no bytes and no EOF. The outer deadline catches
+# accidental unbounded reads even if a host never writes.
+mkfifo "$TEST_TMPDIR/held-input"
+for first_wait in '' 0.05 0; do
+  _fresh_root
+  AGENTGUARD_HOOK_STDIN_TIMEOUT="$first_wait" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent \
+    _with_timeout 3 "$PRE_BASH" 0<>"$TEST_TMPDIR/held-input" >/dev/null 2>&1
+  _assert_eq "held input (${first_wait:-default}): guard still exits normally" "0" "$?"
+  _assert_eq "held input (${first_wait:-default}): first-byte timeout recorded" '["timeout",["input"]]' \
+    "$(_records | jq -c '[.input_status, .timeouts]')"
+done
+
+_fresh_root
+_run_hook "$PRE_BASH" 'not json {'
+_assert_eq "invalid guard payload: still blocked" "2" "$HOOK_EXIT"
+_assert_eq "invalid guard payload: parse failure recorded" "invalid_json" "$(_records | jq -r .input_status)"
 
 _fresh_root
 _run_hook "$PRE_BASH" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"toolu_rm","tool_input":{"command":"rm -rf /"}}'
@@ -322,7 +361,7 @@ echo "=== concurrent hooks ==="
 
 # Hosts run matching hooks in parallel; every record must land intact. This
 # checks write atomicity, not stdin timing: on a loaded runner, 16 parallel
-# 300 KB pipes can miss the reader's 50 ms first-byte window, which yields a
+# 300 KB pipes can miss the reader's first-byte window, which yields a
 # valid record with a null payload. A generous window keeps the assertion on
 # the property under test.
 _fresh_root

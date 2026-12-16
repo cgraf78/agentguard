@@ -193,6 +193,15 @@ if you use it.
   Advisory hooks (post-tool, lifecycle, prompt, Stop, notification) keep their
   status: they cannot undo a completed call, and blocking a prompt or a Stop
   would trap the session.
+- Tool hooks (`agent-hook-pre-*` and `agent-hook-post-*`) and
+  `agent-hook-telemetry` wait up to 250 ms for the first byte of input.
+  Other hooks wait up to 50 ms per read attempt. Set
+  `AGENTGUARD_HOOK_STDIN_TIMEOUT` in the hook environment to a nonnegative
+  number of seconds, such as `0.5`. Bash 3 without Perl can only check for immediately
+  available input for fractional waits. EOF returns immediately.
+  If the host sends nothing before the deadline, the guard
+  cannot inspect the call and lets it proceed. The [audit record](docs/telemetry.md)
+  distinguishes this timeout from EOF and invalid JSON.
 - `agent-hook-pre-bash` bounds its own work, because a hook that outlives the
   host timeout is also a non-blocking error. Commands over 256 KiB, with more
   than 2048 commands, or with one command of more than 2048 words are

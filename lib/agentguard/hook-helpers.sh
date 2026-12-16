@@ -43,6 +43,8 @@ _HOOK_COMMAND_CWD_VALID=1
 # Set once this process has tried to read stdin, so the telemetry trap does not
 # wait on an empty or held-open pipe a second time.
 _HOOK_INPUT_ATTEMPTED=''
+# Reason the most recent stdin read yielded no payload, for telemetry.
+_HOOK_INPUT_STATUS=''
 _HOOK_PROMPT_SUBMITTED=''
 # Cached _hook_stop_is_foreground answer (1 or 0); a Stop hook asks twice.
 _HOOK_STOP_FOREGROUND=''
@@ -63,7 +65,7 @@ _HOOK_TELEMETRY_REMINDERS=''
 # Permission decision a PermissionRequest hook answered with (`allow`), for
 # the audit record; empty when it left the prompt to the user.
 _HOOK_TELEMETRY_DECISION=''
-# Names of time budgets that ran out in this hook (`lint`), record-separator
+# Names of time budgets that ran out in this hook (`input`, `lint`), record-separator
 # joined, for the audit record's `timeouts`.
 _HOOK_TELEMETRY_TIMEOUTS=''
 # Signal (`TERM`, `INT`, `HUP`) that ended this hook, set by _hook_signal;
@@ -2559,6 +2561,7 @@ _hook_read_input() {
   fi
   [ ! -t 0 ] || return 1
   _HOOK_INPUT_ATTEMPTED=1
+  _HOOK_INPUT_STATUS=''
   # Its own phase: the read waits on the host's pipe, bounded only by the
   # stdin timeouts, so a stalled producer shows up here and not as policy.
   _hook_timed input _hook_read_stdin
@@ -2568,8 +2571,15 @@ _hook_read_input() {
 # or fail when none arrives promptly.
 _hook_read_stdin() {
   local input stdin_timeout stdin_drain_timeout stdin_total_timeout stdin_drain_timeout_int
-  local chunk read_rc drain_deadline
-  stdin_timeout="${AGENTGUARD_HOOK_STDIN_TIMEOUT:-0.05}"
+  local chunk read_rc drain_deadline hook="${_HOOK_SELF:-$0}"
+  # Hosts can launch tool hooks and the recorder before scheduling their
+  # writers. Allow a short delay there while keeping the shorter probe for
+  # lifecycle hooks and callers that may have no payload at all.
+  case "${hook##*/}" in
+    agent-hook-pre-* | agent-hook-post-* | agent-hook-telemetry) stdin_timeout=0.25 ;;
+    *) stdin_timeout=0.05 ;;
+  esac
+  stdin_timeout="${AGENTGUARD_HOOK_STDIN_TIMEOUT:-$stdin_timeout}"
   stdin_drain_timeout="${AGENTGUARD_HOOK_STDIN_DRAIN_TIMEOUT:-1}"
   stdin_total_timeout="${AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT:-30}"
   case "$stdin_total_timeout" in
@@ -2633,15 +2643,25 @@ _hook_read_stdin() {
               last;
             }
           }
+        } else {
+          exit 124;
         }
         print $input;
       ' "$stdin_timeout" "$stdin_drain_timeout" "$stdin_total_timeout"
-    )
+    ) || {
+      read_rc=$?
+      _HOOK_INPUT_STATUS=error
+      [ "$read_rc" -ne 124 ] || _HOOK_INPUT_STATUS='timeout'
+      return 1
+    }
   elif [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [[ "$stdin_timeout" == *.* ]]; then
     # Bash 3, still shipped as /bin/bash on macOS, rejects fractional timeouts.
     # Without Perl's `select`, fall back to an integer timeout only if bytes
     # are already ready so open-empty pipes still return promptly.
-    IFS= read -r -t 0 -d '' input || return 1
+    IFS= read -r -t 0 -d '' input || {
+      _HOOK_INPUT_STATUS='timeout'
+      return 1
+    }
     drain_deadline=$((SECONDS + stdin_total_timeout))
     while :; do
       chunk=''
@@ -2679,7 +2699,19 @@ _hook_read_stdin() {
     # to arrive. Keep the short first-byte timeout, then drain to EOF: a quiet
     # drain window ends the read only once the total bound below expires.
     # `-n` is supported by Bash 3.2; `-N` is not.
-    IFS= read -r -t "$stdin_timeout" -d '' -n 1 input || return 1
+    IFS= read -r -t "$stdin_timeout" -d '' -n 1 input || {
+      read_rc=$?
+      # A timed read returns >128 on timeout. A zero-second readiness
+      # probe instead returns 1 for no data and succeeds on EOF.
+      if [ "$read_rc" -gt 128 ] || [[ "$stdin_timeout" =~ ^0*([.]0*)?$ ]]; then
+        _HOOK_INPUT_STATUS='timeout'
+      elif [ "$read_rc" -eq 1 ]; then
+        _HOOK_INPUT_STATUS=eof
+      else
+        _HOOK_INPUT_STATUS=error
+      fi
+      return 1
+    }
     drain_deadline=$((SECONDS + stdin_total_timeout))
     while :; do
       chunk=''
@@ -2718,7 +2750,10 @@ _hook_read_stdin() {
   # an empty _HOOK_INPUT would make the state refresh look for a missing
   # session_id and could downgrade a stable Codex process key to this short-lived
   # hook process.
-  [ -n "$input" ] || return 1
+  [ -n "$input" ] || {
+    _HOOK_INPUT_STATUS=eof
+    return 1
+  }
   _HOOK_INPUT="$input"
   # Some hook runners provide the durable session id only in JSON stdin. Refresh
   # after reading that payload so per-session state is keyed by the actual
