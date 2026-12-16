@@ -3581,13 +3581,13 @@ _hook_shell_edit_prefilter() {
       fi
       ;;
   esac
-  case "$1" in
-    *python*)
-      case "$1" in
-        *open\(* | *open\ \(* | *.write_text* | *.write_bytes*) return 0 ;;
-      esac
-      ;;
-  esac
+  # A site launcher can have a name that doesn't contain "python". The
+  # detector checks the exact basename only after this cheap substring test.
+  if [[ $1 == *python* || (-n ${AGENTGUARD_EXTRA_PYTHON:-} && $1 == *"$AGENTGUARD_EXTRA_PYTHON"*) ]]; then
+    case "$1" in
+      *open\(* | *open\ \(* | *.write_text* | *.write_bytes*) return 0 ;;
+    esac
+  fi
   return 1
 }
 

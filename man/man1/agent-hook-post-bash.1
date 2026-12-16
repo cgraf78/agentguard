@@ -104,12 +104,11 @@ characters are not scanned. Only existing regular files outside
 and
 .B $TMPDIR
 are linted, at most 10 per command; detection stops after 3 seconds and
-keeps what it found. Commands that mention none of
-.BR sed ,
-.BR perl ,
-or
-.B python
-skip this with a builtin check.
+keeps what it found. Set
+.B AGENTGUARD_EXTRA_PYTHON
+in the hook environment to the literal basename of one additional Python
+launcher. A builtin check skips commands that mention none of the supported
+tools.
 .PP
 The hook centralizes output extraction so agent-specific payload field names do
 not leak into local extension policy. It reads output objects, a combined
