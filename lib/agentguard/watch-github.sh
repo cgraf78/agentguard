@@ -1007,17 +1007,28 @@ _hook_gh_rearm_pushed() {
   _hook_gh_add_labels "$(_hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR" "${scopes[@]}")"
 }
 
-# Store in the variable named by $1 how to run a watcher in the background
-# on this runtime: Claude Code's Bash tool option, or the shell tool's
-# background or yield option elsewhere.
+# Store in the variable named by $1 how this runtime's shell delivers the
+# background watcher's result.
 _hook_gh_background_advice() {
   local _bga_agent=''
   _hook_agent_name _bga_agent
-  if [ "$_bga_agent" = claude ]; then
-    printf -v "$1" '%s' 'Claude Code: run_in_background: true'
-  else
-    printf -v "$1" '%s' "your shell tool's background or yield option"
+  case "$_bga_agent" in
+    claude) printf -v "$1" '%s' 'Claude Code: run_in_background: true' ;;
+    codex) printf -v "$1" '%s' 'collect the terminal result with the longest supported shell-session wait' ;;
+    *) printf -v "$1" '%s' "your shell tool's background or yield option" ;;
+  esac
+}
+
+# Codex's shell returns a session ID without a completion notification. The
+# hook cannot see which MCP tools the turn actually has, so keep the shell
+# fallback and leave an extension's explicit watcher command in charge.
+_hook_gh_completion_advice() {
+  local _ca_agent='' _ca_advice=''
+  _hook_agent_name _ca_agent
+  if [ "$_ca_agent" = codex ] && [ -z "$2" ]; then
+    _ca_advice='If a pull-request MCP watcher is available, use it and wait for its terminal result. Otherwise use the shell fallback. '
   fi
+  printf -v "$1" '%s' "$_ca_advice"
 }
 
 # Store in the variable named by $1 one `$2 <labels>` command per repository
@@ -1079,7 +1090,7 @@ _hook_gh_fill_hint() {
 # --watch`. A `<labels>` token in the hint becomes `<pr>`: no pull request
 # is known here. Sets _HOOK_GH_WATCH_REMINDED. Callers de-duplicate.
 _hook_gh_checks_reminder() {
-  local watch="${1:-}" advice lead hint
+  local watch="${1:-}" advice completion lead hint
   lead='PR checks gate: if this pushed or opened a GitHub pull request, it is not done or green until its checks pass on the pushed commit.'
   _HOOK_GH_WATCH_REMINDED=1
   if [ -n "${AGENTGUARD_PR_WATCH_HINT:-}" ]; then
@@ -1087,16 +1098,17 @@ _hook_gh_checks_reminder() {
     _hook_remind "$lead $hint"
     return 0
   fi
+  _hook_gh_completion_advice completion "$watch"
   if [ -z "$watch" ] && command -v "$_HOOK_GH_PR_WATCH_ARGV" >/dev/null 2>&1; then
     watch='git pr-watch --wait'
   fi
   if [ -n "$watch" ]; then
     _hook_gh_background_advice advice
-    _hook_remind "$lead Watch them in the background with \`$watch <pr>\` ($advice; never \`&\`, nohup, setsid, or disown) and report pending or failing checks instead of calling it green."
+    _hook_remind "$lead ${completion}Watch them in the background with \`$watch <pr>\` ($advice; never \`&\`, nohup, setsid, or disown) and report pending or failing checks instead of calling it green."
     return 0
   fi
   # shellcheck disable=SC2016 # Backticks are literal Markdown for the agent.
-  _hook_remind "$lead"' Watch them in the background (`gh pr checks <pr> --repo <owner/repo> --watch --fail-fast`) and report pending or failing checks instead of calling it green.'
+  _hook_remind "$lead ${completion}"'Watch them in the background (`gh pr checks <pr> --repo <owner/repo> --watch --fail-fast`) and report pending or failing checks instead of calling it green.'
 }
 
 # _hook_gh_watch_pass <command-text> <output> <status|-> <background|-> [<watch-command>]
@@ -1143,7 +1155,7 @@ _hook_gh_checks_reminder() {
 # skipped as a repeat within the prompt, or found not due.
 _hook_gh_watch_pass() {
   local text="$1" output="$2" status="$3" background="$4" watch="${5:-}"
-  local hint command advice key known lead reconcile=0 forget=0
+  local hint command advice completion key known lead reconcile=0 forget=0
   _HOOK_GH_W_LABELS=''
   _HOOK_GH_W_RECONCILE_LABELS=''
   _HOOK_GH_WATCH_LABELS=''
@@ -1153,6 +1165,7 @@ _hook_gh_watch_pass() {
   [ "${_HOOK_COMMAND_CWD_VALID:-1}" = 1 ] || return 0
   _hook_gh_watch_prefilter "$text" || return 1
   _hook_gh_classify "$text" || return 1
+  _hook_gh_completion_advice completion "$watch"
   _HOOK_GH_W_DROPPED_IDX=' '
   # Merge/close-only calls do not start checks. Without existing obligations
   # there is nothing to forget or reconcile, so no reason to read the status.
@@ -1191,7 +1204,7 @@ _hook_gh_watch_pass() {
     # The hint is free text the Stop hook repeats: how to start a watcher.
     # A `<labels>` token in it is replaced by the pull requests a message
     # names.
-    hint="${AGENTGUARD_PR_WATCH_HINT:-Run \`${watch:-git pr-watch --wait} <labels>\` in the background (one run per repository, from its checkout) and act on its result when it exits.}"
+    hint="${AGENTGUARD_PR_WATCH_HINT:-${completion}Run \`${watch:-git pr-watch --wait} <labels>\` in the background (one run per repository, from its checkout) and act on its result when it exits.}"
     if [ -n "$known" ] && _hook_gh_status_attributable "$text" &&
       _hook_gh_status_attributable "${AGENTGUARD_CMD_TRIMMED:-$text}"; then
       forget=2
@@ -1269,7 +1282,7 @@ _hook_gh_watch_pass() {
     fi
     _hook_gh_watch_commands command "${watch:-git pr-watch --wait}" "$_HOOK_GH_WATCH_LABELS"
     _hook_gh_background_advice advice
-    _hook_remind "$lead Watch them in the background with $command ($advice; never \`&\`, nohup, setsid, or disown) and act on its result when it exits; report pending or failing checks instead of calling it green. Restart it after every exit until it reports done, unless it reports a stall (report that instead); a foreground run is killed at the tool timeout and silently stops watching."
+    _hook_remind "$lead ${completion}Watch them in the background with $command ($advice; never \`&\`, nohup, setsid, or disown) and act on its result when it exits; report pending or failing checks instead of calling it green. Restart it after every exit until it reports done, unless it reports a stall (report that instead); a foreground run is killed at the tool timeout and silently stops watching."
     return 0
   fi
   # Otherwise once per prompt for the same command text: re-running it while

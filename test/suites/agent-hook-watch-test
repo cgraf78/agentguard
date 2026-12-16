@@ -274,7 +274,10 @@ for _case in "./ship.sh|output" "git push|command"; do
   _assert_not_contains "general reminder ($_cmd), git-pr-watch on PATH: no gh pr checks" "gh pr checks" "$(_context)"
   _new_sid
   _run "$POST_BASH" codex "$(_string_payload "$_cmd" "$_summary")"
-  _assert_contains "general reminder ($_cmd) on Codex: the shell tool's background option" "shell tool's background or yield option" "$(_context)"
+  _assert_contains "general reminder ($_cmd) on Codex: optional MCP watcher" \
+    'If a pull-request MCP watcher is available, use it' "$(_context)"
+  _assert_contains "general reminder ($_cmd) on Codex: shell fallback" \
+    'git pr-watch --wait <pr>` (collect the terminal result' "$(_context)"
   _new_sid
   WATCH_ENV=("AGENTGUARD_PR_WATCH_HINT=Use the team watcher.")
   RUN_PATH="$NO_WATCH_PATH" _run "$POST_BASH" claude "$(_payload "$_cmd" "" 0 "$_summary")"
@@ -448,6 +451,16 @@ _assert_contains "hint with two tokens: general reminder fills both with <pr>" \
   "Run team-watch <pr>; rerun team-watch <pr> after each exit." "$(_context)"
 WATCH_ENV=()
 
+_new_sid
+WATCH_ENV=('AGENTGUARD_PR_WATCH_HINT=Use team-watch for <labels>.')
+_run "$POST_BASH" codex "$(_string_payload 'gh pr create --fill' "$URL")"
+_assert_contains 'Codex custom hint takes precedence' "Use team-watch for $URL." "$(_context)"
+_assert_not_contains 'Codex custom hint replaces the MCP advice' 'MCP watcher' "$(_context)"
+WATCH_ENV=()
+_run "$STOP" codex '{}'
+_assert_contains 'Codex Stop retains the custom hint' "Use team-watch for $URL." "$HOOK_STDERR"
+_assert_not_contains 'Codex Stop custom hint replaces the MCP advice' 'MCP watcher' "$HOOK_STDERR"
+
 echo ""
 echo "=== post-bash: per-runtime payloads ==="
 
@@ -459,15 +472,21 @@ _new_sid
 _run "$POST_BASH" claude "$(_payload "gh pr create --fill" "$URL")"
 _assert_contains "reminder: restart after every exit" "Restart it after every exit until it reports done" "$(_context)"
 _assert_contains "reminder on Claude: run_in_background" "Claude Code: run_in_background: true" "$(_context)"
+_assert_not_contains 'reminder on Claude keeps its native watcher advice' 'MCP watcher' "$(_context)"
 
 _new_sid
 _run "$POST_BASH" codex "$(_string_payload "gh pr create --fill" "$URL"$'\n')"
-_assert_contains "reminder on Codex: the shell tool's background option" "shell tool's background or yield option" "$(_context)"
+_assert_contains 'reminder on Codex: optional MCP watcher' \
+  'If a pull-request MCP watcher is available, use it' "$(_context)"
+_assert_contains 'reminder on Codex: wait for the shell fallback' \
+  'longest supported shell-session wait' "$(_context)"
 _assert_not_contains "reminder on Codex: no run_in_background" "run_in_background" "$(_context)"
-_new_sid
-_run "$POST_BASH" codex "$(_string_payload "gh pr create --fill" "$URL"$'\n')"
 _assert_file_exists "codex string: records" "$(_session_tool)/keys/owner_repo_12"
 _assert_contains "codex string: reminder in additionalContext" "git pr-watch --wait $URL" "$(_context)"
+_run "$STOP" codex '{}'
+_assert_contains 'Codex Stop retains the optional MCP advice' \
+  'If a pull-request MCP watcher is available, use it' "$HOOK_STDERR"
+_assert_contains 'Codex Stop retains the labelled shell fallback' "git pr-watch --wait $URL" "$HOOK_STDERR"
 
 _new_sid
 _run "$POST_BASH" codex "$(_string_payload "gh pr create --fill" "{\"stdout\":\"$URL\"}")"
