@@ -1082,14 +1082,17 @@ if [ -d /tmp ] && [ -w /tmp ]; then
     _post_edit_config "{\"tool_input\":{\"file_path\":\"$tmp_scratch_dir/scratch.toml\"}}"
   _assert_eq "temp skip (/tmp, outside \$TMPDIR): not linted" "" "$(cat "$config_log")"
   _assert_eq "temp skip (/tmp, outside \$TMPDIR): adds no context" "{}" "$HOOK_STDOUT"
-
-  # `..` leaves the temp directory lexically; the hook does not normalize,
-  # so such a path is linted rather than risk skipping a real file.
-  dotdot_path="/tmp/..$config_dir/kept.toml"
-  _post_edit_config "{\"tool_input\":{\"file_path\":\"$dotdot_path\"}}"
-  _assert_eq "temp skip (.. out of /tmp): still linted" \
-    "lint:claude:$dotdot_path" "$(cat "$config_log")"
 fi
+
+# `..` leaves the temp directory lexically; the hook does not normalize, so
+# such a path is linted rather than risk skipping a real file. Both scratch
+# directories are siblings in the checkout, so the path resolves through real
+# directories everywhere (macOS /tmp is a symlink, so /tmp/.. is /private).
+dotdot_path="$fake_tmpdir/../${config_dir##*/}/kept.toml"
+POST_EDIT_TMPDIR="$fake_tmpdir" \
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$dotdot_path\"}}"
+_assert_eq "temp skip (.. out of \$TMPDIR): still linted" \
+  "lint:claude:$dotdot_path" "$(cat "$config_log")"
 
 # A checkout under a temp directory (CI runner, container, mktemp clone) is
 # real work: its files are still formatted and linted.
@@ -1108,6 +1111,7 @@ echo "=== _hook_edit_is_scratch: path rules ==="
 _scratch_rule() { # name expected path [env args...]
   local name="$1" want="$2" target="$3" got
   shift 3
+  # shellcheck disable=SC2016 # The child shell expands its own arguments.
   got=$(env "$@" bash -c 'source "$1" && { _hook_edit_is_scratch "$2"; echo "$?"; }' _ \
     "$AGENTGUARD_ROOT/lib/agentguard/hook-edit-lint.sh" "$target")
   _assert_eq "scratch rule: $name" "$want" "$got"
