@@ -76,6 +76,21 @@ HELPERS="$AGENTGUARD_ROOT/lib/agentguard/hook-helpers.sh"
 TEST_TMPDIR=$(_tmpdir)
 TEST_SID="agent-hook-test-$$"
 
+# Set the variable named $1 to a fresh directory for fixtures a hook must
+# format or lint. The edit hooks skip temp scratch (_hook_edit_is_scratch),
+# and _tmpdir's files are exactly that, so this is an ignored directory in
+# the checkout (.gitignore: /test/.scratch.*/), removed at exit. It counts as
+# real work even when the checkout itself sits under a temp directory,
+# because the checkout's .git lies between it and the temp root. Call it in
+# the suite's own shell, not in $(...), so the cleanup entry reaches the
+# suite.
+_scratch_tmpdir() {
+  local _scratch_d
+  _scratch_d=$(mktemp -d "$AGENTGUARD_TEST_DIR/.scratch.XXXXXX") || exit 1
+  CLEANUP_DIRS+=("$_scratch_d")
+  printf -v "$1" '%s' "$_scratch_d"
+}
+
 # Point the hook state root and the classifier cache at the test tmpdir for every
 # fixture and child process (hooks resolve state from XDG_RUNTIME_DIR first; the
 # protected-bare classifier cache resolves from XDG_CACHE_HOME). Exporting once

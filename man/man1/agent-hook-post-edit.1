@@ -18,6 +18,20 @@ as agent context, bounded to the first 40 lines, so lint and schema errors
 surface at edit time, even in files no commit checks.
 Lint covers whole files, so findings can predate the edit.
 Lint that cannot run is not reported.
+Temp scratch is neither formatted nor linted: files under
+.BR /tmp ,
+.BR /var/tmp ,
+or
+.B $TMPDIR
+(and their macOS
+.B /private
+forms) that are not inside a Git, Sapling, Mercurial, or Jujutsu checkout
+there, where agents keep PR bodies and throwaway probes.
+A checkout under a temp directory is still checked, a path with a
+.B ..
+segment is never scratch, and a temp directory that contains
+.B $HOME
+is ignored.
 Commit readiness and verification remain native commit-hook responsibilities
 so human and agent commit workflows share the same readiness path.
 .PP

@@ -311,8 +311,11 @@ _batch_input() {
   printf '%s' "$json*** End Patch\"}}"
 }
 
-_batch_dir_a=$(_tmpdir)
-_batch_dir_b=$(_tmpdir)
+# Post-edit skips temp files, so the edited fixtures live outside them.
+_batch_dir_a=''
+_batch_dir_b=''
+_scratch_tmpdir _batch_dir_a
+_scratch_tmpdir _batch_dir_b
 printf 'x=1\n' >"$_batch_dir_a/a.py"
 printf 'y=2\n' >"$_batch_dir_a/b.py"
 printf 'z=3\n' >"$_batch_dir_a/c.py"

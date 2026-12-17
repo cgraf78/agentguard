@@ -409,7 +409,9 @@ _edit_files_input() {
   printf '%s' "$json*** End Patch\"}}"
 }
 
-_fmt_dir=$(_tmpdir)
+# Post-edit skips temp files, so every edited fixture lives outside them.
+_fmt_dir=''
+_scratch_tmpdir _fmt_dir
 printf 'x=1\n' >"$_fmt_dir/a.py"
 printf 'y=2\n' >"$_fmt_dir/b.py"
 printf 'z=3\n' >"$_fmt_dir/c.py"
@@ -420,7 +422,8 @@ for _f in a.py b.py c.py; do
   _assert_contains "post-edit: $_f formatted" "formatted" "$(cat "$_fmt_dir/$_f")"
 done
 
-_other_dir=$(_tmpdir)
+_other_dir=''
+_scratch_tmpdir _other_dir
 printf 'w=4\n' >"$_other_dir/d.py"
 _run_hook_stub_sley "$POST_EDIT" "$(_edit_files_input "$_fmt_dir/a.py" "$_other_dir/d.py")"
 _assert_exit "post-edit: cross-dir edit exits 0" 0 "$HOOK_EXIT"
@@ -483,7 +486,8 @@ _run_hook_old_sley() {
   )
   _run_hook_env "$@"
 }
-_old_dir=$(_tmpdir)
+_old_dir=''
+_scratch_tmpdir _old_dir
 printf 'x=1\n' >"$_old_dir/a.py"
 printf 'y=2\n' >"$_old_dir/b.py"
 _run_hook_old_sley "$POST_EDIT" "$(_edit_files_input "$_old_dir/a.py" "$_old_dir/b.py")"
@@ -491,7 +495,8 @@ _assert_exit "post-edit: old sley falls back without failing" 0 "$HOOK_EXIT"
 _assert_contains "post-edit: old sley formats first file" "formatted" "$(cat "$_old_dir/a.py")"
 _assert_contains "post-edit: old sley formats second file" "formatted" "$(cat "$_old_dir/b.py")"
 
-_rel_dir=$(_tmpdir)
+_rel_dir=''
+_scratch_tmpdir _rel_dir
 printf 'r=1\n' >"$_rel_dir/rel.py"
 _old_pwd=$PWD
 cd "$_rel_dir" || _fail "post-edit: cannot enter relative-path fixture"

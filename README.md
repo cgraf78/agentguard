@@ -361,8 +361,8 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   `agent-hook-post-edit` invokes the PATH-visible `sley hook format --stdin`
   batch CLI (falling back to `sley hook format-file` per file on older
   sley installs without the batch entry), then `sley hook lint --stdin` on
-  every edited file, the same checks the commit gate runs, and returns findings
-  as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
+  every edited file except temp scratch, the same checks the commit gate
+  runs, and returns findings as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
   which the linter's process group is stopped and the agent is told lint was
   stopped). `agent-hook-post-bash` also runs `sley hook lint --stdin` on
@@ -755,7 +755,8 @@ To add a new managed agent runtime:
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` budget. Only literal paths count
   (relative ones resolve through top-level `cd`s; Python source lines
   longer than 4096 characters are not scanned), only existing regular
-  files outside `/tmp`, `/var/tmp`, and `$TMPDIR`, at most 10 per command;
+  files that are not temp scratch (as for post-edit, below), at most 10 per
+  command;
   detection stops after 3 s and keeps what it found. To recognize one more
   Python launcher, set `AGENTGUARD_EXTRA_PYTHON` in the hook environment
   to its exact executable basename (for example, `project-py`). A builtin
@@ -777,7 +778,13 @@ To add a new managed agent runtime:
   `sley hook lint --stdin`, the same checks the commit gate runs, and returns
   findings as agent context, so a lint or schema error surfaces at edit time,
   including in generated or untracked files no commit checks. Lint covers
-  whole files, so findings can predate the edit. Commit readiness and
+  whole files, so findings can predate the edit. Temp scratch is neither
+  formatted nor linted: files under `/tmp`, `/var/tmp`, or `$TMPDIR` (and
+  their macOS `/private` forms) that are not inside a Git, Sapling,
+  Mercurial, or Jujutsu checkout there, where agents keep PR bodies and
+  throwaway probes. A checkout under a temp directory is still checked, a
+  path with a `..` segment is never scratch, and a temp directory that
+  contains `$HOME` is ignored. Commit readiness and
   verification stay with the native commit hooks.
   **Edit-time lint is on by default.** It adds a lint run to every edit
   (about 0.2 s per batch, more for large shell scripts, where shellcheck

@@ -3569,8 +3569,12 @@ _hook_load_edit_lint() {
   _hook_load_module _HOOK_EDIT_LINT_LOADED hook-edit-lint.sh _HOOK_EDIT_LINT_MODULE_READY
 }
 _HOOK_SHELL_EDIT_LOADED=''
+# hook-shell-edit.sh calls _hook_edit_is_scratch from hook-edit-lint.sh, so
+# loading it alone must not leave that undefined (a missing helper would read
+# as "not scratch" and print a command-not-found line).
 _hook_load_shell_edit() {
-  _hook_load_module _HOOK_SHELL_EDIT_LOADED hook-shell-edit.sh _HOOK_SHELL_EDIT_MODULE_READY
+  _hook_load_edit_lint &&
+    _hook_load_module _HOOK_SHELL_EDIT_LOADED hook-shell-edit.sh _HOOK_SHELL_EDIT_MODULE_READY
 }
 
 # Whether command text $1 may rewrite files in place, a superset of what

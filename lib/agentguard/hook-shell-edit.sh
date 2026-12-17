@@ -11,16 +11,19 @@
 # runs, expands, or evaluates anything from the command. Paths built at run
 # time (variables, globs, substitutions, f-strings, string arithmetic) are not
 # found. A miss costs only the lint the edit tools would have given; a wrong
-# hit lints a file the command did not change, which is harmless. Files under
-# a temp directory are skipped (agents keep scratch there), as are paths that
-# do not name an existing regular file once the command has run.
+# hit lints a file the command did not change, which is harmless. Scratch
+# files (temp directories outside a checkout, see _hook_edit_is_scratch) are
+# skipped, as are paths that do not name an existing regular file once the
+# command has run.
 #
 # hook-helpers.sh sources this file on first use through
 # _hook_load_shell_edit, after post-bash's builtin prefilter matched, so other
 # commands never parse it. It loads the command classifier for its fragment
 # splitter and word scanner. Everything here must run under Bash 3.2 (macOS
 # /bin/bash): no mapfile, associative arrays, or namerefs.
-# Requires hook-helpers.sh. Sourcing defines functions and constants only.
+# Requires hook-helpers.sh and hook-edit-lint.sh (for _hook_edit_is_scratch;
+# _hook_load_shell_edit loads it first). Sourcing defines functions and
+# constants only.
 
 # At most this many files are linted per command. A substitution across a
 # tree can name hundreds of files, and lint shares one time budget per hook.
@@ -57,23 +60,9 @@ _SHELL_EDIT_RE_PATH_WRITE="Path\\([[:space:]]*${_shell_edit_lit}[[:space:]]*\\)\
 _SHELL_EDIT_RE_NAME_WRITE="(^|[^A-Za-z0-9_.])(${_shell_edit_name})\\.write_(text|bytes)[[:space:]]*\\("
 unset _shell_edit_q _shell_edit_lit _shell_edit_name
 
-# Whether absolute path $1 is under a temp directory: /tmp, /var/tmp (and
-# their macOS /private forms), or $TMPDIR.
-_shell_edit_is_temp() {
-  local dir tmpdir="${TMPDIR:-}"
-  while [[ "$tmpdir" == */ ]]; do tmpdir="${tmpdir%/}"; done
-  for dir in /tmp /var/tmp /private/tmp /private/var/tmp "$tmpdir"; do
-    [ -n "$dir" ] || continue
-    case "$1" in
-      "$dir"/*) return 0 ;;
-    esac
-  done
-  return 1
-}
-
 # Keep path word $1, resolved against directory $2 (empty when the command
 # changed into a directory this module could not resolve), when it names an
-# existing regular file outside the temp directories. Words that would need
+# existing regular file that is not scratch. Words that would need
 # shell expansion are not literal paths and are dropped. Returns 1 once the
 # cap is reached, so callers stop scanning.
 _shell_edit_add() {
@@ -95,7 +84,9 @@ _shell_edit_add() {
   esac
   target=$(_normalize_path_lexically "$target")
   [ -f "$target" ] || return 0
-  ! _shell_edit_is_temp "$target" || return 0
+  # _hook_edit_group_dirs drops scratch too; skipping it here keeps scratch
+  # from using up the per-command cap.
+  ! _hook_edit_is_scratch "$target" || return 0
   case $'\n'"$_HOOK_SHELL_EDIT_FILES"$'\n' in
     *$'\n'"$target"$'\n'*) return 0 ;;
   esac

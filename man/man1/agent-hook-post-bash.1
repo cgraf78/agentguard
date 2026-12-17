@@ -98,11 +98,9 @@ against the hook's directory and each top-level
 .B cd
 before the edit. Paths built at run time (variables, globs, substitutions,
 f-strings) are not found, and Python source lines longer than 4096
-characters are not scanned. Only existing regular files outside
-.BR /tmp ,
-.BR /var/tmp ,
-and
-.B $TMPDIR
+characters are not scanned. Only existing regular files that are not temp
+scratch (as defined in
+.BR agent-hook-post-edit (1))
 are linted, at most 10 per command; detection stops after 3 seconds and
 keeps what it found. Set
 .B AGENTGUARD_EXTRA_PYTHON

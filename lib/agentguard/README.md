@@ -69,10 +69,11 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   extension defined before it, so extensions cannot override module
   functions.
 - `hook-edit-lint.sh` (edit-time lint: `_hook_edit_group_dirs`,
-  `_hook_edit_lint_dir`, and its time budget) and `hook-shell-edit.sh`
-  (`_hook_shell_edit_files`, which finds files a shell command rewrote in
-  place) are internal modules loaded through `_hook_load_edit_lint` and
-  `_hook_load_shell_edit`. Post-edit loads the lint module for every edit;
+  `_hook_edit_is_scratch`, `_hook_edit_lint_dir`, and its time budget) and
+  `hook-shell-edit.sh` (`_hook_shell_edit_files`, which finds files a shell
+  command rewrote in place) are internal modules loaded through
+  `_hook_load_edit_lint` and `_hook_load_shell_edit` (which loads the lint
+  module first). Post-edit loads the lint module for every edit;
   post-bash loads both only after a builtin match on the command text, so
   ordinary commands parse neither. `_hook_edit_lint_enabled` (the
   `AGENTGUARD_POST_EDIT_LINT` switch) and `_hook_shell_edit_prefilter` (that
@@ -178,7 +179,8 @@ their JSON payload, so their richer session-state precedence remains in
   `agent-hook-post-edit` invokes the PATH-visible `sley hook format --stdin`
   batch CLI (falling back to `sley hook format-file` per file on older
   sley installs without the batch entry), then `sley hook lint --stdin` on
-  every edited file, the same checks the commit gate runs, and returns findings
+  every edited file except temp scratch (see `_hook_edit_is_scratch` in
+  `hook-edit-lint.sh`), the same checks the commit gate runs, and returns findings
   as agent context (`AGENTGUARD_POST_EDIT_LINT=0` turns that lint off;
   `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` caps it per edit, default 20 s, after
   which the linter's process group is stopped and the agent is told lint was

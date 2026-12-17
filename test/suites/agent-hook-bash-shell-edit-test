@@ -10,19 +10,9 @@ unset AGENTGUARD_EXTRA_PYTHON
 echo ""
 echo "=== post-bash: shell-edit lint ==="
 
-# The hook skips files under /tmp, /var/tmp, and $TMPDIR, where the test temp
-# root lives, so the edited fixtures need a directory outside them: an
-# ignored scratch directory in the checkout (.gitignore: /test/.scratch.*/).
-_shell_edit_root=$(mktemp -d "$AGENTGUARD_TEST_DIR/.scratch.XXXXXX") || exit 1
-CLEANUP_DIRS+=("$_shell_edit_root")
-for _temp_dir in /tmp /var/tmp /private/tmp /private/var/tmp "${TMPDIR:-/tmp}" "$TEST_TMPDIR"; do
-  case "$_shell_edit_root/" in
-    "${_temp_dir%/}"/*)
-      echo "  SKIP: the checkout is under $_temp_dir, which the hook never lints"
-      _test_summary
-      ;;
-  esac
-done
+# The hook skips temp files, so the edited fixtures live outside them.
+_shell_edit_root=''
+_scratch_tmpdir _shell_edit_root
 
 # Logging sley stub, first on PATH: one `lint:<caller>:<cwd>:<files>` line
 # per lint batch, and one finding per file containing BAD. Any other entry
