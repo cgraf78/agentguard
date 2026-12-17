@@ -715,7 +715,10 @@ MOCK
 
 hook_home=$(_tmpdir)
 _copy_hook_sley_home "$hook_home"
-repo=$(_tmpdir)
+# Post-edit skips temp files, so every fixture it must format or lint lives
+# in a scratch directory outside them.
+repo=''
+_scratch_tmpdir repo
 (
   cd "$repo" || exit 1
   export GIT_CONFIG_GLOBAL="$repo/.gitconfig-test"
@@ -768,7 +771,7 @@ broken_bin=$(_tmpdir)
 for broken_tool in bash dirname jq readlink; do
   ln -s "$(command -v "$broken_tool")" "$broken_bin/$broken_tool"
 done
-repo=$(_tmpdir)
+_scratch_tmpdir repo
 printf 'x = 1\n' >"$repo/edited.py"
 HOOK_EXIT=0
 out_file=$(mktemp "$TEST_TMPDIR/out.XXXXXX")
@@ -787,12 +790,28 @@ _assert_contains "post-edit missing sley: reports install issue" "sley command m
 _assert_contains "post-edit missing sley: links install docs" \
   "https://github.com/cgraf78/sley#installation" "$HOOK_STDERR"
 
+# An edit of scratch alone needs no formatter, so a missing sley is not
+# reported until a real file is edited.
+printf 'x = 1\n' >"$TEST_TMPDIR/scratch.py"
+HOOK_EXIT=0
+printf '%s' "{\"tool_input\":{\"file_path\":\"$TEST_TMPDIR/scratch.py\"}}" |
+  HOME="$broken_home" \
+    PATH="$broken_bin" \
+    AGENTGUARD_SESSION_ID="$TEST_SID" \
+    AGENTGUARD_NAME="agent" \
+    TMPDIR="$TEST_TMPDIR" \
+    "$broken_home/.local/bin/agent-hook-post-edit" >/dev/null 2>&1 || HOOK_EXIT=$?
+_assert_eq "post-edit missing sley: a scratch-only edit exits 0" "0" "$HOOK_EXIT"
+
 echo "=== post-edit: lints edited files like the commit gate ==="
 
 # The mock lint reports a finding for files containing BAD, cannot run for
 # files containing NOLINT, and prints a 60-line report for files containing
 # MANY, so each case drives one lint outcome.
-config_home=$(_tmpdir)
+# HOME stays outside /tmp: a temp root holding HOME is never scratch, which
+# would hide the /tmp skip cases below.
+config_home=''
+_scratch_tmpdir config_home
 _install_hook_fixture "$config_home/.local" agent-hook-post-edit
 cat >"$config_home/.local/bin/sley" <<'MOCK'
 #!/usr/bin/env bash
@@ -800,6 +819,8 @@ cat >"$config_home/.local/bin/sley" <<'MOCK'
 case "$2 ${3:-}" in
   "format --stdin")
     files=$(cat)
+    # Logged apart from lint, so lint assertions keep exact matches.
+    printf 'format:%s\n' "$(printf '%s' "$files" | tr '\n' ',')" >>"$SLEY_HOOK_LOG.format"
     # A formatter that takes a while, to show a host signal is not held up.
     if grep -q FMTSLOW $files 2>/dev/null; then
       : >"$SLEY_HOOK_LOG.formatting"
@@ -863,20 +884,23 @@ case "$2 ${3:-}" in
 esac
 MOCK
 chmod +x "$config_home/.local/bin/sley"
-config_dir=$(_tmpdir)
+config_dir=''
+_scratch_tmpdir config_dir
 config_log="$config_dir/sley-hook.log"
 
 _post_edit_config() {
   local payload="$1" agent="${2:-claude}" out_file err_file
   : >"$config_log"
+  : >"$config_log.format"
   HOOK_EXIT=0
   out_file=$(mktemp "$TEST_TMPDIR/out.XXXXXX")
   err_file=$(mktemp "$TEST_TMPDIR/err.XXXXXX")
+  # POST_EDIT_TMPDIR overrides the hook's TMPDIR for the temp-skip cases.
   printf '%s' "$payload" |
     HOME="$config_home" \
       AGENTGUARD_SESSION_ID="$TEST_SID" \
       AGENTGUARD_NAME="$agent" \
-      TMPDIR="$TEST_TMPDIR" \
+      TMPDIR="${POST_EDIT_TMPDIR:-$TEST_TMPDIR}" \
       CODEX_THREAD_ID="" \
       SLEY_HOOK_LOG="$config_log" \
       "$config_home/.local/bin/agent-hook-post-edit" >"$out_file" 2>"$err_file" || HOOK_EXIT=$?
@@ -992,6 +1016,155 @@ _post_edit_config "$config_patch"
 _assert_eq "post-edit config: multi-file edit lints every file in one batch" \
   "lint:claude:$config_dir/code.py,$config_dir/valid.json,$config_dir/invalid.toml" \
   "$(cat "$config_log")"
+
+echo "=== post-edit: temp files are neither formatted nor linted ==="
+
+# Agents keep scratch (PR bodies, throwaway probes) under the temp
+# directories; findings there describe files no commit carries. Each case
+# holds a lint finding, so a skipped file shows as an empty log.
+
+# Positive control: the same finding outside temp is formatted and linted.
+printf 'key = "BAD"\n' >"$config_dir/kept.toml"
+_post_edit_config "{\"tool_input\":{\"file_path\":\"$config_dir/kept.toml\"}}"
+_assert_eq "temp skip control: a repo file is formatted" \
+  "format:$config_dir/kept.toml" "$(cat "$config_log.format")"
+_assert_contains "temp skip control: and its finding reaches the agent" \
+  "value is not valid" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT")"
+
+# The $TMPDIR cases point the hook's TMPDIR at a directory outside /tmp, so
+# only the $TMPDIR rule can skip them (the test temp root is under /tmp on
+# Linux, which would skip them anyway). The checkout's own .git lies above
+# that root and does not count.
+fake_tmpdir=''
+_scratch_tmpdir fake_tmpdir
+printf 'key = "BAD"\n' >"$fake_tmpdir/scratch.toml"
+POST_EDIT_TMPDIR="$fake_tmpdir" \
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$fake_tmpdir/scratch.toml\"}}"
+_assert_eq "temp skip (\$TMPDIR): exits 0" "0" "$HOOK_EXIT"
+_assert_eq "temp skip (\$TMPDIR): not linted" "" "$(cat "$config_log")"
+_assert_eq "temp skip (\$TMPDIR): not formatted" "" "$(cat "$config_log.format")"
+_assert_eq "temp skip (\$TMPDIR): adds no context" "{}" "$HOOK_STDOUT"
+
+POST_EDIT_TMPDIR="$fake_tmpdir///" \
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$fake_tmpdir/scratch.toml\"}}"
+_assert_eq "temp skip (\$TMPDIR with trailing slashes): not linted" "" "$(cat "$config_log")"
+
+# Control for the cases above: the same file is linted under another TMPDIR.
+_post_edit_config "{\"tool_input\":{\"file_path\":\"$fake_tmpdir/scratch.toml\"}}"
+_assert_eq "temp skip control: outside \$TMPDIR the file is linted" \
+  "lint:claude:$fake_tmpdir/scratch.toml" "$(cat "$config_log")"
+
+# A multi-file edit keeps its repo files and drops only the scratch.
+temp_patch=$(jq -n --arg patch "$(printf '%s\n' \
+  "*** Begin Patch" \
+  "*** Update File: $fake_tmpdir/scratch.toml" "@@" "-old" "+new" \
+  "*** Update File: $config_dir/kept.toml" "@@" "-old" "+new" \
+  "*** End Patch")" '{"tool_input":$patch}')
+POST_EDIT_TMPDIR="$fake_tmpdir" _post_edit_config "$temp_patch"
+_assert_eq "temp skip (mixed edit): only the repo file is linted" \
+  "lint:claude:$config_dir/kept.toml" "$(cat "$config_log")"
+_assert_eq "temp skip (mixed edit): only the repo file is formatted" \
+  "format:$config_dir/kept.toml" "$(cat "$config_log.format")"
+
+# A relative path is resolved against the hook's directory first, so one
+# written from inside a temp directory is scratch too.
+rel_exit=$(cd "$fake_tmpdir" && POST_EDIT_TMPDIR="$fake_tmpdir" \
+  _post_edit_config '{"tool_input":{"file_path":"scratch.toml"}}' && printf '%s' "$HOOK_EXIT")
+_assert_eq "temp skip (relative path from a temp cwd): exits 0" "0" "$rel_exit"
+_assert_eq "temp skip (relative path from a temp cwd): not linted" "" "$(cat "$config_log")"
+
+# Termux has no /tmp; there only the $TMPDIR cases run.
+if [ -d /tmp ] && [ -w /tmp ]; then
+  tmp_scratch_dir=$(mktemp -d /tmp/agentguard-post-edit.XXXXXX)
+  CLEANUP_DIRS+=("$tmp_scratch_dir")
+  printf 'key = "BAD"\n' >"$tmp_scratch_dir/scratch.toml"
+  POST_EDIT_TMPDIR="$fake_tmpdir" \
+    _post_edit_config "{\"tool_input\":{\"file_path\":\"$tmp_scratch_dir/scratch.toml\"}}"
+  _assert_eq "temp skip (/tmp, outside \$TMPDIR): not linted" "" "$(cat "$config_log")"
+  _assert_eq "temp skip (/tmp, outside \$TMPDIR): adds no context" "{}" "$HOOK_STDOUT"
+
+  # `..` leaves the temp directory lexically; the hook does not normalize,
+  # so such a path is linted rather than risk skipping a real file.
+  dotdot_path="/tmp/..$config_dir/kept.toml"
+  _post_edit_config "{\"tool_input\":{\"file_path\":\"$dotdot_path\"}}"
+  _assert_eq "temp skip (.. out of /tmp): still linted" \
+    "lint:claude:$dotdot_path" "$(cat "$config_log")"
+fi
+
+# A checkout under a temp directory (CI runner, container, mktemp clone) is
+# real work: its files are still formatted and linted.
+mkdir -p "$TEST_TMPDIR/temp-checkout/.git" "$TEST_TMPDIR/temp-checkout/src"
+printf 'key = "BAD"\n' >"$TEST_TMPDIR/temp-checkout/src/conf.toml"
+_post_edit_config "{\"tool_input\":{\"file_path\":\"$TEST_TMPDIR/temp-checkout/src/conf.toml\"}}"
+_assert_eq "temp skip (checkout under \$TMPDIR): still linted" \
+  "lint:claude:$TEST_TMPDIR/temp-checkout/src/conf.toml" "$(cat "$config_log")"
+_assert_eq "temp skip (checkout under \$TMPDIR): still formatted" \
+  "format:$TEST_TMPDIR/temp-checkout/src/conf.toml" "$(cat "$config_log.format")"
+
+echo "=== _hook_edit_is_scratch: path rules ==="
+
+# Each case runs the helper in a fresh shell with only the named environment,
+# so an inherited TMPDIR or HOME cannot decide it. Prints 0 (scratch) or 1.
+_scratch_rule() { # name expected path [env args...]
+  local name="$1" want="$2" target="$3" got
+  shift 3
+  got=$(env "$@" bash -c 'source "$1" && { _hook_edit_is_scratch "$2"; echo "$?"; }' _ \
+    "$AGENTGUARD_ROOT/lib/agentguard/hook-edit-lint.sh" "$target")
+  _assert_eq "scratch rule: $name" "$want" "$got"
+}
+_scratch_rule "/tmp file, TMPDIR unset" 0 /tmp/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule "/var/tmp file" 0 /var/tmp/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule "/private/tmp file" 0 /private/tmp/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule "/private/var/tmp file" 0 /private/var/tmp/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule "/tmp itself" 1 /tmp -u TMPDIR HOME=/home/u
+_scratch_rule "a name that only starts with /tmp" 1 /tmpfoo/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule "a dotted name that is not .." 0 /tmp/..foo/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule ".. out of /tmp" 1 /tmp/../home/u/pr.md -u TMPDIR HOME=/home/u
+_scratch_rule "trailing .. segment" 1 /tmp/x/.. -u TMPDIR HOME=/home/u
+_scratch_rule "TMPDIR under HOME" 0 /home/u/tmp/pr.md TMPDIR=/home/u/tmp HOME=/home/u
+_scratch_rule "TMPDIR with trailing slashes" 0 /home/u/tmp/pr.md TMPDIR=/home/u/tmp// HOME=/home/u
+_scratch_rule "a sibling sharing TMPDIR's prefix" 1 /home/u/tmpx/pr.md TMPDIR=/home/u/tmp HOME=/home/u
+_scratch_rule "TMPDIR=/ is ignored" 1 /home/u/pr.md TMPDIR=/ HOME=/home/u
+_scratch_rule "TMPDIR=HOME is ignored" 1 /home/u/pr.md TMPDIR=/home/u HOME=/home/u
+_scratch_rule "TMPDIR above HOME is ignored" 1 /home/u/pr.md TMPDIR=/home HOME=/home/u
+_scratch_rule "TMPDIR containing HOME still leaves /tmp" 0 /tmp/pr.md TMPDIR=/home/u HOME=/home/u
+_scratch_rule "macOS TMPDIR" 0 /var/folders/ab/T/pr.md TMPDIR=/var/folders/ab/T/ HOME=/Users/u
+_scratch_rule "macOS TMPDIR by its /private path" 0 /private/var/folders/ab/T/pr.md \
+  TMPDIR=/var/folders/ab/T/ HOME=/Users/u
+_scratch_rule "an ordinary repo path" 1 /home/u/git/repo/pr.md -u TMPDIR HOME=/home/u
+# A container with HOME under /tmp: home files (agent configs) are real work,
+# so the root holding HOME is ignored altogether.
+_scratch_rule "HOME under /tmp: a home config" 1 /tmp/h/.codex/config.toml -u TMPDIR HOME=/tmp/h
+_scratch_rule "HOME under /tmp: other /tmp files" 1 /tmp/pr.md -u TMPDIR HOME=/tmp/h
+_scratch_rule "HOME=/tmp" 1 /tmp/pr.md -u TMPDIR HOME=/tmp
+_scratch_rule "HOME under /tmp leaves /var/tmp" 0 /var/tmp/pr.md -u TMPDIR HOME=/tmp/h
+_scratch_rule "HOME unset" 0 /tmp/pr.md -u TMPDIR -u HOME
+
+# Checkout boundaries need a real tree: only a .git between the file and the
+# temp root counts. The tree lives in _tmpdir, which is under a temp root.
+rule_tree=$(_tmpdir)
+mkdir -p "$rule_tree/repo/.git" "$rule_tree/repo/a/b" "$rule_tree/linked/src" "$rule_tree/loose"
+printf 'gitdir: /elsewhere\n' >"$rule_tree/linked/.git"
+for vcs_marker in .sl .hg .jj; do
+  mkdir -p "$rule_tree/vcs$vcs_marker/$vcs_marker" "$rule_tree/vcs$vcs_marker/src"
+  _scratch_rule "a $vcs_marker checkout under temp" 1 "$rule_tree/vcs$vcs_marker/src/x.py" \
+    TMPDIR="$rule_tree" HOME=/home/u
+done
+_scratch_rule "a file in a checkout under temp" 1 "$rule_tree/repo/a/b/x.py" TMPDIR="$rule_tree" HOME=/home/u
+_scratch_rule "a checkout's top-level file" 1 "$rule_tree/repo/x.py" TMPDIR="$rule_tree" HOME=/home/u
+_scratch_rule "a linked worktree (.git file)" 1 "$rule_tree/linked/src/x.py" TMPDIR="$rule_tree" HOME=/home/u
+_scratch_rule "a loose file beside checkouts" 0 "$rule_tree/loose/x.py" TMPDIR="$rule_tree" HOME=/home/u
+# A repository that merely contains TMPDIR (TMPDIR=<repo>/tmp) does not make
+# its scratch real work: the walk stops at the temp root. The scratch
+# directory sits in this checkout, outside every temp root.
+repo_tmpdir=''
+_scratch_tmpdir repo_tmpdir
+mkdir -p "$repo_tmpdir/sub"
+_scratch_rule "TMPDIR inside a checkout" 0 "$repo_tmpdir/sub/x.py" TMPDIR="$repo_tmpdir" HOME=/home/u
+# The same holds when that checkout is itself under another temp root: one
+# root that finds the file loose decides, whatever the order of the roots.
+_scratch_rule "TMPDIR inside a checkout under temp" 0 "$rule_tree/repo/a/b/x.py" \
+  TMPDIR="$rule_tree/repo/a" HOME=/home/u
 
 echo "=== post-edit: lint time budget ==="
 
@@ -1118,8 +1291,10 @@ done
 
 # One budget per edit, shared by every directory: once it is spent, later
 # directories are skipped without starting a linter, with a single note.
-slow_dir_a=$(_tmpdir)
-slow_dir_b=$(_tmpdir)
+slow_dir_a=''
+slow_dir_b=''
+_scratch_tmpdir slow_dir_a
+_scratch_tmpdir slow_dir_b
 printf 'SLOW\n' >"$slow_dir_a/a.py"
 printf 'SLOW\n' >"$slow_dir_b/b.py"
 rm -f "$config_log.helpers"

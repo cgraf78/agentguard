@@ -9,13 +9,67 @@
 # hook-helpers.sh sources this only on first use through _hook_load_edit_lint.
 # Requires hook-helpers.sh. Sourcing defines functions and constants only.
 
+# Whether absolute path $1 is scratch: under a temp directory (/tmp,
+# /var/tmp, $TMPDIR, and their macOS /private forms) and not inside a
+# checkout there. Agents keep scratch in temp (PR bodies, throwaway probes),
+# and formatting or linting it only injects findings about files no commit
+# will carry. A checkout under temp (a CI runner's or container's work tree,
+# a `mktemp -d` clone) is real work and is still checked. A checkout is a
+# Git, Sapling, Mercurial, or Jujutsu marker (.git, .sl, .hg, .jj; .git may
+# be a linked worktree's file) between the file and a temp root, so a
+# repository that merely contains $TMPDIR does not count; any one root that
+# finds the file loose makes it scratch. Failing toward linting is cheap,
+# so:
+# - a path with a `..` segment is never scratch (matching it would need
+#   normalization);
+# - a temp root that contains $HOME is ignored (TMPDIR=$HOME, or HOME=/tmp
+#   in a container), since home files such as agent configs are real work.
+# Builtins only: this runs once per edited file.
+_hook_edit_is_scratch() {
+  local root dir tmpdir="${TMPDIR:-}" home="${HOME:-}" private_tmpdir=''
+  case "$1" in
+    */../* | */..) return 1 ;;
+  esac
+  while [[ "$tmpdir" == */ ]]; do tmpdir="${tmpdir%/}"; done
+  while [[ "$home" == */ ]]; do home="${home%/}"; done
+  # macOS TMPDIR is /var/folders/..., which tools may report as its real
+  # /private/var/folders/... path.
+  case "$tmpdir" in
+    /var/* | /tmp/*) private_tmpdir="/private$tmpdir" ;;
+  esac
+  for root in /tmp /var/tmp /private/tmp /private/var/tmp "$tmpdir" "$private_tmpdir"; do
+    [ -n "$root" ] || continue
+    case "$1" in
+      "$root"/*) ;;
+      *) continue ;;
+    esac
+    if [ -n "$home" ]; then
+      case "$home/" in
+        "$root"/*) continue ;;
+      esac
+    fi
+    # $1 is under $root, so stripping components reaches $root exactly.
+    dir="${1%/*}"
+    while [ "$dir" != "$root" ]; do
+      if [ -e "$dir/.git" ] || [ -e "$dir/.sl" ] || [ -e "$dir/.hg" ] || [ -e "$dir/.jj" ]; then
+        continue 2
+      fi
+      dir="${dir%/*}"
+    done
+    return 0
+  done
+  return 1
+}
+
 # Group the newline-separated paths in $1 by directory into the parallel
 # arrays _HOOK_EDIT_DIRS and _HOOK_EDIT_LISTS (each list newline-separated,
-# in first-seen order), keeping only existing regular files. Plain indexed
-# arrays: these hooks still run under Bash 3.2 on stock macOS, which has no
-# associative arrays. Relative paths are made absolute against $PWD BEFORE
-# any `cd`: a relative `src/main.js` would otherwise re-resolve against the
-# lint directory and look for `src/src/main.js`, silently linting nothing.
+# in first-seen order), keeping only existing regular files that are not
+# scratch (_hook_edit_is_scratch), so scratch is neither formatted nor linted.
+# Plain indexed arrays: these hooks still run under Bash 3.2 on stock macOS,
+# which has no associative arrays. Relative paths are made absolute against
+# $PWD BEFORE any `cd`: a relative `src/main.js` would otherwise re-resolve
+# against the lint directory and look for `src/src/main.js`, silently linting
+# nothing.
 _hook_edit_group_dirs() {
   local fp abs_fp dir idx i
   _HOOK_EDIT_DIRS=()
@@ -27,6 +81,7 @@ _hook_edit_group_dirs() {
       /*) abs_fp="$fp" ;;
       *) abs_fp="$PWD/$fp" ;;
     esac
+    ! _hook_edit_is_scratch "$abs_fp" || continue
     dir="${abs_fp%/*}"
     [ -n "$dir" ] || dir=/
     idx=-1

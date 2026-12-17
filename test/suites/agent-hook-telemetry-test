@@ -633,11 +633,14 @@ if [ "$_env_bash_major" -ge 5 ]; then
   mkdir -p "$sley_home/bin"
   printf '#!/bin/sh\nexit 0\n' >"$sley_home/bin/sley"
   chmod +x "$sley_home/bin/sley"
-  : >"$sley_home/a.py"
+  # Post-edit skips temp files, so the edited file lives outside them.
+  edited_dir=''
+  _scratch_tmpdir edited_dir
+  : >"$edited_dir/a.py"
   _RUN_HOOK_ENV=(AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=agent
     PATH="$sley_home/bin:$PATH")
   _run_hook_env "$BIN_DIR/agent-hook-post-edit" \
-    "$(jq -cn --arg f "$sley_home/a.py" '{hook_event_name:"PostToolUse",tool_name:"Edit",tool_input:{file_path:$f}}')"
+    "$(jq -cn --arg f "$edited_dir/a.py" '{hook_event_name:"PostToolUse",tool_name:"Edit",tool_input:{file_path:$f}}')"
   rec=$(_records)
   if _phases_ok "$rec" format lint; then
     _pass "phases: post-edit times format and lint separately"
@@ -647,7 +650,7 @@ if [ "$_env_bash_major" -ge 5 ]; then
   _fresh_root
   _RUN_HOOK_ENV+=(AGENTGUARD_POST_EDIT_LINT=0)
   _run_hook_env "$BIN_DIR/agent-hook-post-edit" \
-    "$(jq -cn --arg f "$sley_home/a.py" '{hook_event_name:"PostToolUse",tool_name:"Edit",tool_input:{file_path:$f}}')"
+    "$(jq -cn --arg f "$edited_dir/a.py" '{hook_event_name:"PostToolUse",tool_name:"Edit",tool_input:{file_path:$f}}')"
   _assert_eq "phases: no lint phase when edit-time lint is off" "false" \
     "$(_records | jq '.phases | has("lint")')"
 fi
