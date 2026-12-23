@@ -847,12 +847,22 @@ case "$-" in
     }
 
     _vcs_authoring_in_shell_expansions() {
-      local text="$1" depth="${2:-0}" command fragment payload
+      local text="$1" depth="${2:-0}" code
+      _hook_code_text "$text"
+      code="$_HOOK_CODE_TEXT"
+      _scan_vcs_authoring_expansions "$code" "$depth" && return 0
+      _has_original_text "$text" "$code" &&
+        _scan_original_text "$text" "$depth" _scan_vcs_authoring_expansions "$text" "$depth"
+    }
+
+    _scan_vcs_authoring_expansions() {
+      local text="$1" depth="$2" command fragment payload
 
       [ "$depth" -lt 2 ] || return 1
 
       while IFS= read -r -d '' command; do
         _agentguard_deadline_ok || return 1
+        ! _original_command_is_code "$command" "$depth" || continue
         if _may_have_expansion_payloads "$command"; then
           while IFS= read -r -d '' payload; do
             _vcs_authoring_in_executable_text "$payload" $((depth + 1)) &&
