@@ -107,6 +107,61 @@ cp "$AGENTGUARD_ROOT/bin/agent-hook-stop" "$fixture/bin/agent-hook-new-event"
 "$fixture/support/sync-hook-bootstrap" --check >/dev/null 2>&1
 _assert_exit "bootstrap sync: an unlisted base hook fails the check" 1 "$?"
 
+echo "=== generated adapter code ==="
+
+adapter_fixture="$(_tmpdir)"
+adapter_rel=share/agentguard/integrations/opencode/agentguard.js
+shared_rel=share/agentguard/integrations/_shared/hook-process.js
+mkdir -p "$adapter_fixture/bin" "$adapter_fixture/support" \
+  "$adapter_fixture/${adapter_rel%/*}" "$adapter_fixture/${shared_rel%/*}"
+cp "$AGENTGUARD_ROOT"/support/{sync-hook-bootstrap,*.template} "$adapter_fixture/support/"
+cp "$AGENTGUARD_ROOT/bin/agent-hook-pre-bash" "$AGENTGUARD_ROOT/bin/agentguard-classify-command" \
+  "$adapter_fixture/bin/"
+cp "$AGENTGUARD_ROOT/$adapter_rel" "$adapter_fixture/$adapter_rel"
+cp "$AGENTGUARD_ROOT/$shared_rel" "$adapter_fixture/$shared_rel"
+printf '%s\n' \
+  'secure-guard bin/agent-hook-pre-bash' \
+  'secure-classifier bin/agentguard-classify-command' \
+  >"$adapter_fixture/support/launcher-bootstrap.manifest"
+adapter_sync="$adapter_fixture/support/sync-hook-bootstrap"
+
+adapter_output=$("$adapter_sync" --check 2>&1)
+_assert_exit "adapter sync: an unlisted adapter fails the check" 1 "$?"
+_assert_contains "adapter sync: and is named" "missing manifest entry: $adapter_rel" "$adapter_output"
+
+printf 'adapter %s\n' "$adapter_rel" >>"$adapter_fixture/support/launcher-bootstrap.manifest"
+"$adapter_sync" --check
+_assert_exit "adapter sync: the tracked adapter is canonical" 0 "$?"
+
+printf '%s\n' '// changed shared code' >>"$adapter_fixture/$shared_rel"
+adapter_output=$("$adapter_sync" --check 2>&1)
+_assert_exit "adapter sync: a changed shared source fails the check" 1 "$?"
+_assert_contains "adapter sync: and names the stale copy" "out of date: $adapter_rel" "$adapter_output"
+
+"$adapter_sync" >/dev/null
+"$adapter_sync" --check
+_assert_exit "adapter sync: regeneration is idempotent" 0 "$?"
+_assert_contains "adapter sync: the copy has the shared change" \
+  "// changed shared code" "$(cat "$adapter_fixture/$adapter_rel")"
+# Everything outside the block belongs to the adapter.
+_outside_block() {
+  awk '/^\/\/ BEGIN GENERATED/ { skip = 1 } !skip { print } /^\/\/ END GENERATED/ { skip = 0 }' "$1"
+}
+_assert_eq "adapter sync: the adapter's own code is untouched" \
+  "$(_outside_block "$AGENTGUARD_ROOT/$adapter_rel")" "$(_outside_block "$adapter_fixture/$adapter_rel")"
+
+mv "$adapter_fixture/$shared_rel" "$adapter_fixture/$shared_rel.away"
+adapter_output=$("$adapter_sync" 2>&1)
+_assert_exit "adapter sync: a missing shared source changes nothing" 1 "$?"
+_assert_contains "adapter sync: and says what is missing" "missing shared adapter source" "$adapter_output"
+_assert_contains "adapter sync: the copy keeps its code" \
+  "// changed shared code" "$(cat "$adapter_fixture/$adapter_rel")"
+mv "$adapter_fixture/$shared_rel.away" "$adapter_fixture/$shared_rel"
+
+_outside_block "$AGENTGUARD_ROOT/$adapter_rel" >"$adapter_fixture/$adapter_rel"
+"$adapter_sync" --check >/dev/null 2>&1
+_assert_exit "adapter sync: an adapter without the block fails the check" 1 "$?"
+
 secure_fixture="$(_tmpdir)"
 mkdir -p "$secure_fixture/bin" "$secure_fixture/lib/agentguard" \
   "$secure_fixture/support"
