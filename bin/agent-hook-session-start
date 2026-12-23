@@ -91,10 +91,11 @@ if ! _hook_hm_backend; then
   _hook_muse_child_reap
 fi
 _hook_state_prune
-_hook_source_extensions
 # Memory comes last because it fills whatever room the host's size limit
 # leaves. Text added after it would push the response over the limit, and the
 # whole memory block would be dropped; later prompts recall only what matches
 # them, so the agent would miss its startup memory until the next compaction.
-_hook_hm_session_start
+# _hook_finish requests it, so an extension that finishes the hook gets it too.
+_HOOK_HM_START_DUE=1
+_hook_source_extensions
 _hook_finish

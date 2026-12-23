@@ -48,6 +48,7 @@ cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-session-start-work" <<'SCRIPT'
 if [ -n "${TEST_TAIL_BYTES:-}" ]; then
   _hook_context "status $(head -c "$TEST_TAIL_BYTES" /dev/zero | tr '\0' t)"
 fi
+[ "${TEST_FINISH_EARLY:-0}" != 1 ] || _hook_finish
 SCRIPT
 
 # Stop notifications must never reach the real terminal.
@@ -364,6 +365,27 @@ for start_case in "claude startup 10000" "claude compact 10000" "claude resume 1
   _assert_eq "$start_case: an extension's text and full startup memory both fit" "1|1|1" \
     "$(printf '%s' "$ctx" | grep -c '^status ttt')|$(printf '%s' "$ctx" | grep -c '^mmmm')|$((${#ctx} < start_limit && ${#ctx} > start_limit - 100))"
   _assert_file_missing "$start_case: nothing is left to re-send" "$(_state_dir "s-$start_agent")/hm-context-dirty"
+done
+_delivery_case
+out=$(_run_hook agent-hook-session-start claude s-claude "$(_start_payload s-claude startup)" \
+  HM_FILL=m TEST_TAIL_BYTES=120 TEST_FINISH_EARLY=1)
+_assert_eq "an extension that finishes the hook itself still gets startup memory, once" "1|1|1" \
+  "$(_ctx "$out" | grep -c '^status ttt')|$(_ctx "$out" | grep -c '^mmmm')|$(grep -c 'hook session-start' "$case_dir/hm.log")"
+_assert_file_missing "finished early: nothing is left to re-send" "$(dirty_marker)"
+# Text that already took the room must not be pushed out of view by a memory
+# block of any size.
+for start_case in "claude 8500 10000" "codex 8500 9500" "muse 15000 16384"; do
+  read -r start_agent start_tail start_limit <<<"$start_case"
+  _delivery_case
+  _respond_with_context 6000
+  out=$(_run_hook agent-hook-session-start "$start_agent" "s-$start_agent" \
+    "$(_start_payload "s-$start_agent" startup)" HM_RESPONSE="$case_dir/response.json" \
+    TEST_TAIL_BYTES="$start_tail")
+  ctx=$(_ctx "$out")
+  _assert_eq "$start_agent: extension text without room for memory stays whole" "1|0|1" \
+    "$(printf '%s' "$ctx" | grep -c '^status ttt')|$(printf '%s' "$ctx" | grep -c 'mmmm')|$((${#ctx} < start_limit))"
+  _assert_file_exists "$start_agent: memory without room is left to re-send" \
+    "$(_state_dir "s-$start_agent")/hm-context-dirty"
 done
 _delivery_case
 out=$(_run_hook agent-hook-session-start muse s-muse "$(_start_payload s-muse startup)" \

@@ -935,8 +935,9 @@ lose context is reported:
   so does a Muse project-change block.
 - When less than 2 KB would be left, or after three overflows (counted until
   the next compaction, clear, or resume), the hook runs untracked, which
-  behaves exactly as without tracking; a rewritten context whose tail cannot
-  be measured counts as three overflows.
+  behaves exactly as without tracking. A session start whose other context
+  already took the room skips memory instead and leaves a reset pending. A
+  rewritten context whose tail cannot be measured counts as three overflows.
 - `hm` counts a memory as delivered once it emits it within that limit.
   When the host will not show it after all, AgentGuard leaves a reset pending
   so the next prompt re-sends: `_hook_finish` drops memory context that would

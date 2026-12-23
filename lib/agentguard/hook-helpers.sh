@@ -33,6 +33,8 @@ _HOOK_HM_RESPONSE=''
 _HOOK_HM_CTX_PREFIX=''
 _HOOK_HM_CTX_BODY=''
 _HOOK_HM_QUIET=''
+# Set by agent-hook-session-start: _hook_finish still has to request memory.
+_HOOK_HM_START_DUE=''
 _HOOK_HM_POLICY_AGENT=''
 _HOOK_INPUT_STATE_REFRESHED=''
 _HOOK_INPUT_SESSION=''
@@ -3896,6 +3898,10 @@ _hook_strict_output_agent() {
 # contract, so Muse output stays minimal.
 _hook_finish() {
   local _finish_agent_name
+  if [ -n "$_HOOK_HM_START_DUE" ]; then
+    _HOOK_HM_START_DUE=''
+    _hook_hm_session_start
+  fi
   _hook_phase finish
   _HOOK_EMITTED=1
   # Handle Codex Stop before the generic context/block branches. A Stop
