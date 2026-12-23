@@ -72,6 +72,10 @@ def run(shell, command):
     runs += 1
     # The agent's own PATH must not lead to hooks installed on this machine.
     env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    # On Termux, `#!/usr/bin/env` works through a preloaded library only.
+    if "LD_PRELOAD" in os.environ:
+        env["LD_PRELOAD"] = os.environ["LD_PRELOAD"]
+        env["PATH"] += f":{pathlib.Path(shutil.which('bash')).parent}"
     done = subprocess.run(
         [*shell, "-c", command], env=env, input='{"tool_input":{"file_path":"/x/a.txt"}}',
         capture_output=True, text=True, errors="replace", timeout=30,
