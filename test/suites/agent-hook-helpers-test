@@ -2241,6 +2241,36 @@ else
   kill -KILL "$timeout_timer_failure_target_pid" 2>/dev/null || true
 fi
 
+# Stopping the timer after the command finished can kill its `sleep` first, and
+# the timer then reports a failure. That signal must not replace the command's
+# own status. This `sleep` reports it at exactly that moment.
+TIMER_STOP_BIN=$(_tmpdir)
+ln -s "$TIMER_FAILURE_REAL_BASH" "$TIMER_STOP_BIN/bash"
+cat >"$TIMER_STOP_BIN/sleep" <<'SCRIPT'
+#!/usr/bin/env bash
+trap 'kill -USR2 "$(<"$TIMER_STOP_DIR/wrapper")"; : >"$TIMER_STOP_DIR/reported"; exit 1' TERM
+: >"$TIMER_STOP_DIR/ready"
+while :; do "$TIMER_STOP_REAL_SLEEP" 0.01; done
+SCRIPT
+chmod +x "$TIMER_STOP_BIN/sleep"
+for timer_stop_status in 0 7; do
+  rm -f "$TIMER_STOP_BIN/ready" "$TIMER_STOP_BIN/reported"
+  timer_stop_rc=$(TIMER_STOP_DIR="$TIMER_STOP_BIN" TIMER_STOP_REAL_SLEEP="$TIMER_FAILURE_REAL_SLEEP" \
+    TIMER_STOP_STATUS="$timer_stop_status" PATH="$TIMER_STOP_BIN" bash -c '
+      source "$1"
+      _hook_timeout_prefix 30
+      "${_HOOK_TIMEOUT_PREFIX[@]}" bash -c '\''
+        printf "%s\n" "$PPID" >"$TIMER_STOP_DIR/wrapper"
+        while [ ! -e "$TIMER_STOP_DIR/ready" ]; do "$TIMER_STOP_REAL_SLEEP" 0.01; done
+        exit "$TIMER_STOP_STATUS"
+      '\'' 2>/dev/null
+      printf "%s" "$?"
+    ' _ "$HELPERS")
+  _assert_eq "hook timeout prefix: a timer stopped after the command keeps status $timer_stop_status" \
+    "$timer_stop_status" "$timer_stop_rc"
+  _assert_file_exists "hook timeout prefix: that timer did report a failure" "$TIMER_STOP_BIN/reported"
+done
+
 # Duration validation precedes target creation, so even a command that would
 # finish before a failed `sleep` is scheduled cannot win the status race.
 timeout_invalid_fast_rc=$(BASH_ENV="$timeout_errexit_env" PATH="$NO_TIMEOUT_BIN" bash -c '
