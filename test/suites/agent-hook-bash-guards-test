@@ -78,9 +78,21 @@ _assert_contains "timeout git reset --hard: BLOCKED msg" "BLOCKED" "$HOOK_STDERR
 
 for _wrapped in 'command -p git reset --hard' 'command -p -- git reset --hard' 'command -- git reset --hard' \
   'exec -a x git reset --hard' 'exec -c git reset --hard' 'exec -cl -a x git reset --hard' \
-  'true; command -p git reset --hard' 'time -p git reset --hard' 'command -p env A=1 git reset --hard' 'command -p sudo git reset --hard'; do
+  'true; command -p git reset --hard' 'time -p git reset --hard' 'command -p env A=1 git reset --hard' 'command -p sudo git reset --hard' \
+  'noglob git reset --hard' 'nocorrect git reset --hard' 'true; nocorrect git reset --hard' 'noglob rm -rf /' \
+  'builtin command git reset --hard' 'coproc git reset --hard' 'eval git reset --hard' 'env git reset --hard'; do
   _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
   _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+done
+# A global option's value must not be read as the subcommand.
+for _git_option in '-C /tmp' '-c a.b=c' '--git-dir /tmp/x' '--work-tree /tmp' '--namespace n' '--config-env a.b=C' \
+  '--config-env=a.b=C' '--attr-source HEAD' '--attr-source=HEAD' '--shallow-file x' '--no-pager' '-P'; do
+  for _wrapped in "git $_git_option reset --hard" "git $_git_option push --force"; do
+    _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+    _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+  done
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "git $_git_option log reset --hard" '{tool_input: {command: $c}}')"
+  _assert_eq "git $_git_option log: allowed" "0" "$HOOK_EXIT"
 done
 # These look a command up, redirect, or run something else.
 for _wrapped in 'command -v git reset --hard' 'command -V git' 'command -v vim' 'command -pv vim' \
