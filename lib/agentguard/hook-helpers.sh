@@ -858,12 +858,17 @@ _hook_refresh_state_dir() {
   # session that actually fired, so it wins: a nested run sharing the outer
   # key would clear the outer's attention flags, and a SessionEnd extension
   # could remove the outer's state. A Claude subagent's payload carries its
-  # parent's id, so subagents keep the parent's key.
-  if { [ "${AGENTGUARD_NAME:-}" = "codex" ] || [ "${AGENTGUARD_NAME:-}" = "claude" ]; } &&
-    [ -n "$input_session" ]; then
+  # parent's id, so subagents keep the parent's key. Pi's payload wins for the
+  # same reason; Pi also passes on every other id it inherited, so its branch
+  # comes before theirs.
+  if { [ "${AGENTGUARD_NAME:-}" = "codex" ] || [ "${AGENTGUARD_NAME:-}" = "claude" ] ||
+    [ "${AGENTGUARD_NAME:-}" = "pi" ]; } && [ -n "$input_session" ]; then
     session_key="$input_session"
   elif [ -n "${AGENTGUARD_SESSION_ID:-}" ]; then
     session_key="$AGENTGUARD_SESSION_ID"
+  elif _agent_is_pi; then
+    # The payload comes first: a Pi started from Pi inherits PI_SESSION_ID.
+    session_key="${input_session:-${PI_SESSION_ID:-pi-$_HOOK_HOST_PID}}"
   elif [ -n "${CODEX_THREAD_ID:-}" ]; then
     session_key="$CODEX_THREAD_ID"
   elif [ -n "${GROK_SESSION_ID:-}" ]; then
@@ -2550,8 +2555,22 @@ _hook_state_roots() {
 # env), then the agent-ancestor fallback. Unsafe ids are skipped here, so
 # every downstream consumer is safe by construction; consumers re-check
 # anyway (defense in depth).
+#
+# A Pi shell lists the explicit id and Pi's own, then stops. The other ids and
+# the ancestor can only name the agent that Pi was started from, and callers take
+# the first key that has state, so listing them would let Pi manage that agent's
+# session.
 _hook_agent_shell_session_keys() {
   local key ancestor seen=' '
+  if _agent_is_pi; then
+    for key in "${AGENTGUARD_SESSION_ID:-}" "${PI_SESSION_ID:-}"; do
+      _hook_session_key_safe "$key" || continue
+      case "$seen" in *" $key "*) continue ;; esac
+      seen="$seen$key "
+      printf '%s\n' "$key"
+    done
+    return 0
+  fi
   for key in \
     "${AGENTGUARD_SESSION_ID:-}" \
     "${MUSE_SESSION_ID:-}" \
@@ -3857,7 +3876,7 @@ _hook_agent_name() {
   # Length-prefixed so no two sets of values can spell the same key.
   for _agent_name_var in AGENTGUARD_NAME CODEX_THREAD_ID CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
     GEMINI_PROJECT_DIR GROK_SESSION_ID CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
-    AGENT AGENTGUARD_SESSION_ID AGENTGUARD_PROCESS_DETECT; do
+    MUSE_SESSION_ID AI_AGENT AGENT AGENTGUARD_SESSION_ID AGENTGUARD_PROCESS_DETECT; do
     _agent_name_value="${!_agent_name_var-}"
     _agent_name_key+="${#_agent_name_value}:$_agent_name_value"
   done

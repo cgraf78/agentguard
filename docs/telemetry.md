@@ -72,7 +72,8 @@ agentguard-telemetry du                     # disk use per agent, against the si
 (*) `current` collects the session ids visible to the calling shell, the same
 way AgentGuard's tool-shell helpers do (`GEMINI_SESSION_ID` where present,
 then `AGENTGUARD_SESSION_ID`, Muse, Codex, Grok, and Claude ids, then the
-nearest agent process for runtimes that export none). It picks the most
+nearest agent process for runtimes that export none; a Pi shell stops after
+`AGENTGUARD_SESSION_ID` and `PI_SESSION_ID`). It picks the most
 recently active session whose key, or whose newest record's `state_key` or
 `launcher_key`, matches any of them. Recency is what keeps a stale directory
 from a recycled pid from winning, and what makes a nested agent (Gemini run

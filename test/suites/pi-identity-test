@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# pi-identity-test — telling Pi apart from the agents around it.
+#
+# Pi marks its children with AI_AGENT=pi and its bash tool adds PI_SESSION_ID,
+# but it passes on every variable it inherited, and an agent started from Pi
+# inherits Pi's. Each case below is one such environment.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck disable=SC2016 # child snippets expand in the child shell.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+unset AGENTGUARD_SESSION_ID AGENTGUARD_NAME
+
+API="$AGENTGUARD_ROOT/lib/agentguard/agentguard.sh"
+CHURN_BYPASS="$AGENTGUARD_ROOT/bin/agentguard-churn-bypass"
+
+# Run SNIPPET in a child Bash whose ancestors have the names in CHAIN, nearest
+# first, with the remaining arguments as its environment. The fake /proc tree
+# is read by the same code on every platform. Fake pids sit above every
+# kernel's limit; the first one is 9100001.
+_in_chain() {
+  local chain="$1" snippet="$2"
+  shift 2
+  env AGENTGUARD_PROCESS_DETECT=1 XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+    PI_TEST_CHAIN="$chain" PI_TEST_SNIPPET="$snippet" API="$API" HELPERS="$HELPERS" "$@" \
+    bash -c '
+      root=$(mktemp -d "$TMPDIR/pi-proc.XXXXXX") || exit 9
+      pid=$$ parent=9100001 name=bash
+      for next in $PI_TEST_CHAIN init; do
+        mkdir -p "$root/$pid"
+        printf "%s (%s) S %s 1 1 0 -1\n" "$pid" "$name" "$parent" >"$root/$pid/stat"
+        pid=$parent parent=$((parent + 1)) name=$next
+      done
+      mkdir -p "$root/$pid"
+      printf "%s (%s) S 0 1 1 0 -1\n" "$pid" "$name" >"$root/$pid/stat"
+      _AGENTGUARD_PROC_ROOT=$root
+      eval "$PI_TEST_SNIPPET"
+    ' 2>&1
+}
+
+# Print "<agent name> <session id>", with `parent` for this child's parent pid.
+_identity() {
+  local chain="$1"
+  shift
+  _in_chain "$chain" '
+    . "$API"
+    id=$(agentguard_session_id) || id=none
+    printf "%s %s" "$(agentguard_agent_name)" "${id/%-$PPID/-parent}"
+  ' "$@"
+}
+
+echo "=== pi identity: Pi on its own ==="
+
+_assert_eq "pi: named by its marker, keyed by its session" "pi p1" \
+  "$(_identity "zsh" AI_AGENT=pi PI_SESSION_ID=p1)"
+_assert_eq "pi: without a session id the parent keys it" "pi pi-parent" \
+  "$(_identity "zsh" AI_AGENT=pi)"
+_assert_eq "pi: counts as an agent session" "yes" \
+  "$(_in_chain "zsh" '. "$API"; agentguard_is_session && echo yes' AI_AGENT=pi)"
+_assert_eq "pi: the explicit name works without the marker" "pi p1" \
+  "$(_identity "zsh" AGENTGUARD_NAME=pi PI_SESSION_ID=p1)"
+_assert_eq "pi: another explicit name wins over the marker" "example-agent example-agent-parent" \
+  "$(_identity "zsh" AGENTGUARD_NAME=example-agent AI_AGENT=pi PI_SESSION_ID=p1)"
+
+echo "=== pi identity: what is not Pi ==="
+
+for _value in pip api PI Pi "pi " " pi" pi-hole raspberry-pi pi.dev claude-code_1; do
+  _assert_eq "not pi: AI_AGENT='$_value'" "unknown none" "$(_identity "zsh" AI_AGENT="$_value")"
+done
+for _value in pi pip api raspberry-pi; do
+  _assert_eq "not pi: AGENT='$_value'" "unknown none" "$(_identity "zsh" AGENT="$_value")"
+done
+_assert_eq "not pi: variables that only look related" "unknown none" \
+  "$(_identity "zsh" PI=3.14 USER=pi LOGNAME=pi)"
+_assert_eq "not pi: a session id without the marker" "unknown none" \
+  "$(_identity "zsh" PI_SESSION_ID=p1)"
+_assert_eq "not pi: a process named pi" "unknown none" "$(_identity "zsh pi")"
+_assert_eq "not pi: a process named pi is no agent session" "no" \
+  "$(_in_chain "zsh pi" '. "$API"; agentguard_is_session || echo no')"
+
+echo "=== pi identity: nested with other agents ==="
+
+_assert_eq "nested: Pi started from Claude is Pi" "pi p1" \
+  "$(_identity "pi zsh claude" AI_AGENT=pi PI_SESSION_ID=p1 \
+    CLAUDE_CODE_SESSION_ID=c1 CLAUDE_CODE_CURRENT_SESSION_ID=c1)"
+_assert_eq "nested: Claude started from Pi is Claude" "claude c1" \
+  "$(_identity "claude zsh pi" AI_AGENT=claude-code_1 PI_SESSION_ID=p1 CLAUDE_CODE_SESSION_ID=c1)"
+
+# Claude's hooks, unlike its tool shells, keep the inherited marker.
+_assert_eq "nested: a Claude hook environment under Pi is Claude" "claude c1" \
+  "$(_identity "claude zsh pi" AI_AGENT=pi PI_SESSION_ID=p1 CLAUDE_CODE_SESSION_ID=c1)"
+_assert_eq "nested: Pi with another process name, started from Claude, is Pi" "pi p1" \
+  "$(_identity "node zsh claude" AI_AGENT=pi PI_SESSION_ID=p1 CLAUDE_CODE_SESSION_ID=c1)"
+
+# These agents leave AI_AGENT alone, so both directions have one environment
+# and only the ancestry differs.
+_both_ways() {
+  local agent="$1" process="$2" id="$3"
+  shift 3
+  _assert_eq "nested: Pi started from $agent is Pi" "pi p1" \
+    "$(_identity "pi zsh $process zsh" AI_AGENT=pi PI_SESSION_ID=p1 "$@")"
+  _assert_eq "nested: $agent started from Pi is $agent" "$agent $id" \
+    "$(_identity "$process zsh pi zsh" AI_AGENT=pi PI_SESSION_ID=p1 "$@")"
+}
+_both_ways codex codex t1 CODEX_THREAD_ID=t1
+_both_ways codex codex codex-parent CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex
+_both_ways codex codex codex-parent AGENT=codex
+_both_ways grok grok g1 GROK_SESSION_ID=g1
+_both_ways grok grok grok-parent AGENT=grok
+_both_ways muse muse muse-parent AGENT=muse
+_both_ways muse muse.real muse-parent AGENT=muse
+_both_ways muse muse-bin-1.4.3- muse-parent AGENT=muse MUSE_SESSION_ID=m1
+# Without any variable of their own, their process still tells.
+_both_ways codex codex codex-parent
+_both_ways grok grok grok-parent
+_both_ways gemini gemini gemini-parent GEMINI_PROJECT_DIR=/tmp/project
+
+# Where the outer Pi has another process name, the variable alone settles it.
+for _case in "codex t1 CODEX_THREAD_ID=t1" "grok g1 GROK_SESSION_ID=g1" "grok grok-parent AGENT=grok" \
+  "codex codex-parent CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex" "codex codex-parent AGENT=codex"; do
+  read -r _agent _id _variable <<<"$_case"
+  _assert_eq "nested: $_variable under a renamed Pi is $_agent" "$_agent $_id" \
+    "$(_identity "$_agent zsh node" AI_AGENT=pi PI_SESSION_ID=p1 "$_variable")"
+done
+# Muse's id alone does not name it, but it must keep Pi from claiming the shell
+# where the outer Pi has another process name.
+_assert_eq "nested: a Muse id under a renamed Pi is not Pi" "unknown none" \
+  "$(_identity "muse zsh node" AI_AGENT=pi PI_SESSION_ID=p1 MUSE_SESSION_ID=m1)"
+
+_assert_eq "nested: a Codex ancestor alone does not outrank the marker" "pi p1" \
+  "$(_identity "zsh codex" AI_AGENT=pi PI_SESSION_ID=p1)"
+_assert_eq "nested: ancestry that shows neither leaves Pi" "pi p1" \
+  "$(_identity "zsh" AI_AGENT=pi PI_SESSION_ID=p1 CODEX_THREAD_ID=t1)"
+_assert_eq "nested: process detection turned off leaves Pi" "pi p1" \
+  "$(_identity "codex zsh pi" AI_AGENT=pi PI_SESSION_ID=p1 CODEX_THREAD_ID=t1 AGENTGUARD_PROCESS_DETECT=0)"
+# The documented limit, pinned so that a change to it is a decision.
+_assert_eq "nested: a Pi process with another name reads as the outer Codex" "codex t1" \
+  "$(_identity "node zsh codex" AI_AGENT=pi PI_SESSION_ID=p1 CODEX_THREAD_ID=t1)"
+
+echo "=== pi identity: hook state keys ==="
+
+# Print "<hook agent name> <state key>" after reading payload JSON, if any.
+_hook_key() {
+  local chain="$1" payload="$2"
+  shift 2
+  _in_chain "$chain" '
+    . "$HELPERS"
+    if [ -n "$PI_TEST_PAYLOAD" ]; then
+      _HOOK_INPUT=$PI_TEST_PAYLOAD
+      _hook_refresh_state_dir
+    fi
+    printf "%s %s" "$(_hook_agent_name)" "${_HOOK_SESSION_KEY/%-$PPID/-parent}"
+  ' PI_TEST_PAYLOAD="$payload" "$@"
+}
+
+_assert_eq "hook key: the managed id before the payload is read" "pi p1" \
+  "$(_hook_key "zsh" "" AGENTGUARD_NAME=pi AGENTGUARD_SESSION_ID=p1)"
+_assert_eq "hook key: the payload wins over an inherited id" "pi p1" \
+  "$(_hook_key "zsh" '{"session_id":"p1"}' AGENTGUARD_NAME=pi AGENTGUARD_SESSION_ID=outer)"
+_assert_eq "hook key: a managed hook ignores the outer Codex and Claude" "pi p1" \
+  "$(_hook_key "zsh pi codex" '{"session_id":"p1"}' AGENTGUARD_NAME=pi \
+    CODEX_THREAD_ID=t1 CLAUDE_CODE_SESSION_ID=c1)"
+_assert_eq "hook key: an unmanaged hook in Pi uses Pi's session" "pi p1" \
+  "$(_hook_key "zsh pi codex" "" AI_AGENT=pi PI_SESSION_ID=p1 CODEX_THREAD_ID=t1 CLAUDE_CODE_SESSION_ID=c1)"
+_assert_eq "hook key: an unmanaged hook in a nested Pi uses its payload" "pi inner" \
+  "$(_hook_key "zsh pi zsh pi" '{"session_id":"inner"}' AI_AGENT=pi PI_SESSION_ID=outer)"
+_assert_eq "hook key: an unmanaged Gemini hook under Pi keeps Gemini's process" "gemini g1" \
+  "$(_hook_key "gemini zsh pi" '{"session_id":"g1"}' AI_AGENT=pi PI_SESSION_ID=p1 GEMINI_PROJECT_DIR=/tmp/project)"
+_assert_eq "hook key: an unmanaged Claude hook under Pi keeps Claude's session" "claude c1" \
+  "$(_hook_key "zsh claude zsh pi" '{"session_id":"c1"}' AI_AGENT=pi PI_SESSION_ID=p1 CLAUDE_CODE_SESSION_ID=c1)"
+_assert_eq "hook key: without any id it is Pi's process, not the outer Codex" "pi pi-parent" \
+  "$(_hook_key "zsh pi codex" '{}' AGENTGUARD_NAME=pi CODEX_THREAD_ID=t1)"
+_assert_eq "hook key: a Claude hook started under Pi keeps Claude's session" "claude c1" \
+  "$(_hook_key "zsh claude pi" '{"session_id":"c1"}' AGENTGUARD_NAME=claude \
+    AGENTGUARD_SESSION_ID=c1 AI_AGENT=pi PI_SESSION_ID=p1)"
+_assert_eq "hook key: a Codex hook started under Pi keeps Codex's process" "codex codex-9100002" \
+  "$(_hook_key "zsh codex zsh pi" '{}' AGENTGUARD_NAME=codex AI_AGENT=pi PI_SESSION_ID=p1)"
+_assert_eq "hook key: the cached name follows the marker" "agent pi agent" \
+  "$(_in_chain "zsh" '
+    . "$HELPERS"
+    _hook_agent_name a; AI_AGENT=pi; _hook_agent_name b
+    unset AI_AGENT; _hook_agent_name c; printf "%s %s %s" "$a" "$b" "$c"')"
+_assert_eq "hook key: the cached name follows a Muse id" "pi agent" \
+  "$(_in_chain "muse zsh node" '
+    . "$HELPERS"
+    AI_AGENT=pi; _hook_agent_name a; MUSE_SESSION_ID=m1; _hook_agent_name b
+    printf "%s %s" "$a" "$b"')"
+
+echo "=== pi identity: keys a tool shell manages ==="
+
+_shell_keys='. "$HELPERS"; _hook_agent_shell_session_keys | tr "\n" " "'
+_assert_eq "shell keys: Pi lists only its own session" "p1 " \
+  "$(_in_chain "zsh pi zsh muse" "$_shell_keys" AI_AGENT=pi PI_SESSION_ID=p1 \
+    MUSE_SESSION_ID=m1 CODEX_THREAD_ID=t1 CLAUDE_CODE_SESSION_ID=c1)"
+_assert_eq "shell keys: an explicit id comes before Pi's" "x1 p1 " \
+  "$(_in_chain "zsh pi" "$_shell_keys" AI_AGENT=pi AGENTGUARD_SESSION_ID=x1 PI_SESSION_ID=p1)"
+for _inner in "codex codex-9100002" "grok grok-9100002" "gemini gemini-9100002" "muse 9100002"; do
+  _assert_eq "shell keys: ${_inner% *} without variables, started from Pi, keeps its own" "${_inner#* } " \
+    "$(_in_chain "zsh ${_inner% *} zsh pi" "$_shell_keys" AI_AGENT=pi PI_SESSION_ID=p1)"
+done
+_assert_eq "shell keys: Claude started from Pi does not list Pi's session" "c1 " \
+  "$(_in_chain "zsh claude zsh pi" "$_shell_keys" AI_AGENT=claude-code_1 PI_SESSION_ID=p1 \
+    CLAUDE_CODE_SESSION_ID=c1)"
+_assert_eq "shell keys: an unsafe Pi id is dropped" "" \
+  "$(_in_chain "zsh pi" "$_shell_keys" AI_AGENT=pi PI_SESSION_ID=../p1)"
+
+# The outer agent has state and Pi has none yet: taking the first key with
+# state would hand Pi the outer agent's session.
+mkdir -p "$TEST_TMPDIR/agentguard/hook-state/outer-claude"
+_assert_eq "shell keys: Pi never manages the agent it was started from" "p1" \
+  "$(_in_chain "zsh pi zsh claude" '. "$HELPERS"; _hook_agent_shell_primary_key' \
+    AI_AGENT=pi PI_SESSION_ID=p1 CLAUDE_CODE_SESSION_ID=outer-claude)"
+
+# The same the other way round, through the command an agent runs: Pi has state,
+# and the agent inside it must switch off its own guard, not Pi's. Real processes,
+# so the ancestry is the real one: a copy of Bash named like the agent.
+_fake_bin=$(_tmpdir)
+mkdir -p "$TEST_TMPDIR/agentguard/hook-state/p1"
+if cp "$BASH" "$_fake_bin/pi" && cp "$BASH" "$_fake_bin/grok" &&
+  [ "$("$_fake_bin/grok" -c 'ps -o comm= -p "$$"; :' 2>/dev/null | tr -d '[:space:]')" = grok ]; then
+  _inner_pid=$(env AI_AGENT=pi PI_SESSION_ID=p1 AGENTGUARD_PROCESS_DETECT=1 \
+    XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
+    "$_fake_bin/pi" -c '"$1" -c "echo \$\$; \"\$1\" on >/dev/null 2>&1; :" _ "$2"; :' \
+    _ "$_fake_bin/grok" "$CHURN_BYPASS")
+  _assert_file_exists "churn bypass: Grok under Pi switches off its own guard" \
+    "$TEST_TMPDIR/agentguard/hook-state/grok-$_inner_pid/edit-churn-bypass"
+  _assert_eq "churn bypass: and leaves Pi's alone" "absent" \
+    "$([ -e "$TEST_TMPDIR/agentguard/hook-state/p1/edit-churn-bypass" ] && echo present || echo absent)"
+else
+  _pass "churn bypass: skipped (cannot name a process here)"
+fi
+
+_bypass_status=0
+_bypass_output=$(env AI_AGENT=pi PI_SESSION_ID=../p1 XDG_RUNTIME_DIR="$TEST_TMPDIR" \
+  TMPDIR="$TEST_TMPDIR" "$CHURN_BYPASS" on 2>&1) || _bypass_status=$?
+_assert_exit "churn bypass: an unsafe Pi id is refused" 1 "$_bypass_status"
+_assert_contains "churn bypass: and the message says so" "unsafe session identity" "$_bypass_output"
+
+_test_summary
