@@ -167,7 +167,8 @@ fi
 
 "$root/support/sync-hook-bootstrap" --check
 
-parallel_suites=()
+long_suites=()
+short_suites=()
 exclusive_suites=()
 for suite in "$test_dir"/suites/*-test; do
   case "${suite##*/}" in
@@ -178,7 +179,17 @@ for suite in "$test_dir"/suites/*-test; do
       # hook responsiveness and cleanup behavior.
       exclusive_suites+=("$suite")
       ;;
-    *) parallel_suites+=("$suite") ;;
+    agent-hook-attention-test | agent-hook-bash-guards-test | \
+      agent-hook-edit-test | agent-hook-fuzz-test | \
+      agent-hook-hm-delivery-test | agent-hook-session-test | \
+      agent-hook-telemetry-test | agent-hook-watch-test | \
+      opencode-agentguard-test | wait-until-test)
+      # The worker pool starts suites in order. Start the longest first: one
+      # that starts last runs alone while the other workers sit idle. This list
+      # affects only speed; the timings printed below show when it is stale.
+      long_suites+=("$suite")
+      ;;
+    *) short_suites+=("$suite") ;;
   esac
 done
 
@@ -199,6 +210,7 @@ for suite in ${exclusive_suites[@]+"${exclusive_suites[@]}"}; do
     agent-hook-performance-test) "$suite" ;;
   esac
 done
-"$test_dir/run-suites" ${parallel_suites[@]+"${parallel_suites[@]}"}
+AGENTGUARD_TEST_TIMINGS=1 "$test_dir/run-suites" \
+  ${long_suites[@]+"${long_suites[@]}"} ${short_suites[@]+"${short_suites[@]}"}
 
 printf 'agentguard-test: ok\n'

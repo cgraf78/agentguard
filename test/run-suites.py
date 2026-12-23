@@ -176,12 +176,16 @@ class Worker:
     process: subprocess.Popen[bytes] | None = None
     status: int | None = None
     observed: bool = False
+    started: float = 0.0
+    seconds: float = 0.0
 
     def exited(self) -> bool:
         """Observe completion without freeing a PID that cleanup still needs."""
         if self.process is None or self.observed:
             return True
         self.observed = wait_exited(self.process.pid)
+        if self.observed:
+            self.seconds = time.monotonic() - self.started
         return self.observed
 
     def send(self, signum: int) -> None:
@@ -202,8 +206,9 @@ class Worker:
 class Runner:
     """Own launch registration, cancellation, output ordering, and teardown."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, timings: bool = False) -> None:
         self.root = root
+        self.timings = timings
         self.workers: list[Worker] = []
         self.interrupted: int | None = None
         # Retained so the boundary test can observe the replay phase. The
@@ -266,6 +271,7 @@ class Runner:
                 worker.status = 128 + self.interrupted
                 return worker
             with worker.log.open("wb") as output:
+                worker.started = time.monotonic()
                 try:
                     worker.process = subprocess.Popen(
                         [suite],
@@ -398,7 +404,17 @@ class Runner:
             self.replaying = False
             if nonblocking:
                 os.set_blocking(1, was_blocking)
+        if self.timings and self.interrupted is None:
+            self.report_timings()
         return failed if self.interrupted is None else 128 + self.interrupted
+
+    def report_timings(self) -> None:
+        """List suite durations, slowest first, to show what bounds the pool."""
+        for worker in sorted(self.workers, key=lambda w: w.seconds, reverse=True):
+            print(
+                f"run-suites: {worker.seconds:6.1f}s {Path(worker.suite).name}",
+                file=sys.stderr,
+            )
 
 
 def main() -> int:
@@ -429,7 +445,10 @@ def main() -> int:
     else:
         live_members({os.getpgrp()})
     with tempfile.TemporaryDirectory(prefix="agentguard-run.") as temporary:
-        runner = Runner(Path(temporary))
+        # Take the switch out of the environment: a suite that starts its own
+        # runner compares that runner's exact output.
+        timings = os.environ.pop("AGENTGUARD_TEST_TIMINGS", "") == "1"
+        runner = Runner(Path(temporary), timings)
         for signum in HANDLED_SIGNALS:
             signal.signal(signum, runner.interrupt)
         try:

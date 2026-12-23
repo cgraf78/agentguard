@@ -45,7 +45,9 @@ protocol). AgentGuard never mutates an agent's configuration.
 
 - Local: `test/agentguard-test` ShellChecks listed files, runs
   `support/sync-hook-bootstrap --check`, then every `test/suites/*-test`
-  (`AGENTGUARD_TEST_JOBS` workers, default 4).
+  (`AGENTGUARD_TEST_JOBS` workers, default 4). It prints each pooled
+  suite's duration last; keep its `long_suites` list, which starts first,
+  in step with those.
 - CI shell job, full matrix, profiles `base,jq,python`:
   `AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test`.
 - CI OpenCode job, once per version pinned in `.github/workflows/test.yml`:

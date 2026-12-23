@@ -9,6 +9,9 @@ AGENTGUARD_TEST_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &&
 # shellcheck source=../helpers.sh
 . "$AGENTGUARD_TEST_DIR/helpers.sh"
 
+# The cases below compare exact output.
+unset AGENTGUARD_TEST_TIMINGS
+
 echo "=== parallel suite runner ==="
 
 _runner_process_state() {
@@ -47,6 +50,24 @@ runner_rc=$?
 _assert_exit "runner: preserves the first declared failure" 7 "$runner_rc"
 _assert_eq "runner: replays concurrent output in declared order" \
   $'first\nsecond' "$runner_output"
+
+# The report goes to stderr after the replay, slowest suite first, and suites
+# do not inherit the switch.
+cat >"$fixture/timed-env" <<'EOF'
+#!/usr/bin/env bash
+printf 'switch=%s\n' "${AGENTGUARD_TEST_TIMINGS-unset}"
+EOF
+cat >"$fixture/timed-slow" <<'EOF'
+#!/usr/bin/env bash
+sleep 1
+EOF
+chmod +x "$fixture/timed-env" "$fixture/timed-slow"
+runner_output=$(AGENTGUARD_TEST_JOBS=2 AGENTGUARD_TEST_TIMINGS=1 \
+  "$AGENTGUARD_TEST_DIR/run-suites" "$fixture/timed-env" "$fixture/timed-slow" \
+  2>"$fixture/timings")
+_assert_eq "runner: suites do not inherit the timings switch" "switch=unset" "$runner_output"
+_assert_eq "runner: timings list the slowest suite first" "timed-slow timed-env" \
+  "$(awk '/^run-suites: +[0-9.]+s / { printf "%s%s", sep, $3; sep = " " }' "$fixture/timings")"
 
 # Prove worker overlap by state, not elapsed time: the first suite cannot finish
 # until the second suite runs. A serial implementation deterministically times
