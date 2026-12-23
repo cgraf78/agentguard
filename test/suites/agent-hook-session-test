@@ -227,7 +227,7 @@ $expected"
     "$mock_dir/bin/term-notify-sound" "$active_marker"
 }
 
-for stop_agent in agent claude gemini grok codex; do
+for stop_agent in agent claude grok codex; do
   _assert_stop_notification_cycle "$stop_agent"
 done
 
@@ -275,16 +275,6 @@ _assert_native_stop_cycle() {
         "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-stop" \
         "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-prompt-submit"
       ;;
-    gemini)
-      AGENTGUARD_SESSION_ID='' \
-        AGENTGUARD_NAME=gemini \
-        GEMINI_PROJECT_DIR="$MOCK_NATIVE_STOP_DIR" \
-        TERM_NOTIFY_MARKER="$marker" \
-        PATH="$MOCK_NATIVE_STOP_DIR/bin:$PATH" \
-        bash -c "$script" _ \
-        "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-stop" \
-        "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-prompt-submit"
-      ;;
     grok)
       # No session id at all: both hooks must find the same process-based key.
       env -u GROK_SESSION_ID -u CLAUDE_CODE_CURRENT_SESSION_ID \
@@ -315,7 +305,7 @@ $expected"
     "$expected" "$marker"
 }
 
-for stop_agent in agent claude gemini grok codex; do
+for stop_agent in agent claude grok codex; do
   _assert_native_stop_cycle "$stop_agent"
 done
 
@@ -400,7 +390,7 @@ cat >"$MOCK_EXT_STOP_DIR/bin/term-notify-sound" <<'MOCK'
 printf '%s\n' "$*" >>"$TERM_NOTIFY_MARKER"
 MOCK
 chmod +x "$MOCK_EXT_STOP_DIR/bin/term-notify-sound"
-for ext_agent in claude grok muse gemini blockfixture codex opencode; do
+for ext_agent in claude grok muse blockfixture codex opencode; do
   # shellcheck disable=SC2016 # expanded by the hook that sources the extension
   printf '%s\n' '[ ! -e "$STOP_BLOCK_FLAG" ] || _hook_block "keep going"' \
     >"$MOCK_EXT_STOP_DIR/bin/agent-hook-stop-$ext_agent"
@@ -437,7 +427,7 @@ _ext_prompt() {
 }
 
 # Runtimes where a blocked Stop continues the turn.
-for ext_agent in claude grok muse gemini blockfixture; do
+for ext_agent in claude grok muse blockfixture; do
   label="continue-$ext_agent"
   notify_log="$MOCK_EXT_STOP_DIR/$label.notify"
   _ext_prompt "$ext_agent" "$label"
@@ -716,10 +706,10 @@ _busy_hook() {
 }
 
 # Exercise provider-native envelopes, rather than assuming every runtime sends
-# Codex session/turn metadata. Gemini uses BeforeAgent/AfterAgent; Grok's stdin
-# names are camelCase with snake_case event values. OpenCode normalizes its JS
-# callbacks to Claude-shaped events and declares its fail-open Stop contract.
-for native_agent in claude codex gemini grok muse opencode; do
+# Codex session/turn metadata. Grok's stdin names are camelCase with snake_case
+# event values. OpenCode normalizes its JS callbacks to Claude-shaped events and
+# declares its fail-open Stop contract.
+for native_agent in claude codex grok muse opencode; do
   native_session="$TEST_SID-native-envelope-$native_agent"
   native_log="$MOCK_BUSY_DIR/native-envelope-$native_agent.log"
   for native_cycle in first second; do
@@ -737,16 +727,10 @@ for native_agent in claude codex gemini grok muse opencode; do
           '{session_id:$session,turn_id:$turn,transcript_path:"/tmp/native-rollout.jsonl",hook_event_name:"Stop",stop_hook_active:false}')
         ;;
       *)
-        native_prompt_event=UserPromptSubmit
-        native_stop_event=Stop
-        if [ "$native_agent" = gemini ]; then
-          native_prompt_event=BeforeAgent
-          native_stop_event=AfterAgent
-        fi
-        native_prompt=$(jq -nc --arg session "$native_session" --arg event "$native_prompt_event" \
-          '{session_id:$session,hook_event_name:$event,prompt:"Work."}')
-        native_stop=$(jq -nc --arg session "$native_session" --arg event "$native_stop_event" \
-          '{session_id:$session,hook_event_name:$event}')
+        native_prompt=$(jq -nc --arg session "$native_session" \
+          '{session_id:$session,hook_event_name:"UserPromptSubmit",prompt:"Work."}')
+        native_stop=$(jq -nc --arg session "$native_session" \
+          '{session_id:$session,hook_event_name:"Stop"}')
         ;;
     esac
     native_out=$(_busy_hook agent-hook-prompt-submit "$native_agent" "$native_log" \
@@ -756,9 +740,9 @@ for native_agent in claude codex gemini grok muse opencode; do
 
     # Claude, Codex and Muse wire SubagentStop only to passive telemetry. Grok
     # reuses the Stop launcher and distinguishes the child through subagentType.
-    # Gemini exposes no child hook here; OpenCode suppresses guard lifecycle in
-    # its adapter (covered against V1/V2 in opencode-agentguard-test).
-    if [ "$native_cycle" = first ] && [ "$native_agent" != gemini ] && [ "$native_agent" != opencode ]; then
+    # OpenCode suppresses guard lifecycle in its adapter (covered against V1/V2
+    # in opencode-agentguard-test).
+    if [ "$native_cycle" = first ] && [ "$native_agent" != opencode ]; then
       native_before_marks=$(cat "$native_log")
       case "$native_agent" in
         grok)
@@ -2076,7 +2060,7 @@ _busy_hook agent-hook-prompt-submit blockfixture "$busy_log" \
   '{"prompt":"Do the thing."}' >/dev/null
 _assert_file_missing "busy: a blocked prompt marks nothing" "$busy_log"
 
-for stop_agent in claude codex gemini grok muse; do
+for stop_agent in claude codex grok muse; do
   busy_log="$MOCK_BUSY_DIR/stop-$stop_agent.log"
   busy_out=$(_busy_hook agent-hook-stop "$stop_agent" "$busy_log")
   _assert_file_content "busy: foreground Stop ($stop_agent) clears the mark" \

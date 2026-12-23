@@ -98,7 +98,6 @@ for spec in \
   'muse|{hook_event_name:"Notification",notification_type:"permission_prompt"}' \
   'muse|{hook_event_name:"Notification",notification_type:"question_prompt"}' \
   'grok|{hookEventName:"Notification",notificationType:"permission_prompt"}' \
-  'gemini|{hook_event_name:"Notification",notification_type:"ToolPermission"}' \
   'codex|{hook_event_name:"PermissionRequest",turn_id:"t1",transcript_path:"/tmp/r.jsonl"}' \
   'opencode|{hook_event_name:"PermissionRequest",permission:{type:"bash"}}'; do
   _case
@@ -651,7 +650,6 @@ _assert_eq "prompted: the approved Codex exec's result clears it" "" "$(_flag)"
 for spec in \
   'claude|{hook_event_name:"Notification",notification_type:"elicitation_dialog"}' \
   'muse|{hook_event_name:"Notification",notification_type:"question_prompt"}' \
-  'gemini|{hook_event_name:"Notification",notification_type:"ToolPermission"}' \
   'opencode|{hook_event_name:"PermissionRequest",permission:{type:"bash"}}' \
   'codex|{hook_event_name:"PermissionRequest",turn_id:"t1",transcript_path:"/tmp/r.jsonl"}'; do
   _case
@@ -985,7 +983,7 @@ printf '%s\n' \
 
 # A backend can inherit the foreground session as well as its pane. Exercise
 # the public hooks with that collision, not just the low-level bell helper.
-for agent in codex claude gemini grok muse opencode unknown; do
+for agent in codex claude grok muse opencode unknown; do
   extension_agent=$agent
   [ "$agent" != unknown ] || extension_agent=agent
   printf '%s\n' 'printf "agent\n" >>"$ATT_LOG.extension"' \

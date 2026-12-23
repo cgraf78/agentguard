@@ -51,9 +51,9 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 
 # Permission prompts and questions wait for an answer (Claude, Grok and Muse
 # Notification types, Claude's form and URL MCP elicitation dialogs, Muse's
-# question_prompt for its request_user_input dialog, Gemini's ToolPermission,
-# and the PermissionRequest event Codex and the OpenCode adapter deliver
-# here); they stay marked until the agent moves on. Claude reports the
+# question_prompt for its request_user_input dialog, and the PermissionRequest
+# event Codex and the OpenCode adapter deliver here); they stay marked until
+# the agent moves on. Claude reports the
 # answer to an MCP elicitation (and a URL elicitation's completion) with a
 # notification of its own, which retires that elicitation's mark silently.
 # Claude's idle prompt arrives about a minute after a turn ends or a
@@ -81,7 +81,7 @@ fi
 if ! _hook_hm_backend; then
   case "$_notify_event:$_notify_type" in
     PermissionRequest:* | *:permission_prompt | *:elicitation_dialog | *:elicitation_url_dialog | \
-      *:question_prompt | *:ToolPermission)
+      *:question_prompt)
       if [ -n "$_notify_child" ]; then
         _hook_attention_actor _notify_actor "$_notify_child"
       elif _hook_agent_name _notify_agent && [ "$_notify_agent" = claude ]; then

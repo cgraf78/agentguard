@@ -2,14 +2,14 @@
 # hook-helpers.sh — shared helpers for AI agent hook scripts.
 # Source at the top of every hook. Provides accumulators for blocks,
 # warnings, and context, plus work-variant sourcing and final emission.
-# Agent-agnostic: works with Claude Code, Codex, Gemini CLI, Muse, Grok, or any
+# Agent-agnostic: works with Claude Code, Codex, Muse, Grok, or any
 # agent that follows the same hook protocol (JSON on stdout, exit 2
 # to block).
 #
 # Every base hook follows the same lifecycle:
 #   source helpers → base logic → _hook_source_extensions → _hook_finish
 # Order is most-general to most-specific: base (universal) → agent
-# (Claude/Codex/Gemini/Muse/Grok specific) → work (environment specific) → emit + exit.
+# (Claude/Codex/Muse/Grok specific) → work (environment specific) → emit + exit.
 
 # --- State (computed once at source time, no subshells) ---
 
@@ -592,9 +592,8 @@ _hook_resolve_codex_key() {
   _HOOK_CODEX_KEY=''
   case "${AGENTGUARD_NAME:-}" in
     codex) ;;
-    claude | gemini | grok | muse) return 1 ;;
+    claude | grok | muse) return 1 ;;
     *)
-      [ -z "${GEMINI_PROJECT_DIR:-}" ] || return 1
       [ -n "${CODEX_THREAD_ID:-}" ] || [ "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" = "codex" ] ||
         [ "${AGENTGUARD_PROCESS_DETECT:-1}" != "0" ] || return 1
       ;;
@@ -755,7 +754,7 @@ _hook_session_key_safe() {
 # the agent-shell session enumerator must produce identical keys, or a
 # tool-shell command and its hooks resolve different state dirs. Defined up
 # here because the source-time state refresh calls it. Muse has no stable
-# runtime id, so its key is the bare agent pid; Codex/Grok/Gemini namespace
+# runtime id, so its key is the bare agent pid; Codex and Grok namespace
 # theirs. Some Muse installs run a versioned binary (muse-bin-<version>)
 # whose comm truncates to 15 characters, so the bare muse-bin- prefix
 # matches every version. Match on the executable name only, never argv
@@ -776,7 +775,7 @@ _hook_resolve_ancestor_key() {
   _agent_process_snapshot || return 1
   _agent_chain_find _hook_is_agent_ancestor || return 1
   case "$_AGENT_CHAIN_NAME" in
-    codex | grok | gemini) _HOOK_ANCESTOR_KEY="$_AGENT_CHAIN_NAME-$_AGENT_CHAIN_PID" ;;
+    codex | grok) _HOOK_ANCESTOR_KEY="$_AGENT_CHAIN_NAME-$_AGENT_CHAIN_PID" ;;
     *) _HOOK_ANCESTOR_KEY="$_AGENT_CHAIN_PID" ;;
   esac
 }
@@ -785,7 +784,7 @@ _hook_resolve_ancestor_key() {
 # names of the long-lived agents whose pid can key a session.
 _hook_is_agent_ancestor() {
   case "$1" in
-    muse.real | muse | muse-bin-* | codex | grok | gemini) return 0 ;;
+    muse.real | muse | muse-bin-* | codex | grok) return 0 ;;
   esac
   return 1
 }
@@ -802,11 +801,7 @@ _hook_agent_ancestor_key() {
 # launches a nested run, so once their JSON has been read its session_id is
 # the authoritative key. If Codex does not expose one, managed hooks fall back
 # to the long-lived Codex parent process instead of each short-lived hook
-# process. Grok injects GROK_SESSION_ID on hook processes. Gemini exports its
-# durable GEMINI_SESSION_ID to hook processes only, which tool shells cannot
-# rely on, so guard state keys on the parent CLI process both sides can
-# resolve (durable telemetry records use the session id; see
-# _hook_telemetry_key). Other hook runners
+# process. Grok injects GROK_SESSION_ID on hook processes. Other hook runners
 # may only provide a JSON session_id / sessionId on stdin; parsers refresh
 # after reading it. Empty or session-less JSON must still fall through to the
 # Codex process key; otherwise reading a closed stdin would downgrade an
@@ -909,13 +904,6 @@ _hook_refresh_state_dir() {
     case "$ancestor" in
       grok-*) session_key="$ancestor" ;;
       *) session_key="grok-$_HOOK_HOST_PID" ;;
-    esac
-  elif [ -z "$session_key" ] && [ -n "${GEMINI_PROJECT_DIR:-}" ]; then
-    _hook_resolve_ancestor_key 2>/dev/null || true
-    ancestor="$_HOOK_ANCESTOR_KEY"
-    case "$ancestor" in
-      gemini-*) session_key="$ancestor" ;;
-      *) session_key="gemini-$_HOOK_HOST_PID" ;;
     esac
   fi
 
@@ -1687,7 +1675,7 @@ _hook_attention_request_actor() {
 # soon as the approved tool finishes or the question's answer lands, instead
 # of at the actor's next tool. Only that tool's result clears: a parallel
 # sibling of the same actor returns while the dialog is still open. A prompt
-# without a fingerprint (a question, OpenCode, Gemini, a stale request) waits
+# without a fingerprint (a question, OpenCode, a stale request) waits
 # for the other clearers, and an elicitation also for its answer
 # notification (_hook_attention_elicitation_done). Callers test the flag
 # first, so tools pay nothing while nothing is sticky, and a flag without a
@@ -3180,13 +3168,11 @@ _hook_tool_stderr() {
 }
 
 # Succeeds when the shell tool call itself runs detached from the agent turn:
-# Claude Code's Bash tool sets tool_input.run_in_background, and Gemini CLI's
-# shell tool sets is_background (taken from the Gemini CLI tool schema, not
-# verified against a local install; a wrong field name only fails to suppress
-# advice). In a post-tool payload, a Muse result envelope reports a shell it
-# backgrounded as execution_state `background_running` (terminal_status is
-# accepted too, should a release report it there). Runners without such
-# a signal (Codex, OpenCode) background only through shell syntax, which the
+# Claude Code's Bash tool sets tool_input.run_in_background, and Grok's shell
+# tool sets is_background. In a post-tool payload, a Muse result envelope
+# reports a shell it backgrounded as execution_state `background_running`
+# (terminal_status is accepted too, should a release report it there). Runners
+# without such a signal (Codex, OpenCode) background only through shell syntax, which the
 # command classifier sees. A payload without any of those names cannot carry
 # them, so a builtin match skips the jq fork for the common foreground call;
 # callers still ask only after a guard has already matched.
@@ -3254,7 +3240,7 @@ _hook_parse_edit_files() {
 _hook_parse_mcp() {
   _hook_read_input || exit 0
   local tool_name remainder context_server='' context_tool=''
-  # One jq for the name and Gemini's structured MCP identity, keeping the
+  # One jq for the name and the structured MCP identity, keeping the
   # hook's parse budget. NUL-delimited: a tool name may contain a newline,
   # which would shift newline-delimited fields (tool_name truncated, the
   # context fields misassigned). NULs are stripped per field first: JSON
@@ -3276,18 +3262,11 @@ _hook_parse_mcp() {
   ' 2>/dev/null)
   [ -z "$tool_name" ] && exit 0
   if [ -n "$context_server" ] && [ -n "$context_tool" ]; then
-    # Gemini CLI sends the real server and tool names alongside its
-    # mcp_<server>_<tool> spelling. Prefer them: a server name may itself
-    # contain `_`, which no split of the qualified name can recover.
+    # The Pi adapter sends the real server and tool names alongside the
+    # qualified name. Prefer them: either name may contain `__`, so a split of
+    # the qualified name can cut in the wrong place.
     _HOOK_MCP_SERVER="$context_server"
     _HOOK_MCP_TOOL_NAME="$context_tool"
-  elif [[ "$tool_name" == mcp_[!_]*_?* ]] && [ "$(_hook_agent_name)" = "gemini" ]; then
-    # Older Gemini payloads without mcp_context: split on the first `_`, as
-    # Gemini's own parseMcpToolName does. Gated on the detected runtime
-    # because elsewhere that spelling is just a tool name.
-    remainder="${tool_name#mcp_}"
-    _HOOK_MCP_SERVER="${remainder%%_*}"
-    _HOOK_MCP_TOOL_NAME="${remainder#*_}"
   else
     case "$tool_name" in
       mcp__*__*)
@@ -3309,8 +3288,8 @@ _hook_parse_mcp() {
   [ -z "$_HOOK_MCP_TOOL_NAME" ] && exit 0
 
   _HOOK_MCP_TOOL="$tool_name"
-  # The server name names a state file. Gemini documents it as arbitrary
-  # user-controlled text, so a `/` must not reach the path.
+  # The server name names a state file, and the user chooses it, so a `/` must
+  # not reach the path.
   _HOOK_MCP_FAIL_FILE="$_HOOK_STATE_DIR/mcp-failures-${_HOOK_MCP_SERVER//\//_}"
 }
 
@@ -3677,7 +3656,7 @@ _hook_hm_tool_status() {
 # (which post-bash does not handle) and reports no status on success. Not
 # when it marks the call interrupted or reinterpreted a non-zero exit as
 # success (`returnCodeInterpretation`, given for commands such as grep whose
-# status 1 means "no match"). Other hosts without a status (Codex, Gemini, a
+# status 1 means "no match"). Other hosts without a status (Codex, a
 # Muse call cancelled before its envelope) read as unknown. For decisions a
 # failed command must never trigger.
 _hook_tool_status_known() {
@@ -3886,7 +3865,7 @@ _hook_agent_name() {
   local _agent_name_key='' _agent_name_var _agent_name_value
   # Length-prefixed so no two sets of values can spell the same key.
   for _agent_name_var in AGENTGUARD_NAME CODEX_THREAD_ID CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
-    GEMINI_PROJECT_DIR GROK_SESSION_ID CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
+    GROK_SESSION_ID CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     MUSE_SESSION_ID AI_AGENT AGENT AGENTGUARD_SESSION_ID AGENTGUARD_PROCESS_DETECT; do
     _agent_name_value="${!_agent_name_var-}"
     _agent_name_key+="${#_agent_name_value}:$_agent_name_value"
@@ -3942,7 +3921,7 @@ _hook_extension_present() {
 
 # Sources the `<hook>-<agent>` extension for the detected agent name.
 # Auto-discovers by appending the agent name to the hook's own filename
-# (e.g., agent-hook-pre-bash-gemini), so any agent identity can have one.
+# (e.g., agent-hook-pre-bash-grok), so any agent identity can have one.
 _hook_source_agent() {
   local agent_file _source_agent_name
   _hook_agent_name _source_agent_name
@@ -4068,7 +4047,8 @@ _hook_strict_output_agent() {
 }
 
 # Emits one JSON response and exits. Must be the last call in every hook.
-# Emits legacy "context" for Claude plus Gemini-compatible additionalContext.
+# Emits legacy "context" for Claude plus the additionalContext that other hosts
+# and the OpenCode adapter read.
 # Strict agents (Codex, Muse) use per-event hookSpecificOutput schemas with
 # no legacy fields. Only Codex requests suppressOutput; Muse managed hooks
 # emit additionalContext alone, and Muse has no documented suppressOutput

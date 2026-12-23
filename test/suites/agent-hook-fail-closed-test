@@ -60,7 +60,7 @@ _fc_search_payload='{"tool_name":"Grep","tool_input":{"pattern":"x"}}'
 echo ""
 echo "=== guard hooks: a main-shell crash blocks on every runtime ==="
 
-for _fc_agent in claude codex gemini grok muse; do
+for _fc_agent in claude codex grok muse; do
   _fc_install
   for _fc_hook in agent-hook-pre-bash agent-hook-pre-edit agent-hook-pre-mcp agent-hook-pre-search; do
     printf '%s\n' 'echo "$agentguard_fail_closed_unset_variable"' \

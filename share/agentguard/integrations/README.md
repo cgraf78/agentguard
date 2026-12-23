@@ -23,7 +23,6 @@ different configuration-management strategies.
 | Shared JSON/TOML lifecycle | `_shared/reconcile-hooks.jq` | Provider-generation reconciliation filter |
 | Claude Code | `claude/hooks.json` | Hook-only JSON settings fragment |
 | Codex | `codex/hooks.toml` | Hook activation and hook-only TOML fragment |
-| Gemini CLI | `gemini/hooks.json` | Hook-only JSON settings fragment |
 | Grok | `grok/hooks.json` | Hook-only JSON settings fragment |
 | Muse | `muse/hooks.json` | Supported hook-only JSON settings fragment |
 | OpenCode | `opencode/agentguard.js` | Native plugin adapter |
@@ -149,8 +148,8 @@ network failure must not silently remove security hooks from an otherwise valid
 installation.
 
 AgentGuard publishes assets but does not mutate `~/.claude`, `~/.codex`,
-`~/.gemini`, `~/.grok`, `~/.config/muse`, or `~/.config/opencode`. Consumers
-retain control over activation, merge ordering, ownership markers, and
+`~/.grok`, `~/.config/muse`, or `~/.config/opencode`. Consumers retain
+control over activation, merge ordering, ownership markers, and
 rollback behavior.
 
 ## Compatibility Tests
