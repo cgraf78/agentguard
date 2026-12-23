@@ -444,6 +444,28 @@ if [ "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" = 3 ] && [ -x /u
     'cannot tell' "$(cat "$TEST_TMPDIR/start-error")"
 fi
 
+# Codex gives its SessionEnd hook 3 seconds. The hook waits about 2 seconds for
+# its input, so a busy machine gets three tries to start it in the rest.
+mkfifo "$TEST_TMPDIR/start-silent"
+exec 7<>"$TEST_TMPDIR/start-silent"
+_install_hook_fixture "$_start_root" agent-hook-session-end
+for _start_try in 1 2 3; do
+  _start_took=$(
+    TIMEFORMAT=%R
+    { time _start_pipe agent-hook-session-end <&7; } 2>&1
+    echo "exit $?"
+  )
+  _start_exit=${_start_took##*exit }
+  _start_took=${_start_took%%$'\n'*}
+  _start_took=${_start_took/,/.}
+  [ "${_start_took%%.*}" -ge 3 ] || break
+done
+exec 7<&-
+rm "$TEST_TMPDIR/start-silent"
+_assert_eq "agent-hook-session-end, silent host: ends well" 0 "$_start_exit"
+_assert_eq "agent-hook-session-end, silent host: waits, and ends before Codex stops it" yes \
+  "$(awk -v took="$_start_took" 'BEGIN { print (took >= 1.5 && took < 3) ? "yes" : took " seconds" }')"
+
 # The record says that there was no payload, so such calls can be counted.
 if command -v jq >/dev/null 2>&1; then
   _start_pipe agent-hook-pre-edit AGENTGUARD_TELEMETRY=1 \

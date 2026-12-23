@@ -31,6 +31,16 @@ cp "$root/share/agentguard/integrations/opencode/agentguard.js" "$test_root/agen
 export AGENTGUARD_TELEMETRY=0
 export AGENTGUARD_TELEMETRY_DIR="$test_root/telemetry"
 
+# The same cases can run installed hooks, which mark the caller's pane and ring
+# its bell through these programs.
+unset TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID HERDR_SESSION HERDR_SOCKET_PATH
+mkdir -p "$test_root/hermetic-bin"
+for provider in term-pane-mark term-notify-sound; do
+  printf '#!/bin/sh\nexit 0\n' >"$test_root/hermetic-bin/$provider"
+  chmod +x "$test_root/hermetic-bin/$provider"
+done
+export PATH="$test_root/hermetic-bin:$PATH"
+
 cat >"$test_root/hook-fixture.mjs" <<'HOOK_FIXTURE'
 #!/usr/bin/env node
 
