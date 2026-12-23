@@ -841,9 +841,8 @@ _hook_watch_text_detaches() {
 # whose words are in _HOOK_WATCH_WORDS. Stores the index of the command word
 # (or of the subcommand) in _HOOK_WATCH_START. Only the fragment's command
 # word counts, so `echo git pr-watch --wait` is not a launch: the classifier
-# resolves it behind its usual wrappers (env, nohup, timeout, sudo), and this
-# also skips the wrappers it keeps as the command word (setsid, stdbuf,
-# caffeinate) and accepts an interpreter running the command's script
+# resolves it behind its usual wrappers (env, nohup, setsid, timeout, sudo),
+# and this also accepts an interpreter running the command's script
 # (`bash /path/git-pr-watch`).
 _hook_watch_command_start() {
   local fragment="$1" command="$2" sub="${3:-}" k n word
@@ -853,59 +852,23 @@ _hook_watch_command_start() {
     return 0
   fi
   _fragment_command_index "$fragment" k || return 1
-  while [ "$k" -lt "$n" ]; do
-    _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
-    case "${word##*/}" in
-      setsid | nohup)
-        k=$((k + 1))
-        while [ "$k" -lt "$n" ]; do
-          _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
-          case "$word" in
-            -*) k=$((k + 1)) ;;
-            *) break ;;
-          esac
-        done
-        ;;
-      caffeinate)
-        k=$((k + 1))
-        while [ "$k" -lt "$n" ]; do
-          _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
-          case "$word" in
-            -w | -t) k=$((k + 2)) ;;
-            -*) k=$((k + 1)) ;;
-            *) break ;;
-          esac
-        done
-        ;;
-      bash | sh | zsh | dash)
-        # An explicit interpreter running the command's script. A `-c`
-        # payload is a nested command the classifier already splits out.
-        k=$((k + 1))
-        while [ "$k" -lt "$n" ]; do
-          _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
-          case "$word" in
-            -c | -*c*) return 1 ;;
-            -o | +o) k=$((k + 2)) ;;
-            -* | +*) k=$((k + 1)) ;;
-            *) break ;;
-          esac
-        done
-        break
-        ;;
-      stdbuf)
-        k=$((k + 1))
-        while [ "$k" -lt "$n" ]; do
-          _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
-          case "$word" in
-            -i | -o | -e) k=$((k + 2)) ;;
-            -*) k=$((k + 1)) ;;
-            *) break ;;
-          esac
-        done
-        ;;
-      *) break ;;
-    esac
-  done
+  _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
+  case "${word##*/}" in
+    bash | sh | zsh | dash)
+      # An explicit interpreter running the command's script. A `-c`
+      # payload is a nested command the classifier already splits out.
+      k=$((k + 1))
+      while [ "$k" -lt "$n" ]; do
+        _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
+        case "$word" in
+          -c | -*c*) return 1 ;;
+          -o | +o) k=$((k + 2)) ;;
+          -* | +*) k=$((k + 1)) ;;
+          *) break ;;
+        esac
+      done
+      ;;
+  esac
   [ "$k" -lt "$n" ] || return 1
   _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
   word="${word##*/}"

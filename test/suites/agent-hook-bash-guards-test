@@ -80,7 +80,14 @@ for _wrapped in 'command -p git reset --hard' 'command -p -- git reset --hard' '
   'exec -a x git reset --hard' 'exec -c git reset --hard' 'exec -cl -a x git reset --hard' \
   'true; command -p git reset --hard' 'time -p git reset --hard' 'command -p env A=1 git reset --hard' 'command -p sudo git reset --hard' \
   'noglob git reset --hard' 'nocorrect git reset --hard' 'true; nocorrect git reset --hard' 'noglob rm -rf /' \
-  'builtin command git reset --hard' 'coproc git reset --hard' 'eval git reset --hard' 'env git reset --hard'; do
+  'builtin command git reset --hard' 'coproc git reset --hard' 'eval git reset --hard' 'env git reset --hard' \
+  'nohup -- git reset --hard' 'ionice git reset --hard' 'ionice -c3 git reset --hard' 'ionice -c 2 -n 7 git reset --hard' 'ionice -tc 3 git reset --hard' \
+  'ionice --class idle git reset --hard' 'ionice --classd 7 git reset --hard' 'ionice --class=3 -- git reset --hard' \
+  '/usr/bin/ionice -c3 nice -n 19 git reset --hard' 'nice ionice -c3 git reset --hard' \
+  'setsid git reset --hard' 'setsid -f -w git reset --hard' 'setsid --fork git reset --hard' 'setsid sudo git reset --hard' \
+  'stdbuf -oL git reset --hard' 'stdbuf -o L -e 0 git reset --hard' 'stdbuf --output L git reset --hard' \
+  'stdbuf --output=L git reset --hard' 'caffeinate -i git reset --hard' 'caffeinate -it 600 git reset --hard' \
+  'caffeinate -t600 git reset --hard' "setsid bash -c 'git reset --hard'" "ionice -c3 env -S 'git reset --hard'"; do
   _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
   _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
 done
@@ -96,7 +103,9 @@ for _git_option in '-C /tmp' '-c a.b=c' '--git-dir /tmp/x' '--work-tree /tmp' '-
 done
 # These look a command up, redirect, or run something else.
 for _wrapped in 'command -v git reset --hard' 'command -V git' 'command -v vim' 'command -pv vim' \
-  'command git status' 'command -p git status' 'time -p git status' 'exec -a git printf reset --hard' 'exec 3>&1' 'exec -a x git status'; do
+  'command git status' 'command -p git status' 'time -p git status' 'exec -a git printf reset --hard' 'exec 3>&1' 'exec -a x git status' \
+  'ionice -c3 git status' 'ionice -c3 -p 123' 'ionice' 'ionice -c' 'setsid git status' 'setsid -f printf git reset --hard' \
+  'stdbuf -oL git log' 'stdbuf -o' 'caffeinate -w 123' 'caffeinate'; do
   _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
   _assert_eq "$_wrapped: allowed" "0" "$HOOK_EXIT"
 done
