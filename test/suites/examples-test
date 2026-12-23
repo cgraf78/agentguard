@@ -61,7 +61,9 @@ else
   _fail "examples: reconciliation is idempotent"
 fi
 
+# Installed as the README says: the extension beside the public link.
 hook_self="$example_dir/agent-hook-pre-bash"
+ln -s "$root/bin/agent-hook-pre-bash" "$hook_self"
 ln -s "$extension" "$hook_self-work"
 hook_input='{"tool_input":{"command":"example-deploy --production"}}'
 hook_stdout="$example_dir/hook.out"
@@ -69,13 +71,12 @@ hook_stderr="$example_dir/hook.err"
 
 set +e
 printf '%s' "$hook_input" | env \
-  AGENTGUARD_HOOK_SELF="$hook_self" \
   AGENTGUARD_HIVE_MEMORY_HOOKS=0 \
   AGENTGUARD_PROCESS_DETECT=0 \
   AGENTGUARD_NAME=example \
   AGENTGUARD_SESSION_ID=example-session \
   XDG_RUNTIME_DIR="$example_dir" \
-  "$root/bin/agent-hook-pre-bash" >"$hook_stdout" 2>"$hook_stderr"
+  "$hook_self" >"$hook_stdout" 2>"$hook_stderr"
 hook_status=$?
 set -e
 _assert_exit "examples: extension blocks an unapproved synthetic deployment" 2 "$hook_status"
@@ -84,14 +85,13 @@ _assert_contains "examples: extension emits its actionable reason" \
 
 set +e
 printf '%s' "$hook_input" | env \
-  AGENTGUARD_HOOK_SELF="$hook_self" \
   AGENTGUARD_HIVE_MEMORY_HOOKS=0 \
   AGENTGUARD_PROCESS_DETECT=0 \
   AGENTGUARD_NAME=example \
   AGENTGUARD_SESSION_ID=example-session-approved \
   EXAMPLE_CHANGE_TICKET=EXAMPLE-42 \
   XDG_RUNTIME_DIR="$example_dir" \
-  "$root/bin/agent-hook-pre-bash" >"$hook_stdout" 2>"$hook_stderr"
+  "$hook_self" >"$hook_stdout" 2>"$hook_stderr"
 hook_status=$?
 set -e
 _assert_exit "examples: extension allows the explicitly approved command" 0 "$hook_status"

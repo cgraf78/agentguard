@@ -4,10 +4,10 @@ hook bin/agent-hook-permission-request
 hook bin/agent-hook-post-bash
 hook bin/agent-hook-post-edit
 hook bin/agent-hook-post-mcp
-secure-hook bin/agent-hook-pre-bash
-hook bin/agent-hook-pre-edit
-hook bin/agent-hook-pre-mcp
-hook bin/agent-hook-pre-search
+secure-guard bin/agent-hook-pre-bash
+guard bin/agent-hook-pre-edit
+guard bin/agent-hook-pre-mcp
+guard bin/agent-hook-pre-search
 hook bin/agent-hook-prompt-submit
 hook bin/agent-hook-session-end
 hook bin/agent-hook-session-start

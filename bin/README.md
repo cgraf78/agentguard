@@ -5,6 +5,10 @@ their configured lifecycle hooks. Keep these scripts small: they should parse
 the hook payload, select the right shared library function, and exit with the
 status the host agent expects.
 
+The guards (`agent-hook-pre-*`) go further: their files only start
+`lib/agentguard/guard-<name>.sh` and should almost never change (see
+`AGENTS.md` and `support/live-copy`).
+
 Shared policy belongs in `lib/agentguard/`. When adding a hook command, also add
 or extend a focused suite under `test/suites/` so the host-facing payload and
 exit-code contract are protected.

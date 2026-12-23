@@ -110,7 +110,7 @@ if (behavior.echoCommand) {
 }
 if (behavior.stderr) process.stderr.write(behavior.stderr);
 if (stdout) process.stdout.write(stdout);
-process.exit(behavior.exit ?? 0);
+process.exit(behavior.exit ?? (process.env.AGENTGUARD_CONFIRM_ALLOW ? 10 : 0));
 HOOK_FIXTURE
 chmod +x "$test_root/hook-fixture.mjs"
 
@@ -643,7 +643,8 @@ await check("does not run inherited shell startup code before a hook", async () 
     "#!/usr/bin/env bash\n" +
       "cat >/dev/null\n" +
       "if declare -F agentguard_test >/dev/null; then agentguard_test; fi\n" +
-      "printf '{}\\n'\n",
+      "printf '{}\\n'\n" +
+      "exit 10\n",
     { mode: 0o755 },
   );
   let hooks;
@@ -1256,7 +1257,7 @@ await check("fails closed on malformed successful protected output", async () =>
   }
 });
 
-await check("treats a missing executable as advisory", async () => {
+await check("refuses a call whose guard is missing", async () => {
   clearLog();
   const hookPath = path.join(home, ".local/bin/agent-hook-pre-bash");
   const savedConsoleError = console.error;
@@ -1278,14 +1279,17 @@ await check("treats a missing executable as advisory", async () => {
   syncBuiltinESMExports();
   try {
     hooks = await plugin();
-    await hooks["tool.execute.before"](
-      { tool: "bash", sessionID: "missing", callID: "missing-call" },
-      { args: { command: "safe" } },
+    const output = { args: { command: "safe" } };
+    await assert.rejects(
+      hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "missing", callID: "missing-call" },
+        output,
+      ),
+      /^Error: AgentGuard could not start, so this call was refused\. Reinstall or update AgentGuard from your own terminal\. \(agent-hook-pre-bash not found\)$/,
     );
+    assert.equal(output.decision, "deny");
     assert.deepEqual(logs(), []);
-    assert.deepEqual(errors, [
-      "[opencode-agentguard] agent-hook-pre-bash unavailable; skipping",
-    ]);
+    assert.deepEqual(errors, []);
     assert.deepEqual(
       probed.filter((file) => path.basename(file) === "agent-hook-pre-bash").map(path.dirname),
       [
@@ -1312,6 +1316,110 @@ await check("treats a missing executable as advisory", async () => {
   }
 });
 
+await check("refuses a call whose guard does not start, for every runtime name", async () => {
+  const hint = path.join(home, ".config/agentguard/repair-hint");
+  const guards = {
+    "agent-hook-pre-bash": ["bash", { command: "safe" }],
+    "agent-hook-pre-edit": ["write", { filePath: path.join(root, "file"), content: "x" }],
+    "agent-hook-pre-mcp": ["test_tool", {}],
+  };
+  const broken = {
+    "a missing program": (hook) => fs.rmSync(hook),
+    "a broken link": (hook) => {
+      fs.rmSync(hook);
+      fs.symlinkSync(path.join(root, "nowhere"), hook);
+    },
+    "a file that is not executable": (hook) => fs.chmodSync(hook, 0o644),
+    "a missing interpreter": (hook) => fs.writeFileSync(hook, "#!/nonexistent/interpreter\n"),
+    "a killed guard": (hook) => fs.writeFileSync(hook, "#!/bin/sh\ncat >/dev/null\nkill -9 $$\n"),
+    "exit 1": (hook) => fs.writeFileSync(hook, "#!/bin/sh\ncat >/dev/null\nexit 1\n"),
+    "exit 127 with a response": (hook) =>
+      fs.writeFileSync(hook, "#!/bin/sh\ncat >/dev/null\necho '{}'\nexit 127\n"),
+    "an empty file": (hook) => fs.writeFileSync(hook, ""),
+    "a file that was cut short": (hook) =>
+      fs.writeFileSync(hook, "#!/bin/sh\ncat >/dev/null\n"),
+  };
+  const savedPath = process.env.PATH;
+  const savedName = process.env.AGENTGUARD_OPENCODE_NAME;
+  const savedAccess = fs.promises.access;
+  fs.mkdirSync(path.dirname(hint), { recursive: true });
+  fs.writeFileSync(hint, "Run the\u001b repair command.\nsecond line\n");
+  // Only the fixture's hooks may be found, not ones installed on this machine.
+  fs.promises.access = async (file, mode) => {
+    if (!file.startsWith(root)) throw new Error("not in this test");
+    return savedAccess(file, mode);
+  };
+  syncBuiltinESMExports();
+  try {
+    // A compatible runtime can use the same adapter under its own name.
+    for (const name of [undefined, "compatible-runtime"]) {
+      if (name) process.env.AGENTGUARD_OPENCODE_NAME = name;
+      else delete process.env.AGENTGUARD_OPENCODE_NAME;
+      for (const [hook, [tool, args]] of Object.entries(guards)) {
+        const file = path.join(home, ".local/bin", hook);
+        for (const [what, damage] of Object.entries(broken)) {
+          const hooks = await plugin({ mcp: { test: { type: "local" } } });
+          fs.renameSync(file, `${file}.saved`);
+          fs.copyFileSync(`${file}.saved`, file);
+          fs.chmodSync(file, 0o755);
+          damage(file);
+          try {
+            await assert.rejects(
+              hooks["tool.execute.before"](
+                { tool, sessionID: "broken", callID: `${name}-${hook}-${what}` },
+                { args },
+              ),
+              /^Error: AgentGuard could not start, so this call was refused\. Run the repair command\. \([^\n]+\)$/,
+              `${name ?? "opencode"} ${hook}: ${what}`,
+            );
+          } finally {
+            fs.rmSync(file, { force: true });
+            fs.renameSync(`${file}.saved`, file);
+            await hooks.dispose();
+          }
+        }
+      }
+    }
+  } finally {
+    fs.promises.access = savedAccess;
+    syncBuiltinESMExports();
+    process.env.PATH = savedPath;
+    if (savedName === undefined) delete process.env.AGENTGUARD_OPENCODE_NAME;
+    else process.env.AGENTGUARD_OPENCODE_NAME = savedName;
+    fs.rmSync(hint);
+  }
+});
+
+await check("only logs a missing hook that is no guard", async () => {
+  const hook = path.join(home, ".local/bin/agent-hook-post-bash");
+  const savedConsoleError = console.error;
+  const savedAccess = fs.promises.access;
+  const errors = [];
+  let hooks;
+  fs.renameSync(hook, `${hook}.missing`);
+  console.error = (...args) => errors.push(args.join(" "));
+  fs.promises.access = async (file, mode) => {
+    if (!file.startsWith(root)) throw new Error("not in this test");
+    return savedAccess(file, mode);
+  };
+  syncBuiltinESMExports();
+  try {
+    hooks = await plugin();
+    const call = { tool: "bash", sessionID: "no-post", callID: "no-post-call" };
+    await hooks["tool.execute.before"](call, { args: { command: "safe" } });
+    await hooks["tool.execute.after"](call, { output: "done", metadata: { exit: 0 } });
+    assert.deepEqual(errors, [
+      "[opencode-agentguard] agent-hook-post-bash unavailable; skipping",
+    ]);
+  } finally {
+    fs.promises.access = savedAccess;
+    syncBuiltinESMExports();
+    console.error = savedConsoleError;
+    fs.renameSync(`${hook}.missing`, hook);
+    await hooks?.dispose();
+  }
+});
+
 await check("gives hooks the usual install directories on a minimal PATH", async () => {
   const guard = path.join(home, ".local/bin/agent-hook-pre-bash");
   const seen = path.join(root, "hook-path");
@@ -1326,7 +1434,7 @@ await check("gives hooks the usual install directories on a minimal PATH", async
   ];
   let hooks;
   fs.renameSync(guard, `${guard}.saved`);
-  fs.writeFileSync(guard, `#!/bin/sh\nwhile read -r _; do :; done\nprintf '%s' "$PATH" >'${seen}'\nprintf '{}'\n`, {
+  fs.writeFileSync(guard, `#!/bin/sh\nwhile read -r _; do :; done\nprintf '%s' "$PATH" >'${seen}'\nprintf '{}'\nexit 10\n`, {
     mode: 0o755,
   });
   try {

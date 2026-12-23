@@ -87,7 +87,7 @@
       {
         "hooks": [
           {
-            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-bash",
+            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID=\"${PPID:-}\" agent-hook-pre-bash && false || case $? in 10) exit 0;; 2) exit 2;; *) { printf 'AgentGuard could not start, so this call was refused. '; { [ -f \"${HOME:-}/.config/agentguard/repair-hint\" ] && head -c 300 \"${HOME:-}/.config/agentguard/repair-hint\" | head -n 1 | tr -d '[:cntrl:]' | LC_ALL=C grep .; } || echo 'Reinstall or update AgentGuard from your own terminal.'; } >&2; exit 2;; esac",
             "timeout": 600000,
             "type": "command"
           }
@@ -97,7 +97,7 @@
       {
         "hooks": [
           {
-            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-edit",
+            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID=\"${PPID:-}\" agent-hook-pre-edit && false || case $? in 10) exit 0;; 2) exit 2;; *) { printf 'AgentGuard could not start, so this call was refused. '; { [ -f \"${HOME:-}/.config/agentguard/repair-hint\" ] && head -c 300 \"${HOME:-}/.config/agentguard/repair-hint\" | head -n 1 | tr -d '[:cntrl:]' | LC_ALL=C grep .; } || echo 'Reinstall or update AgentGuard from your own terminal.'; } >&2; exit 2;; esac",
             "timeout": 10000,
             "type": "command"
           }
@@ -107,7 +107,7 @@
       {
         "hooks": [
           {
-            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-mcp",
+            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID=\"${PPID:-}\" agent-hook-pre-mcp && false || case $? in 10) exit 0;; 2) exit 2;; *) { printf 'AgentGuard could not start, so this call was refused. '; { [ -f \"${HOME:-}/.config/agentguard/repair-hint\" ] && head -c 300 \"${HOME:-}/.config/agentguard/repair-hint\" | head -n 1 | tr -d '[:cntrl:]' | LC_ALL=C grep .; } || echo 'Reinstall or update AgentGuard from your own terminal.'; } >&2; exit 2;; esac",
             "timeout": 10000,
             "type": "command"
           }

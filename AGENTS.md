@@ -12,6 +12,12 @@ protocol). AgentGuard never mutates an agent's configuration.
 - `bin/agent-hook-*` are thin host-facing entry points: parse payload,
   call library policy, exit with the status the host expects. Every
   tracked `bin/*` needs `man/man1/<name>.1` (`test/suites/manpage-test`).
+- `bin/agent-hook-pre-*` (the guards) only start
+  `lib/agentguard/guard-<name>.sh`. They run from the checkout while an
+  update rewrites it, so change them, and the templates they are generated
+  from, only when you must: such an update can refuse a call that starts at
+  that moment. Policy goes in `guard-<name>.sh`, which runs from the copy that
+  `support/live-copy` publishes.
 - `lib/agentguard/` owns reusable policy: `hook-helpers.sh` is the
   hook-runtime API, `agentguard.sh` the detection API for non-hook
   callers, `detect.sh` internal. Consumers use
@@ -19,9 +25,10 @@ protocol). AgentGuard never mutates an agent's configuration.
 - `share/agentguard/integrations/` holds policy-free native fragments
   (event names, matchers, timeouts, identity, hook commands), each with
   a `README.md`. Change a fragment and `integration-assets-test` together.
-- Secure launcher and resolver text is generated from
-  `support/secure-launcher.sh.template` and
-  `support/script-resolver.sh.template` into the launchers listed in
+- Secure launcher, resolver, and guard start text is generated from
+  `support/secure-launcher.sh.template`,
+  `support/script-resolver.sh.template`, and
+  `support/guard-start.sh.template` into the launchers listed in
   `support/launcher-bootstrap.manifest`. After template or manifest
   edits, run `support/sync-hook-bootstrap`; the test runner's `--check`
   rejects stale copies.
@@ -35,6 +42,9 @@ protocol). AgentGuard never mutates an agent's configuration.
   Bash interpreter. Explicit `bash script-path` is outside that
   boundary. See README for the loader-environment contract, whose
   wording `manpage-test` pins.
+- A guard that cannot start refuses the call: every registered
+  `agent-hook-pre-*` command turns each status but 10 (allow, confirmed) and 2
+  into 2. No other hook may do that. Never start a guard twice for one call.
 - Integration assets exclude permissions, models, MCP servers, UI
   settings, and machine policy; a hook may answer permission prompts
   only behind an opt-in knob.

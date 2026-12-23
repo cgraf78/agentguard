@@ -92,6 +92,24 @@ _HOOK_ERROR_TAIL=''
 _HOOK_STDERR_TAIL_FIRST=false
 _HOOK_ERROR_TAIL_FIRST=false
 
+# The agent process that runs this hook: the last-resort session key and the
+# owner of pane marks. That is this shell's parent, except for a guard, whose
+# registered command keeps a shell in between to refuse the call when the guard
+# cannot start. That shell names its own parent in AGENTGUARD_HOST_PID. Taken
+# once and dropped, so an agent that a hook starts cannot inherit it.
+_HOOK_HOST_PID=$PPID
+case "${AGENTGUARD_HOST_PID:-}" in
+  '' | *[!0-9]*) ;;
+  *) _HOOK_HOST_PID=$AGENTGUARD_HOST_PID ;;
+esac
+unset AGENTGUARD_HOST_PID
+
+# Set by the registered guard commands: end an allowed call with status 10
+# instead of 0. Bash ends an empty or cut-short script with 0, so to them 0
+# means that no guard reached a verdict. Other callers keep the plain 0.
+_HOOK_CONFIRM_ALLOW=${AGENTGUARD_CONFIRM_ALLOW:-}
+unset AGENTGUARD_CONFIRM_ALLOW
+
 # --- Fail-closed exit handling ---
 #
 # Hosts block a tool call only when a PreToolUse hook exits 2 (OpenCode's
@@ -113,7 +131,7 @@ _HOOK_ERROR_TAIL_FIRST=false
 _hook_bash_error_is_internal() {
   case "$1" in
     *"unbound variable" | *"bad array subscript" | *"bad substitution" | \
-      *"syntax error"* | *"invalid arithmetic operator"* | *"division by 0"* | \
+      *"syntax error"* | "unexpected EOF while looking for matching"* | *"invalid arithmetic operator"* | *"division by 0"* | \
       *"value too great for base"* | *"integer expression expected" | \
       *"unary operator expected" | *"binary operator expected" | \
       *"too many arguments" | *"not a valid identifier" | \
@@ -124,6 +142,10 @@ _hook_bash_error_is_internal() {
     # A missing private helper means a broken or partial install; external
     # tools never use the leading underscore.
     _*": command not found")
+      return 0
+      ;;
+    # So does a missing file of our own library.
+    */lib/agentguard/*.sh": No such file or directory")
       return 0
       ;;
   esac
@@ -137,13 +159,21 @@ _hook_stderr_line_is_internal_error() {
   _hook_bash_error_is_internal "${BASH_REMATCH[2]}" || return 1
   base="${source##*/}"
   [ -n "$base" ] || return 1
-  # Match by basename: Bash names a sourced file by the path it was sourced
-  # through (`bin/../lib/...`). The hook itself and its library modules count;
+  # Bash names a sourced file by the path it was sourced through
+  # (`bin/../lib/...`). The hook itself and its library modules count;
   # `<hook>-<agent>` and `<hook>-work` extensions do not, even when one sits
   # in the same directory as the hook.
   [ "$base" = "${_HOOK_SELF##*/}" ] && return 0
-  case "$base" in
-    *.sh) [ -e "${_AGENTGUARD_LIB_DIR:-/nonexistent}/$base" ] && return 0 ;;
+  # An extension that does not parse is a policy that was not applied. Its other
+  # errors stay its own business.
+  case "$base:${BASH_REMATCH[2]}" in
+    "${_HOOK_SELF##*/}"-*:"syntax error near unexpected token"* | \
+      "${_HOOK_SELF##*/}"-*:"syntax error: unexpected end of file"* | \
+      "${_HOOK_SELF##*/}"-*:"unexpected EOF while looking for matching"*) return 0 ;;
+  esac
+  # By directory, not by looking for the file: it may be what went missing.
+  case "$source" in
+    */lib/agentguard/*.sh) return 0 ;;
   esac
   return 1
 }
@@ -280,6 +310,9 @@ _hook_exit() {
   # never have loaded.
   if declare -F _hook_load_record >/dev/null && _agentguard_telemetry_enabled 2>/dev/null; then
     (_hook_load_record && _hook_telemetry_exit "$status") 2>/dev/null || :
+  fi
+  if [ "$status" = 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -n "$_HOOK_CONFIRM_ALLOW" ]; then
+    exit 10
   fi
   exit "$status"
 }
@@ -543,7 +576,7 @@ _hook_resolve_codex_key() {
     # parent if argv inspection cannot see a `codex` binary. This keeps tests,
     # packaged launchers, and future process names stable without forcing every
     # hook runner to expose a Codex-specific session variable.
-    _HOOK_CODEX_KEY="codex-$PPID"
+    _HOOK_CODEX_KEY="codex-$_HOOK_HOST_PID"
   else
     return 1
   fi
@@ -828,14 +861,14 @@ _hook_refresh_state_dir() {
     ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       grok-*) session_key="$ancestor" ;;
-      *) session_key="grok-$PPID" ;;
+      *) session_key="grok-$_HOOK_HOST_PID" ;;
     esac
   elif [ -z "$session_key" ] && [ -n "${GEMINI_PROJECT_DIR:-}" ]; then
     _hook_resolve_ancestor_key 2>/dev/null || true
     ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       gemini-*) session_key="$ancestor" ;;
-      *) session_key="gemini-$PPID" ;;
+      *) session_key="gemini-$_HOOK_HOST_PID" ;;
     esac
   fi
 
@@ -1384,9 +1417,9 @@ _hook_turn_aborted() {
 _hook_attention_notify() {
   _hook_hm_backend && return 1
   local status=0
-  term-notify-sound --owner "$PPID" --kind "$1" >/dev/null 2>&1 || status=$?
+  term-notify-sound --owner "$_HOOK_HOST_PID" --kind "$1" >/dev/null 2>&1 || status=$?
   [ "$status" = 64 ] || return "$status"
-  term-notify-sound --owner "$PPID" >/dev/null 2>&1 || true
+  term-notify-sound --owner "$_HOOK_HOST_PID" >/dev/null 2>&1 || true
   return 1
 }
 
@@ -1497,7 +1530,7 @@ _hook_attention_clear() {
   fi
   rm -f -- "$flag" 2>/dev/null || true
   command -v term-pane-mark >/dev/null 2>&1 || return 0
-  term-pane-mark clear pending --if "$1" --owner "$PPID" >/dev/null 2>&1 || true
+  term-pane-mark clear pending --if "$1" --owner "$_HOOK_HOST_PID" >/dev/null 2>&1 || true
 }
 
 # Claude's permission_prompt Notification names no agent_id, a subagent's
@@ -1964,7 +1997,7 @@ _hook_team_busy() {
   state_dir="$_HOOK_STATE_DIR"
   session_key="$_HOOK_SESSION_KEY"
   if [ "$agent_name" = muse ]; then
-    owner_map="$(_hook_team_parent_state_dir "muse-owner.$PPID")/session" || return 1
+    owner_map="$(_hook_team_parent_state_dir "muse-owner.$_HOOK_HOST_PID")/session" || return 1
     if [ "$actor" = child ]; then
       parent_file="$_HOOK_STATE_DIR/muse-parent-session"
       if [ ! -f "$parent_file" ] && [ "$action" = set ] &&
@@ -2027,7 +2060,7 @@ _hook_team_busy() {
   payload="${_HOOK_INPUT:-}"
   [ -n "$payload" ] || payload='{}'
   printf '%s' "$payload" | python3 "$_HOOK_BIN_DIR/../lib/agentguard/busy-team.py" \
-    "$state_dir" "$session_key" "$PPID" "$agent_name" "$actor" "$action" \
+    "$state_dir" "$session_key" "$_HOOK_HOST_PID" "$agent_name" "$actor" "$action" \
     ${root_key:+"$root_key"} >/dev/null 2>&1 && {
       if [ "$agent_name" = muse ] && [ "$actor" = root ]; then
         if [ "$action" = set ]; then
@@ -2156,7 +2189,7 @@ _hook_pane_busy() {
     return 0
   fi
   if [ "$team_status" = 1 ] && command -v term-pane-mark >/dev/null 2>&1; then
-    mark_args=("$mark_action" busy --owner "$PPID")
+    mark_args=("$mark_action" busy --owner "$_HOOK_HOST_PID")
     [ -z "$token" ] || mark_args+=(--token "$token")
     term-pane-mark "${mark_args[@]}" >/dev/null 2>&1 || mark_status=$?
     # Providers update independently. An older marker rejects unknown flags
@@ -2169,7 +2202,7 @@ _hook_pane_busy() {
         return 0
       fi
       mark_status=0
-      term-pane-mark "$mark_action" busy --owner "$PPID" >/dev/null 2>&1 || mark_status=$?
+      term-pane-mark "$mark_action" busy --owner "$_HOOK_HOST_PID" >/dev/null 2>&1 || mark_status=$?
     fi
   elif [ "$team_status" = 1 ]; then
     # There is nothing to render, but a new Claude child still needs the
@@ -3794,6 +3827,41 @@ _hook_agent_name() {
 
 # --- Delegation ---
 
+# Store how the user repairs this installation in the variable named by $1:
+# the line their configuration manager wrote, or a generic text. The launchers,
+# the registered commands, and the OpenCode adapter read the same file.
+_hook_repair_hint() {
+  local _repair_hint='' _repair_file="${HOME:-}/.config/agentguard/repair-hint"
+  if [ -f "$_repair_file" ]; then
+    { IFS= read -r -n 300 _repair_hint <"$_repair_file"; } 2>/dev/null || :
+    _repair_hint=${_repair_hint//[[:cntrl:]]/}
+  fi
+  printf -v "$1" '%s' "${_repair_hint:-Reinstall or update AgentGuard from your own terminal.}"
+}
+
+# Succeed when extension file $1 should be sourced. No file means no such
+# extension. In a guard, one that is there but empty or unreadable blocks the call:
+# its policy would otherwise be lost without a word. Extensions are usually
+# links into a Git checkout, and Git replaces a file by deleting it and writing
+# it again, so give a target that is missing or still empty a moment to appear.
+_hook_extension_present() {
+  local waits=0 hint
+  if [ -z "$_HOOK_FAIL_CLOSED" ]; then
+    [ -f "$1" ]
+    return
+  fi
+  while [ ! -s "$1" ]; do
+    [ -e "$1" ] || [ -L "$1" ] || return 1
+    [ "$waits" -lt 20 ] || break
+    waits=$((waits + 1))
+    sleep 0.05
+  done
+  [ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] && return 0
+  _hook_repair_hint hint
+  _hook_block "AgentGuard could not start its extension $1 (broken link, unreadable or empty file), so this call was refused. $hint"
+  return 1
+}
+
 # Sources the `<hook>-<agent>` extension for the detected agent name.
 # Auto-discovers by appending the agent name to the hook's own filename
 # (e.g., agent-hook-pre-bash-gemini), so any agent identity can have one.
@@ -3803,7 +3871,7 @@ _hook_source_agent() {
   agent_file="${_HOOK_SELF:-$0}-$_source_agent_name"
   # "agent" is the fallback name and won't match a real file, so
   # the -f check below handles the no-match case cleanly.
-  if [ -f "$agent_file" ]; then
+  if _hook_extension_present "$agent_file"; then
     _hook_source_extension "$agent_file"
   fi
 }
@@ -3813,7 +3881,7 @@ _hook_source_agent() {
 # lookup works regardless of how the hook was invoked (PATH, absolute, etc).
 _hook_source_work() {
   local work_file="${_HOOK_SELF:-$0}-work"
-  if [ -f "$work_file" ]; then
+  if _hook_extension_present "$work_file"; then
     _hook_source_extension "$work_file"
   fi
 }
@@ -3836,6 +3904,12 @@ _hook_source_extension() {
   set --
   # shellcheck disable=SC1090
   source "$_hook_extension_file" || _hook_extension_status=$?
+  # A guard notices an extension that Bash cannot parse by its error message.
+  # Where that is not captured, such as on Bash 3.2, ask Bash.
+  if [ "$_hook_extension_status" -ne 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -z "$_HOOK_STDERR_FILE" ] &&
+    ! "$BASH" -n "$_hook_extension_file" 2>/dev/null; then
+    _hook_block "AgentGuard cannot read its extension $_hook_extension_file (not valid Bash), so this call was refused."
+  fi
   _hook_phase "$_hook_extension_prev"
   return "$_hook_extension_status"
 }

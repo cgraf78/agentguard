@@ -213,6 +213,10 @@ case "$-" in
         unset _AGENTGUARD_BASH_ENTRY _AGENTGUARD_ENV_CLEAN
         _AGENTGUARD_ENV_CLEAN=agentguard-environment-scrub-v2
         source "$0" "$@"
+        # The entry point always ends this process itself. Coming back means that
+        # its file is missing or incomplete, as while an update rewrites it.
+        printf "%s: AgentGuard could not start (cannot read this file), so this call was refused. Reinstall or update AgentGuard from your own terminal.\n" "${0##*/}" >&2
+        exit 2
       ' "$0" "$_agentguard_saved_stdout_fd" "$_agentguard_stdin_state" \
               "$_agentguard_saved_stdin_fd" "$@"
         )
@@ -294,6 +298,10 @@ case "$-" in
         unset _AGENTGUARD_BASH_ENTRY _AGENTGUARD_ENV_CLEAN
         _AGENTGUARD_BASH_ENTRY=agentguard-modern-bash-v2
         source "$0" "$@"
+        # The entry point always ends this process itself. Coming back means that
+        # its file is missing or incomplete, as while an update rewrites it.
+        printf "%s: AgentGuard could not start (cannot read this file), so this call was refused. Reinstall or update AgentGuard from your own terminal.\n" "${0##*/}" >&2
+        exit 2
       ' "$0" "$_agentguard_saved_stdout_fd" "$_agentguard_stdin_state" \
             "$_agentguard_saved_stdin_fd" "$@" </dev/null
         )

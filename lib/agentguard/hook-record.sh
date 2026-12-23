@@ -454,7 +454,7 @@ _hook_telemetry_exit() {
         --arg pwd "$pwd" \
         --arg host "${HOSTNAME:-}" \
         --arg pid "$$" \
-        --arg ppid "$PPID" \
+        --arg ppid "$_HOOK_HOST_PID" \
         --arg status "$status" \
         --arg duration "$duration" \
         --arg input_status "$_HOOK_INPUT_STATUS" \

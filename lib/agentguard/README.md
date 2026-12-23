@@ -287,6 +287,15 @@ _hook_source_extensions
 _hook_finish
 ```
 
+The guards (`agent-hook-pre-*`) are split in two. The file in `bin/` only starts
+the guard; its text is generated and rarely changes. The policy is in
+`lib/agentguard/guard-<name>.sh`, which the launcher sources, so `$0` stays the
+public path. The launcher takes it from the copy that `support/live-copy`
+published in the checkout's Git directory, or from the checkout when there is
+none; a linked worktree always runs its own code. A guard uses `$0` alone as
+`_HOOK_SELF` and ignores an inherited `AGENTGUARD_HOOK_SELF`, which could lead
+the extension lookup astray.
+
 The secure pre-Bash bootstrap is generated into its two entry points from
 `support/secure-launcher.sh.template`; the resolver block is generated into all
 launchers from `support/script-resolver.sh.template`. Run
@@ -298,7 +307,8 @@ The resolver cannot be loaded from `lib/` or a PATH command because it locates
 
 The split between `_HOOK_SELF` and `_HOOK_BIN_DIR` is intentional: `_HOOK_SELF`
 keeps extension discovery adjacent to the invoked symlink in `~/.local/bin`,
-while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries.
+while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries
+(for a guard, to the copy).
 
 Extension scripts are sourced, not executed:
 
@@ -306,6 +316,10 @@ Extension scripts are sourced, not executed:
   `-muse`, or `-opencode`) are selected by appending the detected agent name to
   the hook's filename, so any runtime identity can have its own extension.
 - `-work` files are environment-specific overlays.
+
+A guard refuses the call when an extension is there but cannot be used, such as
+a broken link, an empty file, or one that Bash cannot parse (after waiting up to
+a second for an update to replace it); other hooks skip a broken link.
 
 Neither kind sees a Codex code-mode `exec` call, except one whose program
 mentions `write_stdin`: the shell hooks allow the others before extensions

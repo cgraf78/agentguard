@@ -42,13 +42,14 @@ fixture="$(_tmpdir)"
 mkdir -p "$fixture/bin" "$fixture/lib/agentguard" "$fixture/support"
 cp "$AGENTGUARD_ROOT/support/sync-hook-bootstrap" "$fixture/support/"
 cp "$AGENTGUARD_ROOT/support/script-resolver.sh.template" "$fixture/support/"
+cp "$AGENTGUARD_ROOT/support/guard-start.sh.template" "$fixture/support/"
 cp "$AGENTGUARD_ROOT/support/secure-launcher.sh.template" "$fixture/support/"
 cp "$AGENTGUARD_ROOT/bin/agent-hook-stop" "$fixture/bin/"
 cp "$AGENTGUARD_ROOT/bin/agent-hook-pre-bash" "$fixture/bin/"
 cp "$AGENTGUARD_ROOT/bin/agentguard-classify-command" "$fixture/bin/"
 printf '%s\n' \
   'hook bin/agent-hook-stop' \
-  'secure-hook bin/agent-hook-pre-bash' \
+  'secure-guard bin/agent-hook-pre-bash' \
   'secure-classifier bin/agentguard-classify-command' \
   >"$fixture/support/launcher-bootstrap.manifest"
 
@@ -111,11 +112,12 @@ mkdir -p "$secure_fixture/bin" "$secure_fixture/lib/agentguard" \
   "$secure_fixture/support"
 cp "$AGENTGUARD_ROOT/support/sync-hook-bootstrap" "$secure_fixture/support/"
 cp "$AGENTGUARD_ROOT/support/script-resolver.sh.template" "$secure_fixture/support/"
+cp "$AGENTGUARD_ROOT/support/guard-start.sh.template" "$secure_fixture/support/"
 cp "$AGENTGUARD_ROOT/support/secure-launcher.sh.template" "$secure_fixture/support/"
 cp "$AGENTGUARD_ROOT/bin/agent-hook-pre-bash" "$secure_fixture/bin/"
 cp "$AGENTGUARD_ROOT/bin/agentguard-classify-command" "$secure_fixture/bin/"
 printf '%s\n' \
-  'secure-hook bin/agent-hook-pre-bash' \
+  'secure-guard bin/agent-hook-pre-bash' \
   'secure-classifier bin/agentguard-classify-command' \
   >"$secure_fixture/support/launcher-bootstrap.manifest"
 
@@ -364,10 +366,12 @@ reset_secure_fixture() {
     "$secure_fixture/bin/agentguard-classify-command"
   cp "$AGENTGUARD_ROOT/support/script-resolver.sh.template" \
     "$secure_fixture/support/"
+  cp "$AGENTGUARD_ROOT/support/guard-start.sh.template" \
+    "$secure_fixture/support/"
   cp "$AGENTGUARD_ROOT/support/secure-launcher.sh.template" \
     "$secure_fixture/support/"
   printf '%s\n' \
-    'secure-hook bin/agent-hook-pre-bash' \
+    'secure-guard bin/agent-hook-pre-bash' \
     'secure-classifier bin/agentguard-classify-command' \
     >"$secure_fixture/support/launcher-bootstrap.manifest"
 }
@@ -378,7 +382,7 @@ for manifest_case in one-field extra-field invalid-kind invalid-path duplicate \
   case "$manifest_case" in
     one-field)
       expected_diagnostic="invalid manifest line 3: expected exactly two fields"
-      printf '%s\n' 'secure-hook' \
+      printf '%s\n' 'secure-guard' \
         >>"$secure_fixture/support/launcher-bootstrap.manifest"
       ;;
     extra-field)
@@ -416,7 +420,7 @@ for manifest_case in one-field extra-field invalid-kind invalid-path duplicate \
 done
 
 reset_secure_fixture
-printf '%s\n' 'secure-hook bin/agent-hook-pre-bash' \
+printf '%s\n' 'secure-guard bin/agent-hook-pre-bash' \
   >"$secure_fixture/support/launcher-bootstrap.manifest"
 assert_secure_sync_failure \
   "missing classifier inventory" "$secure_fixture/tmp-missing-classifier" \
@@ -429,11 +433,11 @@ printf '%s\n' \
   >"$secure_fixture/support/launcher-bootstrap.manifest"
 assert_secure_sync_failure \
   "wrong pre-bash kind" "$secure_fixture/tmp-wrong-pre-bash-kind" \
-  "launcher kind mismatch for bin/agent-hook-pre-bash: expected secure-hook, found hook"
+  "launcher kind mismatch for bin/agent-hook-pre-bash: expected secure-guard, found hook"
 
 reset_secure_fixture
 printf '%s\n' \
-  'secure-hook bin/agent-hook-pre-bash' \
+  'secure-guard bin/agent-hook-pre-bash' \
   'classifier bin/agentguard-classify-command' \
   >"$secure_fixture/support/launcher-bootstrap.manifest"
 assert_secure_sync_failure \
@@ -442,7 +446,7 @@ assert_secure_sync_failure \
 
 reset_secure_fixture
 printf '%s\n' \
-  'secure-hook bin/agent-hook-pre-bash' \
+  'secure-guard bin/agent-hook-pre-bash' \
   'secure-classifier bin/agentguard-classify-commands' \
   >"$secure_fixture/support/launcher-bootstrap.manifest"
 assert_secure_sync_failure \
@@ -472,7 +476,7 @@ assert_secure_sync_failure \
   "$producer_failure_bin" no inventory-awk
 
 reset_secure_fixture
-printf '%s\n' 'secure-hook bin/agent-hook-pre-bash' \
+printf '%s\n' 'secure-guard bin/agent-hook-pre-bash' \
   >"$secure_fixture/support/launcher-bootstrap.manifest"
 printf '%s' 'secure-classifier bin/agentguard-classify-command' \
   >>"$secure_fixture/support/launcher-bootstrap.manifest"
@@ -525,6 +529,12 @@ rm -f "$secure_fixture/support/script-resolver.sh.template"
 assert_secure_sync_failure \
   "missing resolver with launcher drift" "$secure_fixture/tmp-missing-resolver" \
   "missing resolver template:"
+
+reset_secure_fixture
+rm -f "$secure_fixture/support/guard-start.sh.template"
+assert_secure_sync_failure \
+  "missing guard template" "$secure_fixture/tmp-missing-guard" \
+  "missing guard template:"
 
 reset_secure_fixture
 secure_drifted="$secure_fixture/agent-hook-pre-bash.late-failure-drifted"

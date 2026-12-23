@@ -186,13 +186,15 @@ _assert_eq "no payload: record names the event" "PermissionRequest" "$(jq -r .ev
 
 # The knob gate matches the hook's file name, not its path: a guard hook run
 # from a checkout directory named after this hook must still block.
+_gate_dir="$(_tmpdir)/agent-hook-permission-request-wt/bin"
+mkdir -p "$_gate_dir"
+ln -s "$BIN_DIR/agent-hook-pre-bash" "$_gate_dir/"
 # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
 _RUN_HOOK_ENV=(
   -u AGENTGUARD_PERMISSION_REQUEST_ALLOW
-  AGENTGUARD_HOOK_SELF="/wt/agent-hook-permission-request-wt/bin/agent-hook-pre-bash"
   AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME="$AGENT"
 )
-_run_hook_env "$BIN_DIR/agent-hook-pre-bash" \
+_run_hook_env "$_gate_dir/agent-hook-pre-bash" \
   "$(jq -nc --arg sid "$TEST_SID" '{session_id: $sid, tool_name: "Bash", tool_input: {command: "rm -rf /"}}')"
 _assert_eq "gate: a guard under a same-named checkout dir still blocks" "2" "$HOOK_EXIT"
 unset _RUN_HOOK_ENV
