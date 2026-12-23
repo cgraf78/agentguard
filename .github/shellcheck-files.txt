@@ -66,6 +66,7 @@ program	test/suites/agent-hook-bash-parse-test
 program	test/suites/agent-hook-bash-pr-checks-test
 program	test/suites/agent-hook-bash-protected-git-control-test
 program	test/suites/agent-hook-bash-protected-git-core-test
+program	test/suites/agent-hook-bash-protected-git-dirs-test
 program	test/suites/agent-hook-bash-shell-edit-test
 program	test/suites/agent-hook-bash-protected-git-nested-test
 program	test/suites/agent-hook-bash-protected-git-scoped-test

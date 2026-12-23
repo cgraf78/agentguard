@@ -2587,6 +2587,59 @@ _protected_bare_git_scan_candidate() {
   [[ -n "${_PROTECTED_BARE_GIT_PATH_VARS:-}" && "$normalized" == *git* ]]
 }
 
+# Put the directory in which command text $1 runs in _LEADING_CD_DIR, if it
+# starts with a plain `cd` and stays there. Fails for everything else.
+#
+# This decides where a guard looks, so a wrong answer is a bypass. Following
+# `cd` through a command in general is not worth that: it may fail, not run, or
+# run in another process. Only one form is read: a literal path right at the
+# start, then `&&`, `;`, or a newline, and in the rest no word that could change
+# or hide the directory, make or remove a repository, or leave the `cd` behind
+# in a background job. Such a word in quoted text counts too.
+_LEADING_CD_DIR=''
+
+# shellcheck disable=SC2016 # `$HOME` is command text here, not an expansion.
+_leading_cd_dir() {
+  local text="$1" rest target
+  local path='[A-Za-z0-9_./][A-Za-z0-9_./-]*' home='\$HOME|\$\{HOME\}'
+  local lead="^[[:space:]]*cd([[:blank:]]+(~(/$path)?|($home)(/$path)?|$path|\"($home)(/$path)?\"|\"$path\"))?[[:blank:]]*(&&|;|"$'\n)'
+  local moves='(^|[^[:alnum:]_-])(cd|pushd|popd|chdir|env|eval|source|init|clone|-C)([^[:alnum:]_-]|$)'
+  local sources='(^|[;&|({'$'\n''])[[:space:]]*\.[[:space:]]'
+  local removes='\.git([^[:alnum:]]|$)|(^|[^[:alnum:]_])(rm|mv)[[:space:]][^;&|]*(\{\.|\.g?[*?[{])' background='[^&<>]&([^&>]|$)'
+  [[ "$text" =~ $lead ]] || return 1
+  target="${BASH_REMATCH[2]//\"/}"
+  rest="${text:${#BASH_REMATCH[0]}}"
+  [[ ! "$rest" =~ $background ]] || return 1
+  rest="${rest//\\$'\n'/}"
+  rest="${rest//[\\\"\']/}"
+  [[ ! "$rest" =~ $moves && ! "$rest" =~ $sources && ! "$rest" =~ $removes ]] || return 1
+  case "$target" in
+    '') target="~" ;;
+    '$HOME'*) target="$HOME${target#'$HOME'}" ;;
+    '${HOME}'*) target="$HOME${target#'${HOME}'}" ;;
+    "~"* | /* | .*) ;;
+    # A search path could send a relative name elsewhere.
+    *) [ -z "${CDPATH-}" ] || return 1 ;;
+  esac
+  _LEADING_CD_DIR="$(_hook_resolve_dir "$PWD" "$target")"
+}
+
+# Block command text $1 if it would run a broad git command on the protected
+# work tree.
+_block_protected_bare_git_command() {
+  local text="$1" start="$PWD"
+  _protected_bare_git_configured || return 0
+  # The scan judges every command by $PWD, so go where the command goes.
+  if [[ "$text" == *git* ]] && _leading_cd_dir "$text"; then
+    CDPATH='' cd -- "$_LEADING_CD_DIR" 2>/dev/null || :
+  fi
+  # Keep the common path cheap: most commands never enter the scanner.
+  if _protected_bare_git_scan_candidate "$text"; then
+    _block_protected_bare_git_untracked_scans "$text"
+  fi
+  [ "$PWD" = "$start" ] || CDPATH='' cd -- "$start" 2>/dev/null || :
+}
+
 # Track just enough assignment state to classify later fragments. Bash would be
 # the only complete parser, but the hook must decide before the command runs, so
 # this models the variable forms that affect protected bare-Git routing.
