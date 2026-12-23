@@ -42,6 +42,14 @@ if [ -n "${TEST_TAIL_BYTES:-}" ]; then
 fi
 SCRIPT
 
+# A session-start extension that adds a status line, like a checkout's age.
+cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-session-start-work" <<'SCRIPT'
+# shellcheck shell=bash
+if [ -n "${TEST_TAIL_BYTES:-}" ]; then
+  _hook_context "status $(head -c "$TEST_TAIL_BYTES" /dev/zero | tr '\0' t)"
+fi
+SCRIPT
+
 # Stop notifications must never reach the real terminal.
 printf '#!/usr/bin/env bash\nexit 0\n' >"$DELIVERY_STUB/term-notify-sound"
 chmod +x "$DELIVERY_STUB/term-notify-sound"
@@ -343,6 +351,25 @@ _assert_not_contains "claude session-start: oversized memory is dropped" "Hive M
 _assert_eq "claude session-start: no stray separator remains" "false" \
   "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.additionalContext | endswith("\n")')"
 _assert_file_exists "claude session-start: dropped delivery leaves a reset pending" "$(dirty_marker)"
+
+# `hm` fills the room it is given, so an extension's text must be counted
+# before the budget is set. Otherwise a short status line costs the session
+# its whole startup memory.
+for start_case in "claude startup 10000" "claude compact 10000" "claude resume 10000" "codex startup 9500"; do
+  read -r start_agent start_source start_limit <<<"$start_case"
+  _delivery_case
+  out=$(_run_hook agent-hook-session-start "$start_agent" "s-$start_agent" \
+    "$(_start_payload "s-$start_agent" "$start_source")" HM_FILL=m TEST_TAIL_BYTES=120)
+  ctx=$(_ctx "$out")
+  _assert_eq "$start_case: an extension's text and full startup memory both fit" "1|1|1" \
+    "$(printf '%s' "$ctx" | grep -c '^status ttt')|$(printf '%s' "$ctx" | grep -c '^mmmm')|$((${#ctx} < start_limit && ${#ctx} > start_limit - 100))"
+  _assert_file_missing "$start_case: nothing is left to re-send" "$(_state_dir "s-$start_agent")/hm-context-dirty"
+done
+_delivery_case
+out=$(_run_hook agent-hook-session-start muse s-muse "$(_start_payload s-muse startup)" \
+  HM_FILL=m TEST_TAIL_BYTES=120)
+_assert_eq "muse startup: an extension's text and full startup memory both fit" "1|1|1" \
+  "$(_ctx "$out" | grep -c '^status ttt')|$(_ctx "$out" | grep -c '^mmmm')|$((${#out} < 16384 && ${#out} > 16200))"
 
 _delivery_case
 _respond_with_context 15000

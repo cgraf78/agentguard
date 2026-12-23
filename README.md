@@ -924,6 +924,8 @@ lose context is reported:
   leaving 500 bytes of headroom, including any context before Hive Memory.
   Codex still preserves oversized output in its full saved artifact; the
   preview alone does not count as full memory delivery.
+- At session start, memory is requested after every extension has run, so
+  their text is part of the context already present.
 - The size budget is exact: the host limit minus context already present,
   counted in the host's units (JSON-escaped response bytes on Muse), minus
   the tail recorded for that event. A tail is recorded only when context

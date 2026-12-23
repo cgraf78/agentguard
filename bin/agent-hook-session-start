@@ -75,7 +75,8 @@ if [ "$_session_agent" = codex ]; then
   _hook_context 'Use git -C /absolute/repository for Git commands targeting a checkout: older Codex releases omit exec_command workdir from hook payloads. Explicit -C keeps repository protections accurate without weakening them.'
 fi
 
-_hook_hm_session_start
+# Extensions read the payload and the state dir it selects.
+_hook_hm_read_input
 # A reused session key (pid-derived fallbacks repeat after logout/reboot)
 # must not inherit a previous session's churn bypass: the marker persists in
 # the state-home tiers, so drop it at every session start. The churn counters
@@ -91,4 +92,9 @@ if ! _hook_hm_backend; then
 fi
 _hook_state_prune
 _hook_source_extensions
+# Memory comes last because it fills whatever room the host's size limit
+# leaves. Text added after it would push the response over the limit, and the
+# whole memory block would be dropped; later prompts recall only what matches
+# them, so the agent would miss its startup memory until the next compaction.
+_hook_hm_session_start
 _hook_finish
