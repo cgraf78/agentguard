@@ -646,7 +646,12 @@ after hook JSON is read. A neutral `AGENTGUARD_SESSION_ID` wins when a launcher
 supplies one. Managed Codex and Claude hooks prefer JSON `session_id` after
 stdin is available, because nested launches (`codex exec` or `claude -p` from
 a tool shell) inherit the outer session's ids, and Claude's hook command turns
-the inherited id into `AGENTGUARD_SESSION_ID`. Without JSON, Codex uses
+the inherited id into `AGENTGUARD_SESSION_ID`. For any other runtime that
+`AGENTGUARD_NAME` names, the JSON id comes after `AGENTGUARD_SESSION_ID` but
+before the ids of other runtimes, which may be those of the agent that started
+it. Grok and Muse still put their own `GROK_SESSION_ID` or `MUSE_SESSION_ID`
+before the JSON id, which can name a subagent or side session. Without JSON,
+Codex uses
 `CODEX_THREAD_ID` or its parent process key; Grok uses `GROK_SESSION_ID`,
 then its nearest `grok` ancestor key, then `grok-$PPID`; Muse uses `MUSE_SESSION_ID`; Claude uses
 `CLAUDE_CODE_CURRENT_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`; and Gemini uses
