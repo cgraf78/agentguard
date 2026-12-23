@@ -200,6 +200,155 @@ _run_hook "$trimless/bin/agent-hook-telemetry" "$(jq -cn '{tool_response:{stdout
 _assert_eq "trim file missing: record still written, untrimmed" "70000" \
   "$(jq -r '.payload.tool_response.stdout | length' "$SESSION_DIR"/*.json 2>/dev/null)"
 
+echo ""
+echo "=== telemetry: credentials are redacted before a record is written ==="
+
+# Every fake is built here from a repeated body, so this file holds nothing a
+# secret scanner could take for a credential.
+_fake() { # PREFIX LENGTH
+  local body
+  printf -v body '%*s' "$2" ''
+  printf '%s%s' "$1" "${body// /Z}"
+}
+jwt="$(_fake eyJ 20).$(_fake eyJ 40).$(_fake '' 43)"
+declare -A redact_fakes=(
+  [github]=$(_fake ghp_ 36)
+  [github - oauth]=$(_fake gho_ 36)
+  [github - app]="$(_fake ghs_ 30).$(_fake eyJ 40).$(_fake '' 43)"
+  [github - fine - grained]=$(_fake github_pat_ 82)
+  [gitlab]=$(_fake glpat- 20)
+  [slack]=$(_fake xoxb- 40)
+  [slack - browser]=$(_fake xoxc- 40)
+  [stripe]=$(_fake sk_live_ 24)
+  [pypi]=$(_fake pypi- 80)
+  [aws]=$(_fake AKIA 16)
+  [aws - temporary]=$(_fake ASIA 16)
+  [google]=$(_fake AIza 35)
+  [npm]=$(_fake npm_ 36)
+  [hugging - face]=$(_fake hf_ 34)
+  [anthropic]=$(_fake sk-ant- 40)
+  [openai - project]=$(_fake sk-proj- 40)
+  [openai]=$(_fake sk- 48)
+  [jwt]=$jwt
+  [jwt - opaque]="$(_fake eyJ 20).$(_fake '' 40).$(_fake '' 43)"
+)
+# The text before a token decides whether it counts as the start of a word, so
+# try what real output puts there. $'\n' and the escape become JSON escapes.
+for redact_kind in "${!redact_fakes[@]}"; do
+  redact_fake=${redact_fakes[$redact_kind]}
+  _fresh_root
+  redact_text=$'env dump\nTOKEN=@\n@\n\e[32m@\e[0m \e[K@ "@" tab\t@ a?k%3D@&b end\n-@\n'
+  redact_want=${redact_text//@/${redact_fake%%Z*}[redacted]}
+  redact_text=${redact_text//@/$redact_fake}
+  _run_hook "$TELEMETRY_HOOK" "$(jq -cn --arg t "$redact_text" \
+    '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:("echo " + $t)},tool_response:{stdout:$t}}')"
+  _assert_not_contains "redact $redact_kind: nothing of the token is stored" \
+    "ZZZZZZZZZZ" "$(cat "$SESSION_DIR"/*.json)"
+  _assert_eq "redact $redact_kind: every copy is marked, the rest is intact" \
+    "$redact_want." "$(jq -j '.payload.tool_response.stdout + "."' "$SESSION_DIR"/*.json)"
+done
+
+# A private key: as JSON text, and in a hook record's command on real lines.
+redact_key="-----BEGIN OPENSSH PRIVATE"" KEY-----"$'\n'"$(_fake '' 70)"$'\n'"$(_fake '' 22)=="$'\n'"-----END OPENSSH PRIVATE"" KEY-----"
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$(jq -cn --arg k "before $redact_key after \"quoted\"" '{hook_event_name:"PostToolUse",tool_response:{stdout:$k}}')"
+_assert_eq "redact private key: only the body goes" \
+  "before -----BEGIN OPENSSH PRIVATE KEY-----[redacted]-----END OPENSSH PRIVATE KEY----- after \"quoted\"" \
+  "$(jq -r '.payload.tool_response.stdout' "$SESSION_DIR"/*.json)"
+_fresh_root
+_run_hook "$BIN_DIR/agent-hook-pre-bash" "$(jq -cn --arg k "$redact_key" --arg t "${redact_fakes[github]}" \
+  '{hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:("printf %s \"" + $k + "\" " + $t)}}')"
+_assert_eq "redact hook record: it still names its command" "true" \
+  "$(jq -r '.command | startswith("printf %s")' "$SESSION_DIR"/*.json)"
+_assert_not_contains "redact hook record: the command holds no credential" \
+  "ZZZZZZZZZZ" "$(cat "$SESSION_DIR"/*.json)"
+
+# Keys as other tools show them: a diff, numbered lines, header lines, and one
+# that is cut off.
+redact_body="$(_fake '' 70)"
+redact_begin="-----BEGIN RSA PRIVATE"" KEY-----"
+redact_end="-----END RSA PRIVATE"" KEY-----"
+while IFS= read -r redact_case; do
+  printf -v redact_text '%b' "${redact_case#*:}"
+  redact_text=${redact_text//BEGIN/$redact_begin}
+  redact_text=${redact_text//END/$redact_end}
+  redact_text=${redact_text//BODY/$redact_body}
+  _fresh_root
+  _run_hook "$TELEMETRY_HOOK" "$(jq -cn --arg t "$redact_text" \
+    '{session_id:"s",hook_event_name:"PostToolUse",tool_name:"Bash",tool_response:{stdout:$t}}')"
+  _assert_not_contains "redact key, ${redact_case%%:*}: no part of the body is stored" \
+    "ZZZZZZZZZZ" "$(cat "$SESSION_DIR"/*.json)"
+  _assert_eq "redact key, ${redact_case%%:*}: the record is complete" "PostToolUse Bash true" \
+    "$(jq -r '"\(.event) \(.tool_name) \(.payload.tool_response.stdout | endswith("after"))"' "$SESSION_DIR"/*.json)"
+done <<'CASES'
+diff:-BEGIN\n-BODY\n-BODY\n-END\n after
+numbered lines:1\tBEGIN\n2\tBODY\n3\tBODY\n4\tEND\n after
+legacy headers:BEGIN\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nBODY\nEND\n after
+no end:BEGIN\nBODY\nBODY\n\" after
+source code:k = "BEGIN\\n"\n    "BODY\\n"\n    "BODY\\n"\n    "END\\n"; after
+CASES
+# A header in one field and a footer in a later one are not one key.
+redact_fields="$redact_begin"$'\x1f'"kept"$'\x1f'"$redact_end"
+_assert_eq "redact key: field separators are never part of one" "2" \
+  "$(printf '%s' "$redact_fields" |
+    LC_ALL=C sed -E -f "$AGENTGUARD_ROOT/lib/agentguard/telemetry-redact.sed" | tr -cd '\037' | wc -c | tr -d ' ')"
+# A quoted header in source code is not a key, and its quote must survive.
+redact_text="if text == \"$redact_begin\": x = \"a\\\\b\""
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$(jq -cn --arg t "$redact_text" \
+  '{hook_event_name:"PostToolUse",tool_name:"Read",tool_response:{stdout:$t}}')"
+_assert_eq "redact key: a quoted header leaves the text and the JSON intact" "Read $redact_text" \
+  "$(jq -r '.tool_name + " " + .payload.tool_response.stdout' "$SESSION_DIR"/*.json)"
+# In a shell script the lines are real; those after an unclosed header stay.
+_fresh_root
+redact_text="grep -q '$redact_begin' f"$'\nif true; then\necho yes\nelse\necho no\nfi'
+_run_hook "$BIN_DIR/agent-hook-pre-bash" "$(jq -cn --arg c "$redact_text" \
+  '{hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:$c}}')"
+_assert_eq "redact key: a script that names the header is stored whole" "$redact_text" \
+  "$(jq -r '.command' "$SESSION_DIR"/*.json)"
+
+# The hook's own directory is stored when the payload names none.
+_fresh_root
+redact_dir="$(_tmpdir)/${redact_fakes[github]}"
+mkdir -p "$redact_dir"
+(cd "$redact_dir" && _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"PostToolUse"}')
+_assert_eq "redact: the working directory is cleaned too" "ghp_[redacted]" \
+  "$(jq -r '.cwd | split("/") | last' "$SESSION_DIR"/*.json)"
+
+# Words that merely look close stay as they are.
+redact_plain='task-list disk-usage risk-assessment-of-a-very-long-kebab-case-name sk-short ghp_short eyJ.eyJ AKIA npm_config_cache hf_hub PRIVATE KEY task-0123456789abcdef0123456789abcdef0123'
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "$(jq -cn --arg t "$redact_plain" '{hook_event_name:"PostToolUse",tool_response:{stdout:$t}}')"
+_assert_eq "redact: ordinary text is unchanged" "$redact_plain" \
+  "$(jq -r '.payload.tool_response.stdout' "$SESSION_DIR"/*.json)"
+
+# A token across the size bound's cut, and in a payload that does not parse.
+_fresh_root
+AGENTGUARD_TELEMETRY_MAX_FIELD_KB=1 _run_hook "$TELEMETRY_HOOK" "$(jq -cn --arg t "${redact_fakes[github - fine - grained]}" \
+  '{hook_event_name:"PostToolUse",tool_response:{stdout:(("x" * 700) + " " + $t + " " + ("y" * 5000))}}')"
+_assert_not_contains "redact: a token at the trim boundary leaves no part behind" \
+  "ZZZZZZZZZZ" "$(cat "$SESSION_DIR"/*.json)"
+_fresh_root
+_run_hook "$TELEMETRY_HOOK" "{\"broken\": \"${redact_fakes[github]}"
+_assert_eq "redact: an unparsed payload is cleaned too" '{"broken": "ghp_[redacted]' \
+  "$(jq -r '.payload.unparsed' "$SESSION_DIR"/*.json)"
+
+# Without a working redactor, keep the record but none of its text.
+_fresh_root
+redactless=$(_tmpdir)
+_install_hook_fixture "$redactless" agent-hook-telemetry
+rm -f "$redactless/lib/agentguard/telemetry-redact.sed"
+_run_hook "$redactless/bin/agent-hook-telemetry" "$(jq -cn --arg t "${redact_fakes[github]}" \
+  '{hook_event_name:"PostToolUse",tool_response:{stdout:$t}}')"
+_assert_eq "redact: a failed redactor stores the record without its text" "agent-hook-telemetry null" \
+  "$(jq -r '.hook + " " + (.payload | tostring)' "$SESSION_DIR"/*.json)"
+_assert_not_contains "redact: a failed redactor stores no credential" \
+  "ZZZZZZZZZZ" "$(cat "$SESSION_DIR"/*.json)"
+_fresh_root
+_run_hook "$redactless/bin/agent-hook-telemetry" '{"hook_event_name":"PostToolUse","tool_response":{"stdout":"plain task-list"}}'
+_assert_eq "redact: text without a credential never needs the redactor" "plain task-list" \
+  "$(jq -r '.payload.tool_response.stdout' "$SESSION_DIR"/*.json)"
+
 # Small records carry no marker.
 _fresh_root
 _run_hook "$TELEMETRY_HOOK" '{"hook_event_name":"PostToolUse","tool_response":{"stdout":"ok"}}'

@@ -15,6 +15,39 @@ _hook_telemetry_bytes() {
   printf -v "$1" '%s' "${#2}"
 }
 
+# A prefix of every credential telemetry-redact.sed knows, plus the same check
+# with `sk-` only at the start of a word, because "task-list" and "disk-usage"
+# are everywhere. agent-hook-post-bash warns about a narrower set of the same
+# formats.
+_HOOK_CREDENTIAL_LITERALS='gh[pousr]_|github_pat_|glpat-|xox[a-z]-|xapp-|A[KS]IA|AIza|[sr]k_live_|npm_|pypi-|hf_|eyJ|PRIVATE KEY'
+_HOOK_CREDENTIAL_WORDS="$_HOOK_CREDENTIAL_LITERALS"'|(^|[^A-Za-z0-9]|\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\[[0-9;]*[mK])sk-'
+
+# Replace credentials in the variable named by $1, in place. This runs for
+# every record, so text without a credential prefix costs one builtin match
+# (about 50 microseconds for a typical payload) and no process. Fails when the
+# text may hold a credential that could not be removed; the caller must then
+# not store it. Byte matching in the C locale: the prefixes are ASCII, and
+# some regex engines refuse invalid UTF-8 in a multibyte one.
+_hook_telemetry_redact() {
+  local LC_ALL=C text
+  [[ "${!1}" =~ $_HOOK_CREDENTIAL_LITERALS|sk- ]] || return 0
+  [[ "${!1}" =~ $_HOOK_CREDENTIAL_WORDS ]] || return 0
+  # The marker keeps trailing newlines, which `$(...)` would strip, and shows
+  # that sed finished.
+  text=$(printf '%s' "${!1}" |
+    LC_ALL=C sed -E -f "$_AGENTGUARD_LIB_DIR/telemetry-redact.sed" 2>/dev/null &&
+    printf '\x1d') || return 1
+  # Substrings, not `${text%...}`: Bash takes seconds to match a suffix pattern
+  # against a megabyte.
+  [ "${text: -1}" = $'\x1d' ] || return 1
+  text="${text:0:${#text}-1}"
+  # BSD sed ends its output with a newline even when the input has none.
+  if [ "${text: -1}" = $'\n' ] && [ "${!1: -1}" != $'\n' ]; then
+    text="${text:0:${#text}-1}"
+  fi
+  printf -v "$1" '%s' "$text"
+}
+
 # jq program that turns the unit-separated field stream written by
 # _hook_telemetry_exit into one schema v1 record. The payload is the last
 # field and is re-joined, so a stray separator inside it cannot shift columns.
@@ -202,7 +235,8 @@ _hook_phases_json() {
 # caller (_hook_exit) passes the final status and runs this in a subshell.
 _hook_telemetry_exit() {
   local status="${1:-$?}" hook kind root agent key dir end_us elapsed duration
-  local stem tmp event='' raw='' truncated='' max ctx cmd files server
+  local stem tmp event='' raw='' truncated='' max ctx cmd files server fields
+  local pwd="${PWD:-}"
   local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
   local -a extra_args=()
   local field_kb bound rawlen rawbytes limit trim_def tail_def
@@ -262,6 +296,7 @@ _hook_telemetry_exit() {
     else
       phases_off=true
     fi
+    _hook_telemetry_redact _HOOK_ERROR_TAIL 2>/dev/null || _HOOK_ERROR_TAIL='[unredacted text dropped]'
     if [ -n "$_HOOK_ERROR_TAIL" ]; then
       # Read from its own file only here, like the trim stage below; should
       # it be unreadable, the record is still written, without error_tail.
@@ -351,20 +386,27 @@ _hook_telemetry_exit() {
   _hook_telemetry_field cmd "${AGENTGUARD_CMD_TRIMMED:-}"
   _hook_telemetry_field files "${AGENTGUARD_EDIT_FILES:-}"
   _hook_telemetry_field server "${_HOOK_MCP_SERVER:-}"
+  printf -v fields '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' \
+    "$_HOOK_TELEMETRY_BLOCKS" \
+    "$_HOOK_TELEMETRY_WARNINGS" \
+    "$_HOOK_TELEMETRY_REMINDERS" \
+    "$ctx" \
+    "$cmd" \
+    "$files" \
+    "$server" \
+    "$raw"
+  # stderr: restoring an uninstalled caller LC_ALL makes bash print a
+  # setlocale warning. On failure, keep what is not text (tool, times,
+  # outcome) rather than store a credential or lose the record.
+  _hook_telemetry_redact pwd 2>/dev/null || pwd=''
+  _hook_telemetry_redact fields 2>/dev/null ||
+    fields=$'\x1f\x1f\x1f\x1f[unredacted text dropped]\x1f\x1f\x1f'
   # The group's stderr redirect also covers a failed `>"$tmp"` open (an
   # unwritable or read-only tree), whose message would otherwise reach the
   # host beside a block reason. `--rawfile`, not -R: jq's -R checks UTF-8 per
   # ~4 KiB read and turns a character split across two reads into U+FFFD.
   {
-    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' \
-      "$_HOOK_TELEMETRY_BLOCKS" \
-      "$_HOOK_TELEMETRY_WARNINGS" \
-      "$_HOOK_TELEMETRY_REMINDERS" \
-      "$ctx" \
-      "$cmd" \
-      "$files" \
-      "$server" \
-      "$raw" |
+    printf '%s' "$fields" |
       jq -nc --rawfile fields /dev/stdin \
         --arg schema "$_AGENTGUARD_TELEMETRY_SCHEMA" \
         --arg kind "$kind" \
@@ -376,7 +418,7 @@ _hook_telemetry_exit() {
         --arg launcher "${AGENTGUARD_SESSION_ID:-}" \
         --arg event "$event" \
         --arg hook "$hook" \
-        --arg pwd "${PWD:-}" \
+        --arg pwd "$pwd" \
         --arg host "${HOSTNAME:-}" \
         --arg pid "$$" \
         --arg ppid "$PPID" \

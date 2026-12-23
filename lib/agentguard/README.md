@@ -45,7 +45,9 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   when telemetry is enabled. `telemetry-trim.jq` holds the size bounds (field
   trim and payload cap) the writer applies to a large event record, and
   `telemetry-error-tail.jq` the `error_tail` of a hook record whose guard
-  failed; the writer reads each only for such a record. The layout and
+  failed; the writer reads each only for such a record.
+  `telemetry-redact.sed` replaces credentials in a record's text; it runs only
+  when the writer's literal check finds a credential prefix. The layout and
   schema are documented in `docs/telemetry.md`.
 - `hook-hive-memory.sh` (the `hm` exchange and delivery tracking) and
   `hook-timeout.sh` (`_hook_timeout_prefix`, `_hook_trap_signals`,
