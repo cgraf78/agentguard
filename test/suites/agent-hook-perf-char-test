@@ -92,6 +92,20 @@ case "$key" in
   *) _pass "session key: id-less json keeps pid fallback" ;;
 esac
 
+# A runtime that another agent started inherits that agent's ids.
+for _nested in example-runtime muse gemini opencode; do
+  for _outer in CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CURRENT_SESSION_ID CODEX_THREAD_ID; do
+    key=$(_session_key_with "AGENTGUARD_NAME=$_nested $_outer=outer" '{"session_id":"own"}')
+    _assert_eq "session key: $_nested under $_outer keeps its own session" "own" "$key"
+  done
+done
+key=$(_session_key_with "AGENTGUARD_NAME=muse AGENTGUARD_SESSION_ID=chosen CODEX_THREAD_ID=outer" '{"session_id":"own"}')
+_assert_eq "session key: an explicit id still wins" "chosen" "$key"
+key=$(_session_key_with "AGENTGUARD_NAME=grok GROK_SESSION_ID=g1 CODEX_THREAD_ID=outer" '{"sessionId":"g1"}')
+_assert_eq "session key: grok under codex keeps its own session" "g1" "$key"
+key=$(_session_key_with "AGENTGUARD_NAME=muse MUSE_SESSION_ID=root CODEX_THREAD_ID=outer" '{"session_id":"side"}')
+_assert_eq "session key: a muse side session keeps its root's key" "root" "$key"
+
 key=$(_session_key_with "AGENTGUARD_NAME=grok GROK_SESSION_ID=g1" '{"sessionId":"child-sid","subagentType":"Explore"}')
 _assert_eq "session key: distinct grok child session wins" "child-sid" "$key"
 

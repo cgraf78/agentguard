@@ -866,6 +866,17 @@ _hook_refresh_state_dir() {
     session_key="$input_session"
   elif [ -n "${AGENTGUARD_SESSION_ID:-}" ]; then
     session_key="$AGENTGUARD_SESSION_ID"
+  elif [ "${AGENTGUARD_NAME:-}" = "grok" ] && [ -n "${GROK_SESSION_ID:-}" ]; then
+    # Its payload can name a subagent; see below.
+    session_key="$GROK_SESSION_ID"
+  elif [ "${AGENTGUARD_NAME:-}" = "muse" ] && [ -n "${MUSE_SESSION_ID:-}" ]; then
+    # Its payload can name a side session, which _hook_muse_side_session
+    # recognizes by comparing the two.
+    session_key="$MUSE_SESSION_ID"
+  elif [ -n "${AGENTGUARD_NAME:-}" ] && [ -n "$input_session" ]; then
+    # Any other runtime that its hook commands name can be started from an
+    # agent's tool shell too, and the ids below may be that agent's.
+    session_key="$input_session"
   elif _agent_is_pi; then
     # The payload comes first: a Pi started from Pi inherits PI_SESSION_ID.
     session_key="${input_session:-${PI_SESSION_ID:-pi-$_HOOK_HOST_PID}}"
