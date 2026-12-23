@@ -113,6 +113,12 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   and whole-tree `git add` (`-A`, `.`, `:/`, globs); `git add` accepts explicit
   paths without a `--` separator, and `git add -u` is allowed because it
   restages tracked files only.
+  Put the same settings in `~/.config/agentguard/protected-git.conf` (or under
+  an absolute `XDG_CONFIG_HOME`) to cover agents that start without your shell
+  environment. It holds `NAME=value` lines, where a leading `~/` means your
+  home directory and nothing else is expanded. The environment wins as a whole
+  when it sets `AGENTGUARD_PROTECTED_BARE_GIT_DIR`, and no other AgentGuard
+  setting is read from the file.
 
 Use shdeps to locate sourceable files instead of reconstructing install paths:
 

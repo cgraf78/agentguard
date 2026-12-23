@@ -1819,6 +1819,55 @@ _fragment_tokens_scan() {
   printf -v "$2" '%s' "$_fts_out"
 }
 
+# Fill the protected bare-Git settings from a file when the environment has
+# none. An agent started by a service or a scheduler never loads the user's
+# shell setup, while the shell it runs commands in may, so without this the
+# launcher would be active and its guard would not.
+#
+# The settings are one unit: an environment that sets the Git dir, even to an
+# empty value, wins as a whole. The file can only turn this protection on. No
+# other AGENTGUARD_* setting is read from it, because an agent can write files
+# and must not be able to relax its own guards with one.
+_protected_bare_git_load_settings() {
+  [ -z "${AGENTGUARD_PROTECTED_BARE_GIT_DIR+x}" ] || return 0
+  local base line name value
+  case "${XDG_CONFIG_HOME:-}" in
+    /*) base="${XDG_CONFIG_HOME%/}" ;;
+    *)
+      [ -n "${HOME:-}" ] || return 0
+      base="$HOME/.config"
+      ;;
+  esac
+  [ -f "$base/agentguard/protected-git.conf" ] &&
+    [ -r "$base/agentguard/protected-git.conf" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    name="${line%%=*}"
+    value="${line#*=}"
+    case "$name" in
+      AGENTGUARD_PROTECTED_BARE_GIT_DIR | AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE | \
+        AGENTGUARD_PROTECTED_BARE_GIT_ALIASES | AGENTGUARD_PROTECTED_BARE_GIT_LAUNCHER | \
+        AGENTGUARD_PROTECTED_BARE_GIT_STATUS_MESSAGE | AGENTGUARD_PROTECTED_BARE_GIT_LS_FILES_MESSAGE | \
+        AGENTGUARD_PROTECTED_BARE_GIT_CLEAN_MESSAGE | AGENTGUARD_PROTECTED_BARE_GIT_ADD_MESSAGE) ;;
+      *) continue ;;
+    esac
+    [ "$name" != "$line" ] || continue
+    value="${value%$'\r'}"
+    # shellcheck disable=SC2088 # The literal tilde of the file is expanded here.
+    case "$value" in
+      '~') value="${HOME:-}" ;;
+      '~/'*) value="${HOME:-}/${value#??}" ;;
+    esac
+    printf -v "$name" '%s' "$value"
+    # shellcheck disable=SC2163 # Export the variable that $name names.
+    export "$name"
+  done <"$base/agentguard/protected-git.conf"
+  # A shared file may name a repository this machine does not have.
+  if [ ! -d "${AGENTGUARD_PROTECTED_BARE_GIT_DIR:-}" ]; then
+    unset AGENTGUARD_PROTECTED_BARE_GIT_DIR
+  fi
+}
+_protected_bare_git_load_settings
+
 _protected_bare_git_configured() {
   [ -n "${AGENTGUARD_PROTECTED_BARE_GIT_DIR:-}" ]
 }
