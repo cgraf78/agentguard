@@ -384,9 +384,14 @@ command output that may hold secrets. Directories AgentGuard creates are
 symlinked `sessions`, agent, or session directory, or into one owned by
 another user, and temp files are opened exclusively. Records never leave the machine. Treat the tree
 like shell history: do not commit, sync, or share it without review.
-Trimming large tool output keeps less of it on disk, but it is not
-redaction: the kept head and tail, and every tool input, can still hold
-secrets.
+
+Well-known credential formats are replaced before a record is written, for
+example `ghp_[redacted]`: GitHub, GitLab, Slack, Stripe, PyPI, npm, Hugging
+Face, Google, AWS access key ids, Anthropic and OpenAI style `sk-` keys, signed
+JSON Web Tokens, and private key blocks. If a record's text may hold one and
+the replacement fails, the record is kept without its text. Passwords and
+secrets without such a format cannot be recognized, and records written by
+older versions are not rewritten, so the trail can still hold secrets.
 
 The trail records what an agent did; it is not tamper-proof against that
 agent. Records are ordinary files owned by the user the agent runs as, so an
