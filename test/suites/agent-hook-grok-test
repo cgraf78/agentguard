@@ -73,7 +73,7 @@ echo "=== grok: subagent lifecycle ==="
 GROK_HOOKS="$AGENTGUARD_ROOT/share/agentguard/integrations/grok/hooks.json"
 # Literal identity envelope from hooks.json; the ${GROK_SESSION_ID:-} is Grok's.
 # shellcheck disable=SC2016
-grok_identity='PATH="${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="${GROK_SESSION_ID:-}" '
+grok_identity='PATH="${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="${GROK_SESSION_ID:-}" '
 
 _assert_eq "grok: SubagentStart uses session-start" \
   "${grok_identity}agent-hook-session-start" \

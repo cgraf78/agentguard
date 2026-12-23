@@ -44,7 +44,13 @@ Every command appends the usual install directories, `~/.local/bin` first, to
 the `PATH` it was started with. Runtimes treat a hook that cannot be found as a
 non-blocking error, so an agent started by a service, a scheduler, or an editor
 with a minimal `PATH` would otherwise run without any guard. The caller's own
-entries stay first, so nothing that already resolves changes.
+entries stay first, so a hook that already resolves is still the one that runs.
+Inside a hook, per-user tools in `~/.local/bin` come before system ones unless
+the caller's `PATH` places that directory itself. A directory outside this list
+(a custom `BIN_DIR`, Termux) must be on the `PATH` the agent starts with.
+
+The commands name variables only in forms with a modifier, such as
+`${HOME:-}`: Grok rejects a hook with a plain `$NAME` it cannot resolve.
 
 Every event in each declarative fragment ends with `agent-hook-telemetry`,
 registered with a match-all matcher so the audit trail covers every tool, not

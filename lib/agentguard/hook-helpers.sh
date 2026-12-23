@@ -338,6 +338,19 @@ esac
 # hook-local fallback for launchers that invoke hook scripts by absolute path
 # with a sparse environment. Avoid external commands until PATH is repaired;
 # a trailing `:` would add the current directory to command lookup.
+#
+# The registered commands append this list so that a hook is found whatever
+# PATH the agent has (share/agentguard/integrations/README.md). That copy of
+# ~/.local/bin must not count as the user's own choice of position below:
+# left last, a system tool would hide the per-user one, and the guard could no
+# longer recognize the protected bare-Git launcher.
+_hook_path_system=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+case "${PATH:-}" in
+  *":${HOME:-}/.local/bin:$_hook_path_system")
+    PATH="${PATH%":${HOME:-}/.local/bin:$_hook_path_system"}:$_hook_path_system"
+    ;;
+esac
+unset _hook_path_system
 if [ -n "${PATH:-}" ]; then
   if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
     case ":$PATH:" in

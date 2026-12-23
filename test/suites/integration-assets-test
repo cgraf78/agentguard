@@ -15,6 +15,7 @@ echo "=== native integration assets ==="
 python3 - "$root" <<'PY'
 import json
 from pathlib import Path
+import re
 import sys
 import tomllib
 
@@ -189,7 +190,7 @@ for runtime, events in expected.items():
 # An agent started by a service or an editor may not have the hooks' directory
 # on PATH. A hook that cannot be found is only a non-blocking error to the
 # runtime, so every guard would be off without a word.
-FALLBACK_PATH = 'PATH="${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" '
+FALLBACK_PATH = 'PATH="${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" '
 
 identity_prefixes = {
     "claude": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=claude AGENTGUARD_SESSION_ID="${CLAUDE_CODE_CURRENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}" ',
@@ -237,6 +238,12 @@ for runtime, path in paths.items():
             if command.get("type") != "command":
                 raise AssertionError(f"{runtime} {event} contains a non-command hook")
             executable = command["command"].split()[-1]
+            # Grok refuses a whole command over one plain variable it does not
+            # know, even inside an untaken `${...:+...}`. Keep every runtime on
+            # the same safe form. `$PPID` is set by the shell itself.
+            plain = re.findall(r"\$(?:\w+|\{\w+\})", command["command"])
+            if set(plain) - {"$PPID", "${PPID}"}:
+                raise AssertionError(f"{runtime} {event} uses plain variables: {plain}")
             if command["command"] != identity_prefixes[runtime] + executable:
                 raise AssertionError(f"{runtime} {event} does not set canonical identity")
             if not (root / "bin" / executable).is_file():
@@ -257,8 +264,6 @@ for runtime, path in paths.items():
 # accepts `,`, `-`, and spaces as exact-list characters on tool events), so a
 # bare `mcp__` prefix silently matched nothing there. Gemini and Grok
 # matchers are unanchored regexes.
-import re
-
 exact_grammar = {
     "claude": r"[A-Za-z0-9_|, -]+",
     "codex": r"[A-Za-z0-9_|]+",
@@ -362,7 +367,7 @@ with tempfile.TemporaryDirectory() as scratch:
         cases += [
             (shell, guard, path)
             for shell in shells
-            for path in ("", None, "/usr/bin:/bin", "/nonexistent")
+            for path in ("", None, "/usr/bin:/bin", "/nonexistent", "/usr/bin:/bin:.")
         ]
         for shell, command, path in cases:
             hook = command.rsplit(" ", 1)[-1]
@@ -372,8 +377,9 @@ with tempfile.TemporaryDirectory() as scratch:
             elif not {str(bin_dir), "/usr/bin", "/bin"} <= set(output.split("|", 3)[3].split(":")):
                 failures.append(f"{runtime} {hook}: the hook itself gets no usable PATH: {output}")
             # An empty entry would search the project directory for programs.
-            elif "" in output.split("|", 3)[3].split(":"):
-                failures.append(f"{runtime} {hook}: empty PATH entry: {output}")
+            # So would `.`, which old Bash releases have in their default PATH.
+            elif {"", "."} & set(output.split("|", 3)[3].split(":")):
+                failures.append(f"{runtime} {hook}: PATH searches the project: {output}")
         # The caller's own PATH still decides when it does have the hooks.
         output, error = run(["/bin/sh"], guard, f"{first}:/usr/bin:/bin")
         if not output.startswith("caller|"):

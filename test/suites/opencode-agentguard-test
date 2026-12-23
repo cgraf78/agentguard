@@ -1290,6 +1290,7 @@ await check("treats a missing executable as advisory", async () => {
 await check("gives hooks the usual install directories on a minimal PATH", async () => {
   const guard = path.join(home, ".local/bin/agent-hook-pre-bash");
   const seen = path.join(root, "hook-path");
+  const recorder = path.join(home, ".local/bin/agent-hook-telemetry");
   const savedPath = process.env.PATH;
   const usual = [
     path.join(home, ".local/bin"),
@@ -1316,8 +1317,28 @@ await check("gives hooks the usual install directories on a minimal PATH", async
       );
       assert.deepEqual(fs.readFileSync(seen, "utf8").split(":"), [...own, ...usual]);
     }
+    // The recorder has its own launch path, and nothing waits for it.
+    fs.writeFileSync(
+      recorder,
+      `#!/bin/sh\nwhile read -r _; do :; done\nprintf '%s' "$PATH" >'${seen}.part'\n/bin/mv '${seen}.part' '${seen}.recorder'\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = "/caller/bin";
+    await hooks["tool.execute.before"](
+      { tool: "bash", sessionID: "minimal", callID: "minimal-recorder" },
+      { args: { command: "safe" } },
+    );
+    for (let wait = 0; wait < 200 && !fs.existsSync(`${seen}.recorder`); wait += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(fs.readFileSync(`${seen}.recorder`, "utf8").split(":"), [
+      "/caller/bin",
+      ...usual,
+    ]);
   } finally {
     process.env.PATH = savedPath;
+    fs.rmSync(recorder, { force: true });
+    fs.rmSync(`${seen}.recorder`, { force: true });
     fs.renameSync(`${guard}.saved`, guard);
     fs.rmSync(seen, { force: true });
     await hooks?.dispose();

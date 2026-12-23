@@ -462,7 +462,7 @@ function toolResponse(target, output) {
 
 async function executable(hook) {
   // Prefer the conventional per-user installation even when a caller's PATH is
-  // stale, while retaining PATH fallback for portable and test installations.
+  // stale, then PATH and the usual system directories.
   const home = process.env.HOME ?? process.env.USERPROFILE;
   if (home) {
     const local = path.join(home, ".local", "bin", hook);
@@ -474,7 +474,7 @@ async function executable(hook) {
     }
   }
 
-  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
+  for (const directory of hookPath().split(path.delimiter)) {
     if (!directory) continue;
     const candidate = path.join(directory, hook);
     try {
