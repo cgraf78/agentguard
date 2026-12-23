@@ -18,6 +18,88 @@ _assert_eq "git status -uall: blocked" "2" "$HOOK_EXIT"
 _assert_contains "git status -uall: explains protected bare-Git status" \
   "protected bare-Git status" "$HOOK_STDERR"
 
+# An agent started without the user's shell setup gets the settings from a
+# file. Run with an empty environment, as a service would.
+_settings_file="$HOME/.config/agentguard/protected-git.conf"
+_run_bare_env() {
+  local command="$1" status=0
+  shift
+  jq -nc --arg c "$command" '{tool_input:{command:$c}}' |
+    env -i HOME="$HOME" PATH="$HOME/.local/bin:$PATH" TMPDIR="$TEST_TMPDIR" \
+      XDG_RUNTIME_DIR="$TEST_TMPDIR" AGENTGUARD_NAME=agent AGENTGUARD_SESSION_ID=bare-env \
+      AGENTGUARD_TELEMETRY=0 "$@" "$PRE_BASH" >/dev/null 2>"$TEST_TMPDIR/bare-env.err" || status=$?
+  printf '%s' "$status"
+}
+_assert_eq "bare environment without a settings file: nothing is protected" "0" \
+  "$(_run_bare_env 'git add -A')"
+mkdir -p "${_settings_file%/*}"
+cat >"$_settings_file" <<'CONF'
+# comment
+AGENTGUARD_PROTECTED_BARE_GIT_DIR=~/.protected-bare-git
+AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE=~
+
+AGENTGUARD_PROTECTED_BARE_GIT_ALIASES=BARE_HOME_GIT
+AGENTGUARD_PROTECTED_BARE_GIT_LAUNCHER=~/.local/bin/git
+AGENTGUARD_PROTECTED_BARE_GIT_ADD_MESSAGE=from the file: a=b $(touch pwned) `id`
+AGENTGUARD_CLASSIFY_TIMEOUT=not-read
+PATH=/nonexistent
+CONF
+# shellcheck disable=SC2016 # Literal `$` and backticks are the input under test.
+for _bare_command in 'git add -A' 'git status -uall' 'git ls-files -o' 'git clean -fd' \
+  'git --git-dir="$BARE_HOME_GIT" --work-tree="$HOME" add -A'; do
+  _assert_eq "settings file, bare environment: $_bare_command: blocked" "2" \
+    "$(_run_bare_env "$_bare_command")"
+done
+_run_bare_env 'git add -A' >/dev/null
+# shellcheck disable=SC2016 # Literal `$` and backticks are the input under test.
+_assert_contains "settings file: a value is text, never run" \
+  'from the file: a=b $(touch pwned) `id`' "$(cat "$TEST_TMPDIR/bare-env.err")"
+_assert_eq "settings file: an explicit path stays allowed" "0" "$(_run_bare_env 'git add -- notes.txt')"
+_assert_eq "settings file: another repository stays free" "0" \
+  "$(_run_bare_env "git -C $HOME/.normal-git-repo add -A")"
+_assert_eq "settings file: an empty Git dir in the environment turns it off" "0" \
+  "$(_run_bare_env 'git add -A' AGENTGUARD_PROTECTED_BARE_GIT_DIR=)"
+_assert_eq "settings file: an absolute XDG_CONFIG_HOME replaces ~/.config" "0" \
+  "$(_run_bare_env 'git add -A' XDG_CONFIG_HOME="$TEST_TMPDIR/no-config")"
+_assert_eq "settings file: a relative XDG_CONFIG_HOME is ignored" "2" \
+  "$(_run_bare_env 'git add -A' XDG_CONFIG_HOME=relative)"
+sed 's/.protected-bare-git/.absent-git/' "$_settings_file" >"$_settings_file.new"
+mv "$_settings_file.new" "$_settings_file"
+_assert_eq "settings file: a repository this machine lacks is ignored" "0" \
+  "$(_run_bare_env 'git add -A')"
+printf 'AGENTGUARD_PROTECTED_BARE_GIT_DIR=~/.protected-bare-git\r\nAGENTGUARD_PROTECTED_BARE_GIT_LAUNCHER=~/.local/bin/git' \
+  >"$_settings_file"
+_assert_eq "settings file: CRLF and a missing last newline are fine" "2" \
+  "$(_run_bare_env 'git add -A')"
+_run_hook "$PRE_BASH" '{"tool_input":{"command":"git add -A"}}'
+_assert_eq "settings file: the environment still protects its own repository" "2" "$HOOK_EXIT"
+
+# The file is read before the guard's own deadline exists. Whatever is in it,
+# the guard must answer long before the host gives up on the hook and runs the
+# command. The bound is generous for a loaded machine; without the limits
+# these take minutes.
+_assert_odd_settings() {
+  local label="$1" started=$SECONDS status
+  status=$(_run_bare_env 'git push --force')
+  _assert_eq "settings file: $label: other guards still answer in time" "2|1" \
+    "$status|$((SECONDS - started < 20))"
+}
+head -c 3000000 /dev/zero | tr '\0' x >"$_settings_file"
+_assert_odd_settings "one 3 MB line"
+{
+  printf 'AGENTGUARD_PROTECTED_BARE_GIT_DIR='
+  head -c 3000000 /dev/zero | tr '\0' x
+} >"$_settings_file"
+_assert_odd_settings "a 3 MB value"
+dd if=/dev/zero of="$_settings_file" bs=1 count=1 seek=100000000000 2>/dev/null ||
+  : >"$_settings_file"
+_assert_odd_settings "a 100 GB sparse file"
+printf 'AGENTGUARD_PROTECTED_BARE_GIT_DIR=~/.protected-bare-git\nAGENTGUARD_PROTECTED_BARE_GIT_ALIASES=/proc/*/*/* /usr/*/*/*\n' >"$_settings_file"
+_assert_odd_settings "a pattern as an alias"
+_assert_eq "settings file: a pattern as an alias keeps the other settings" "2" \
+  "$(_run_bare_env "git --git-dir=$HOME/.protected-bare-git add -A")"
+rm -r "${_settings_file%/*}"
+
 # The guard knows the protected launcher by what `git` resolves to. The PATH
 # the registered commands build must not let a system Git hide it when the
 # agent's own PATH lacks ~/.local/bin.
