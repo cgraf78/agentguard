@@ -3,7 +3,8 @@
 // as one file, so support/sync-hook-bootstrap copies this text into it. Edit
 // share/agentguard/integrations/_shared/hook-process.js, not the copies.
 //
-// The adapter imports the node: names used here and defines HOST:
+// The adapter imports spawn, spawnSync, existsSync, constants as fsConstants,
+// access, readFile, stat, and path from the node: modules, and defines HOST:
 //   timeoutScale       variable that scales every time limit, for tests
 //   environment(hook)  extra variables for one hook
 //   report(text)       where a failed cleanup is reported
@@ -523,6 +524,7 @@ function spawnRecorder(command, body, directory, sessionID, runtimeName) {
   return { done, terminate };
 }
 
+// Waits for `promises` to settle, but never longer than `milliseconds`.
 async function settleWithin(promises, milliseconds) {
   let timer;
   const deadline = new Promise((resolve) => {

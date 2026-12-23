@@ -158,6 +158,36 @@ _assert_contains "adapter sync: the copy keeps its code" \
   "// changed shared code" "$(cat "$adapter_fixture/$adapter_rel")"
 mv "$adapter_fixture/$shared_rel.away" "$adapter_fixture/$shared_rel"
 
+for defect in 'no final newline' empty marker; do
+  case "$defect" in
+    'no final newline') printf '%s' '// text' >"$adapter_fixture/$shared_rel" ;;
+    empty) : >"$adapter_fixture/$shared_rel" ;;
+    marker) printf '%s\n' '// a' '// END GENERATED HOOK PROCESS BOOTSTRAP' >"$adapter_fixture/$shared_rel" ;;
+  esac
+  before=$(cat "$adapter_fixture/$adapter_rel")
+  "$adapter_sync" >/dev/null 2>&1
+  _assert_exit "adapter sync: a shared source with a defect ($defect) is refused" 1 "$?"
+  _assert_eq "adapter sync: and the copy is untouched ($defect)" "$before" "$(cat "$adapter_fixture/$adapter_rel")"
+done
+cp "$AGENTGUARD_ROOT/$shared_rel" "$adapter_fixture/$shared_rel"
+
+# A merge resolved badly: the first block lost its end, a second one follows.
+{
+  grep -v '^// END GENERATED' "$AGENTGUARD_ROOT/$adapter_rel"
+  awk '/^\/\/ BEGIN GENERATED/ { on = 1 } on { print } /^\/\/ END GENERATED/ { on = 0 }' "$AGENTGUARD_ROOT/$adapter_rel"
+} >"$adapter_fixture/$adapter_rel"
+before=$(cat "$adapter_fixture/$adapter_rel")
+"$adapter_sync" >/dev/null 2>&1
+_assert_exit "adapter sync: a lost end marker is refused" 1 "$?"
+_assert_eq "adapter sync: and drops none of the adapter's own code" "$before" "$(cat "$adapter_fixture/$adapter_rel")"
+
+cp "$AGENTGUARD_ROOT/$adapter_rel" "$adapter_fixture/$adapter_rel"
+cp "$AGENTGUARD_ROOT/$adapter_rel" "$adapter_fixture/${adapter_rel%/*}/other.js"
+adapter_output=$("$adapter_sync" --check 2>&1)
+_assert_exit "adapter sync: a copy under another name fails the check" 1 "$?"
+_assert_contains "adapter sync: and is named" "missing manifest entry: ${adapter_rel%/*}/other.js" "$adapter_output"
+rm "$adapter_fixture/${adapter_rel%/*}/other.js"
+
 _outside_block "$AGENTGUARD_ROOT/$adapter_rel" >"$adapter_fixture/$adapter_rel"
 "$adapter_sync" --check >/dev/null 2>&1
 _assert_exit "adapter sync: an adapter without the block fails the check" 1 "$?"
