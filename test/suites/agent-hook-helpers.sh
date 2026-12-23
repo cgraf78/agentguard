@@ -26,8 +26,7 @@ export MOCK_AGENT_PID=9004242 MOCK_WRAPPER_PID=9004243
 # hermetic regardless of which agent runs the suite. Tests that need a signal set
 # it explicitly in their own subshell.
 unset CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CURRENT_SESSION_ID \
-  CODEX_THREAD_ID CODEX_INTERNAL_ORIGINATOR_OVERRIDE GEMINI_PROJECT_DIR \
-  GEMINI_SESSION_ID MUSE_SESSION_ID \
+  CODEX_THREAD_ID CODEX_INTERNAL_ORIGINATOR_OVERRIDE MUSE_SESSION_ID \
   GROK_SESSION_ID GROK_HOOK_EVENT GROK_WORKSPACE_ROOT GROK_HOOK_NAME AGENT \
   AI_AGENT PI_SESSION_ID \
   HIVE_MEMORY_HOOK_ACTIVE
@@ -278,19 +277,6 @@ _run_hook_without_user() {
     TMPDIR="$TEST_TMPDIR"
     AGENTGUARD_NAME="agent"
     CODEX_THREAD_ID=
-  )
-  _run_hook_env "$@"
-}
-
-# Run a hook with Gemini env vars instead of Claude. Same capture contract.
-_run_hook_gemini() {
-  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
-  local _RUN_HOOK_ENV=(
-    GEMINI_PROJECT_DIR="$TEST_TMPDIR"
-    AGENTGUARD_SESSION_ID=
-    CLAUDE_CODE_CURRENT_SESSION_ID=
-    AGENTGUARD_NAME="gemini"
-    TMPDIR="$TEST_TMPDIR"
   )
   _run_hook_env "$@"
 }

@@ -173,7 +173,7 @@ fingerprint of that very tool, since a prompted tool returns only after its
 prompt is answered. A parallel sibling's result, which can arrive while the
 dialog is still open, has another fingerprint and clears nothing, and so
 does any result for a prompt raised without one (a question, an
-elicitation, an OpenCode or Gemini CLI prompt, a stale request); an
+elicitation, an OpenCode prompt, a stale request); an
 elicitation also clears on its answer notification (see
 .BR agent-hook-notification (1)). While no
 flag exists a tool result costs the same single file test, and a flag
@@ -214,10 +214,6 @@ no
 either;
 .BR agent-hook-notification (1)
 reads both from there.
-Gemini CLI reports tools as
-.BR BeforeTool ,
-which this hook does not observe, so its waiting mark lasts until the turn
-ends.
 .PP
 For Claude, each subagent or teammate turn keeps the pane busy from its
 .B SubagentStart

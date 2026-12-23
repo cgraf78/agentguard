@@ -8,8 +8,8 @@
 **Guardrails and an audit trail for AI coding agents.**
 
 AgentGuard is a set of hook scripts that sit between your coding agent and
-your machine. One implementation covers Claude Code, Codex, Gemini CLI, Grok,
-Muse, OpenCode, and Pi, so every agent you run gets the same policy.
+your machine. One implementation covers Claude Code, Codex, Grok, Muse,
+OpenCode, and Pi, so every agent you run gets the same policy.
 
 - **Before a tool call runs**, it blocks the classic footguns: `rm -rf ~`,
   `git push --force`, `git reset --hard`, `sudo`, `chmod 777`, edits to `.env`
@@ -168,8 +168,7 @@ if you use it.
 - `share/agentguard/shell.sh` is a stable no-op shell loader for integration
   harnesses that source each dependency's shell API uniformly.
 - `share/agentguard/integrations/` contains canonical native hook fragments for
-  Claude Code, Codex, Gemini CLI, Grok, and Muse, plus the OpenCode and Pi runtime
-  adapters.
+  Claude Code, Codex, Grok, and Muse, plus the OpenCode and Pi runtime adapters.
 - `agent-hook-pre-edit` warns after `AGENTGUARD_EDIT_CHURN_WARN` edits to a
   file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits, counting only
   edits from the last `AGENTGUARD_EDIT_CHURN_WINDOW_MIN` minutes. Defaults are
@@ -296,7 +295,6 @@ AgentGuard publishes native, policy-free integration assets:
 | Shared lifecycle | `share/agentguard/integrations/_shared/reconcile-hooks.jq` |
 | Claude Code | `share/agentguard/integrations/claude/hooks.json` |
 | Codex | `share/agentguard/integrations/codex/hooks.toml` |
-| Gemini CLI | `share/agentguard/integrations/gemini/hooks.json` |
 | Grok | `share/agentguard/integrations/grok/hooks.json` |
 | Muse | `share/agentguard/integrations/muse/hooks.json` |
 | OpenCode | `share/agentguard/integrations/opencode/agentguard.js` |
@@ -326,6 +324,10 @@ The Pi extension does the same for Pi 1.2.0 and later, and starts hooks with the
 same code. A Stop hook that exits 2 does continue a Pi turn. Its
 [README](share/agentguard/integrations/pi/README.md) lists what it guards and
 what it cannot cover.
+
+AgentGuard no longer supports the Gemini CLI. If you had merged its fragment,
+remove the hooks whose command contains `AGENTGUARD_NAME=gemini` from
+`~/.gemini/settings.json`.
 
 ## Examples
 
@@ -433,8 +435,8 @@ needs, as the value of tmux-tools' pending mark: `done` when a turn finished
 (a ringing Stop, or a notification AgentGuard does not classify), `waiting`
 when the agent needs an answer (a Notification of type `permission_prompt`,
 `elicitation_dialog` or `elicitation_url_dialog`, either key spelling,
-Muse's `question_prompt`, Gemini CLI's `ToolPermission`, and the
-`PermissionRequest` that Codex and the OpenCode adapter deliver), and
+Muse's `question_prompt`, and the `PermissionRequest` that Codex and the
+OpenCode adapter deliver), and
 `blocked` when a root turn fails (`StopFailure`, if it wins the prompt cycle's
 single bell). A glance acknowledges `done`; `waiting` and `blocked` stay until
 the agent moves on. The next tool of the actor that raised `waiting` (the root
@@ -447,7 +449,7 @@ No `PermissionRequest` names a call id, so `agent-hook-telemetry` records
 each one's actor and a fingerprint of its tool (the tool name and a hash of
 `tool_input` without `description`, `answers` and `annotations`, which only
 one side carries), and only the same actor's matching result clears the
-prompt. A question, an OpenCode or Gemini CLI prompt, or a prompt whose
+prompt. A question, an OpenCode prompt, or a prompt whose
 request is stale has no fingerprint and waits for the other clearers. An MCP
 elicitation clears silently once Claude reports its answer (an
 `elicitation_response` Notification for accept, decline or cancel, or
@@ -475,9 +477,8 @@ tracked, even from a turn the hooks did not see start. A per-session
 costs one builtin file test while nothing is sticky.
 Marks are set before the flag and cleared after it is removed, and clears are
 conditional (`term-pane-mark clear pending --if`), so a `done` or failed-command
-mark is never erased. Gemini CLI reports tools as `BeforeTool`, which
-AgentGuard does not observe, so its `waiting` lasts until the turn ends. After
-you answer a prompt, `waiting` stays until the prompted tool returns, the
+mark is never erased. After you answer a prompt, `waiting` stays until the
+prompted tool returns, the
 agent's next tool, or the end of its turn, since no hook reports the answer
 itself; approving a long-running command keeps it yellow while that command
 runs. Muse runs no tool hooks for its question dialog, so an answered
@@ -576,7 +577,7 @@ while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries
 
 Extension scripts are sourced, not executed:
 
-- `-<agent>` files (for example `-claude`, `-codex`, `-gemini`, `-grok`,
+- `-<agent>` files (for example `-claude`, `-codex`, `-grok`,
   `-muse`, or `-opencode`) are selected by appending the detected agent name to
   the hook's filename, so any runtime identity can have its own extension.
 - `-work` files are a second, site-local extension slot, for example for an
@@ -653,9 +654,9 @@ it. Grok and Muse still put their own `GROK_SESSION_ID` or `MUSE_SESSION_ID`
 before the JSON id, which can name a subagent or side session. Without JSON,
 Codex uses
 `CODEX_THREAD_ID` or its parent process key; Grok uses `GROK_SESSION_ID`,
-then its nearest `grok` ancestor key, then `grok-$PPID`; Muse uses `MUSE_SESSION_ID`; Claude uses
-`CLAUDE_CODE_CURRENT_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`; and Gemini uses
-its nearest `gemini` ancestor key or `gemini-$PPID`. Any remaining hook uses
+then its nearest `grok` ancestor key, then `grok-$PPID`; Muse uses
+`MUSE_SESSION_ID`; and Claude uses `CLAUDE_CODE_CURRENT_SESSION_ID` or
+`CLAUDE_CODE_SESSION_ID`. Any remaining hook uses
 the pid of its nearest `muse` ancestor when that is the closest agent
 process (covering id-less Muse), and otherwise falls back to `$$` (for
 example id-less Claude or OpenCode).
@@ -756,8 +757,9 @@ To add a new managed agent runtime:
   whole agent turn, and polling the agent's own background-task output is
   pointless when the host notifies on completion. A sleep backgrounded with
   `&` (alone or in a backgrounded list or pipeline), a tool call the host runs
-  in the background (Claude Code `run_in_background`, Gemini CLI
-  `is_background`), and `sleep` text inside quotes, heredocs, or `echo` stay
+  in the background (Claude Code `run_in_background`, Grok
+  `is_background`), and `sleep` text
+  inside quotes, heredocs, or `echo` stay
   silent. The check is pure Bash string work on the fast path; the background
   flag costs one `jq` call, and only after a long sleep has matched.
   Background detection is a deliberate heuristic with known misses in both

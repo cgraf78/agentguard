@@ -27,7 +27,6 @@ _run_hook_unmanaged() {
     -u AGENT
     -u CODEX_THREAD_ID
     -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE
-    -u GEMINI_PROJECT_DIR
     -u GROK_SESSION_ID
     -u CLAUDE_CODE_CURRENT_SESSION_ID
     -u CLAUDE_CODE_SESSION_ID
@@ -988,7 +987,7 @@ env = os.environ.copy()
 scrub = ["AGENTGUARD_NAME", "AGENTGUARD_SESSION_ID", "CODEX_THREAD_ID",
          "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "GROK_SESSION_ID",
          "CLAUDE_CODE_CURRENT_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
-         "GEMINI_PROJECT_DIR", "MUSE_SESSION_ID", "AGENT"]
+         "MUSE_SESSION_ID", "AGENT"]
 for key in scrub:
     env.pop(key, None)
 env.update({"TMPDIR": tmpdir, "NO_COLOR": "1",

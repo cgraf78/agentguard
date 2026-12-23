@@ -2,8 +2,8 @@
 
 `agentguard` owns shared helper code for `agent-hook-*` scripts. `shdeps`
 installs the executable files in `bin/` as PATH-visible symlinks.
-The hooks are agent-agnostic and work with Claude Code, Codex, Gemini CLI,
-Grok, Muse, OpenCode, or another tool that follows the same hook protocol.
+The hooks are agent-agnostic and work with Claude Code, Codex, Grok, Muse,
+OpenCode, or another tool that follows the same hook protocol.
 Muse validates hook output strictly, so it receives the Codex-style
 `hookSpecificOutput.additionalContext` shape with no legacy `context` field
 and no `suppressOutput` (see `_hook_strict_output_agent`).
@@ -135,7 +135,7 @@ The three functions deliberately separate detection from policy:
   best runtime session id. Runtimes without a native id use a namespaced
   parent-process fallback. The optional namespace lets a caller label only a
   generic fallback without reimplementing runtime precedence; native ids and
-  Codex, Claude, Gemini, Grok, Muse, or Pi fallbacks remain runtime-owned. With neither a
+  Codex, Claude, Grok, Muse, or Pi fallbacks remain runtime-owned. With neither a
   detected runtime nor a caller namespace, an ordinary human shell returns
   status 1 without output.
 
@@ -219,8 +219,8 @@ their usual behavior when the marker is unset or differs from `1`.
 Notifications pass tmux-tools the kind of attention: `done` for a ringing Stop
 and unclassified notifications, `waiting` for permission prompts and questions
 (Notification `permission_prompt`, `elicitation_dialog` or
-`elicitation_url_dialog`, Muse `question_prompt`, Gemini `ToolPermission`,
-Codex and OpenCode `PermissionRequest`), and
+`elicitation_url_dialog`, Muse `question_prompt`, Codex and OpenCode
+`PermissionRequest`), and
 `blocked` for a root
 `StopFailure` that wins the prompt cycle's bell. Waiting and blocked are
 sticky: the session's `attention-sticky` flag (`<kind> <actor>`, the actor
@@ -250,8 +250,7 @@ result does not. An MCP elicitation's raise records `<actor> elicitation`
 there instead, and Claude's `elicitation_response` or `elicitation_complete`
 Notification from that actor clears its `waiting` without ringing. Older
 tmux-tools that reject `--kind` get the plain bell; a rejected `--if` only
-drops the flag. Gemini's `BeforeTool` is not observed, so its waiting lasts
-until the turn ends.
+drops the flag.
 
 Busy marks use length-prefixed session/turn generation tokens when provided, preventing a late
 Stop from clearing newer work. The same cached foreground/identity policy
@@ -312,7 +311,7 @@ while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries
 
 Extension scripts are sourced, not executed:
 
-- `-<agent>` files (for example `-claude`, `-codex`, `-gemini`, `-grok`,
+- `-<agent>` files (for example `-claude`, `-codex`, `-grok`,
   `-muse`, or `-opencode`) are selected by appending the detected agent name to
   the hook's filename, so any runtime identity can have its own extension.
 - `-work` files are environment-specific overlays.
@@ -410,9 +409,9 @@ it. Grok and Muse still put their own `GROK_SESSION_ID` or `MUSE_SESSION_ID`
 before the JSON id, which can name a subagent or side session. Without JSON,
 Codex uses
 `CODEX_THREAD_ID` or its parent process key; Grok uses `GROK_SESSION_ID`,
-then its nearest `grok` ancestor key, then `grok-$PPID`; Muse uses `MUSE_SESSION_ID`; Claude uses
-`CLAUDE_CODE_CURRENT_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`; and Gemini uses
-its nearest `gemini` ancestor key or `gemini-$PPID`. Any remaining hook uses
+then its nearest `grok` ancestor key, then `grok-$PPID`; Muse uses
+`MUSE_SESSION_ID`; and Claude uses `CLAUDE_CODE_CURRENT_SESSION_ID` or
+`CLAUDE_CODE_SESSION_ID`. Any remaining hook uses
 the pid of its nearest `muse` ancestor when that is the closest agent
 process (covering id-less Muse), and otherwise falls back to `$$` (for
 example id-less Claude or OpenCode).

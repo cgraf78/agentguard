@@ -127,7 +127,7 @@ _HOOK_TELEMETRY_JQ_ENDED='
 # NAME_MAX. Session ids are untrusted input (payload JSON, runtime env), and
 # the read-side CLI parses tab-separated rows and prints keys to terminals, so
 # control characters must never reach a directory name. Real runtime ids
-# (UUIDs, `ses_...`, `gemini-<pid>`) already fit and pass through unchanged.
+# (UUIDs, `ses_...`, `codex-<pid>`) already fit and pass through unchanged.
 _hook_telemetry_component() {
   # C locale: [[:alnum:]] is ASCII-only and the length cap counts bytes, so
   # the result is the same everywhere and always fits NAME_MAX (a UTF-8
@@ -147,12 +147,10 @@ _hook_telemetry_component() {
 # named by $1, for detected agent $2 (no subshell: this runs on every hook
 # exit). Guard state keys are tuned so a tool shell and its hooks agree inside
 # one live process, which is the wrong trade-off for records kept for months:
-#   - Gemini's state key is its CLI pid. Pids recycle within the retention
-#     window, and every session `/clear` starts in one process shares it, so
-#     unrelated sessions would merge. Gemini puts its real session id in every
-#     payload (and in GEMINI_SESSION_ID), so records use that.
-#   - Muse's launcher falls back to its pid when MUSE_SESSION_ID is unset, so
-#     the payload's session id is preferred there too.
+#   - Muse's launcher falls back to its pid when MUSE_SESSION_ID is unset. Pids
+#     recycle within the retention window, and every session started in one
+#     process shares it, so unrelated sessions would merge. The payload's
+#     session id is preferred there.
 #   - Grok suffixes subagent state keys so concurrent children keep separate
 #     circuit breakers. Claude and Muse subagent events carry the parent
 #     session id, so Grok records file under the parent too; the child key
@@ -163,7 +161,6 @@ _hook_telemetry_component() {
 _hook_telemetry_key() {
   local candidate=''
   case "${2:-}" in
-    gemini) candidate="${_HOOK_INPUT_SESSION:-${GEMINI_SESSION_ID:-}}" ;;
     muse) candidate="${MUSE_SESSION_ID:-$_HOOK_INPUT_SESSION}" ;;
     grok)
       candidate="${GROK_SESSION_ID:-${AGENTGUARD_SESSION_ID:-}}"

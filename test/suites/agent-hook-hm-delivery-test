@@ -249,7 +249,7 @@ _assert_eq "muse: existing context is subtracted from the stdout budget" "1" \
   "$((budget > 0 && budget < 16304))"
 
 # Runtimes without a delivery policy, one of them unknown to AgentGuard.
-for agent in gemini grok example-agent; do
+for agent in grok example-agent; do
   _delivery_case
   _run_hook agent-hook-prompt-submit "$agent" "s-$agent" "$(_prompt_payload "s-$agent")" >/dev/null
   _assert_contains "$agent prompt: hm still called" "--text check the deploy" "$(_log)"

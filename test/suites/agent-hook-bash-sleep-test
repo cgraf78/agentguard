@@ -123,9 +123,11 @@ for _sleep_command in 'sleep 300' 'sleep 300; cat out.log'; do
     "$(jq -nc --arg c "$_sleep_command" \
       '{"tool_input":{"command":$c,"run_in_background":true}}')"
 done
-# Gemini CLI's shell tool spells the same flag is_background.
+# Grok's shell tool spells the same flag is_background.
 _assert_sleep_silent "is_background: sleep 300" \
-  '{"tool_input":{"command":"sleep 300","is_background":true}}'
+  '{"toolName":"run_terminal_command","toolInput":{"command":"sleep 300","is_background":true}}'
+_run_hook "$PRE_BASH" '{"toolName":"run_terminal_command","toolInput":{"command":"sleep 300","is_background":false}}'
+_assert_contains "is_background false: warns" "$SLEEP_WARNING" "$HOOK_STDERR"
 # An explicit false is still a foreground call.
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"sleep 300","run_in_background":false}}'
 _assert_contains "run_in_background false: warns" "$SLEEP_WARNING" "$HOOK_STDERR"
