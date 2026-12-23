@@ -143,6 +143,15 @@ _assert_eq "a fragment that both scans find is listed once" "1" \
     _hook_executable_fragments "$2" | grep -c "git reset"
   ' _ "$AGENTGUARD_ROOT/lib/agentguard" $'# one\nls\ngit reset --hard')"
 
+# Extensions read the list in order: what ran before a command, and which
+# command comes first.
+_assert_eq "fragments are listed in the order they run, then what only the code shows" \
+  $'say -m "$(cat <<\'E\' body E )"\ncat <<\'E\'\nbash -c "a; b # c"\na\nb # c\nb\nlast\nsay -m "$(cat  )"\ncat' \
+  "$(AGENTGUARD_PROCESS_DETECT=0 bash -c '
+    source "$1/hook-helpers.sh"
+    source "$1/hook-command-classifier.sh"
+    _hook_executable_fragments "$2"
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard" $'say -m "$(cat <<\'E\'\nbody\nE\n)"\nbash -c "a; b # c"\nlast')"
 _assert_eq "a payload that both readings of a body find is listed once" "1" \
   "$("$AGENTGUARD_ROOT/bin/agentguard-classify-command" --json $'cat <<E\n"$(id)"\nE' | jq '[.commands[] | select(.command == "id")] | length')"
 
