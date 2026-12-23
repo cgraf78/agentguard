@@ -81,7 +81,7 @@ for _wrapped in 'command -p git reset --hard' 'command -p -- git reset --hard' '
   'true; command -p git reset --hard' 'time -p git reset --hard' 'command -p env A=1 git reset --hard' 'command -p sudo git reset --hard' \
   'noglob git reset --hard' 'nocorrect git reset --hard' 'true; nocorrect git reset --hard' 'noglob rm -rf /' \
   'builtin command git reset --hard' 'coproc git reset --hard' 'eval git reset --hard' 'env git reset --hard' \
-  'ionice git reset --hard' 'ionice -c3 git reset --hard' 'ionice -c 2 -n 7 git reset --hard' 'ionice -tc 3 git reset --hard' \
+  'nohup -- git reset --hard' 'ionice git reset --hard' 'ionice -c3 git reset --hard' 'ionice -c 2 -n 7 git reset --hard' 'ionice -tc 3 git reset --hard' \
   'ionice --class idle git reset --hard' 'ionice --classd 7 git reset --hard' 'ionice --class=3 -- git reset --hard' \
   '/usr/bin/ionice -c3 nice -n 19 git reset --hard' 'nice ionice -c3 git reset --hard' \
   'setsid git reset --hard' 'setsid -f -w git reset --hard' 'setsid --fork git reset --hard' 'setsid sudo git reset --hard' \

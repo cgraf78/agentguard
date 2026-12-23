@@ -3339,7 +3339,8 @@ _skip_execution_wrapper() {
       done
       ;;
     nohup)
-      # nohup takes no options; the very next word is the command.
+      # nohup takes no options; the next word is the command.
+      [[ ${words[$i]:-} != -- ]] || ((i++))
       ;;
     nice)
       while [ "$i" -lt "${#words[@]}" ]; do
@@ -3370,7 +3371,6 @@ _skip_execution_wrapper() {
     ionice | setsid | stdbuf | caffeinate)
       # Only these options take the next word (GNU long options may be
       # shortened); a value may also be attached.
-      # `ionice -p` and `caffeinate -w` name processes and run nothing.
       local takes_value
       case "$wrapper" in
         ionice) takes_value='^(-[a-z]*[cn]|--cl[a-z]*)$' ;;
