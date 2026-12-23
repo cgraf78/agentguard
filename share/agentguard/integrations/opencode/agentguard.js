@@ -214,6 +214,16 @@ function hookEnvironment(overrides = {}) {
   return { ...environment, ...overrides };
 }
 
+// Where a hook looks for the programs it calls. An agent started by a service or
+// an editor can have a minimal PATH, so the usual install directories follow
+// the caller's own entries. The declarative fragments append the same list.
+function hookPath() {
+  const home = process.env.HOME ?? process.env.USERPROFILE;
+  const fallback = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+  if (home) fallback.unshift(path.join(home, ".local", "bin"));
+  return [process.env.PATH, ...fallback].filter(Boolean).join(path.delimiter);
+}
+
 function appendOutputContext(output, contexts) {
   const context = appendContext("", contexts);
   if (!context) return;
@@ -518,6 +528,7 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
       cwd: directory,
       detached: grouped,
       env: hookEnvironment({
+        PATH: hookPath(),
         AGENTGUARD_NAME: runtimeName,
         AGENTGUARD_SESSION_ID: sessionID,
         // advisory() logs a Stop hook's exit 2 and the turn still ends, so
@@ -668,6 +679,7 @@ function spawnRecorder(command, body, directory, sessionID, runtimeName) {
       cwd: directory,
       detached: grouped,
       env: hookEnvironment({
+        PATH: hookPath(),
         AGENTGUARD_NAME: runtimeName,
         AGENTGUARD_SESSION_ID: sessionID,
       }),

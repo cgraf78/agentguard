@@ -186,12 +186,17 @@ for runtime, events in expected.items():
             timeout = 10
         groups.append((matcher, TELEMETRY, timeout))
 
+# An agent started by a service or an editor may not have the hooks' directory
+# on PATH. A hook that cannot be found is only a non-blocking error to the
+# runtime, so every guard would be off without a word.
+FALLBACK_PATH = 'PATH="${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" '
+
 identity_prefixes = {
-    "claude": 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=claude AGENTGUARD_SESSION_ID="${CLAUDE_CODE_CURRENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}" ',
-    "codex": 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=codex AGENTGUARD_SESSION_ID="${CODEX_THREAD_ID:-}" ',
-    "gemini": 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID="gemini-${PPID}" ',
-    "muse": 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=muse AGENTGUARD_SESSION_ID="${MUSE_SESSION_ID:-$PPID}" ',
-    "grok": 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="${GROK_SESSION_ID:-}" ',
+    "claude": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=claude AGENTGUARD_SESSION_ID="${CLAUDE_CODE_CURRENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}" ',
+    "codex": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=codex AGENTGUARD_SESSION_ID="${CODEX_THREAD_ID:-}" ',
+    "gemini": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID="gemini-${PPID}" ',
+    "muse": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=muse AGENTGUARD_SESSION_ID="${MUSE_SESSION_ID:-$PPID}" ',
+    "grok": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="${GROK_SESSION_ID:-}" ',
 }
 
 paths = {
@@ -300,6 +305,99 @@ PY
 asset_status=$?
 
 _assert_exit "native assets preserve each runtime contract" 0 "$asset_status"
+
+# Run every registered command as a runtime would, without the hooks on PATH.
+# Stubs stand in for the hooks and report what they were started with.
+python3 - "$root" <<'PY'
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+root = pathlib.Path(sys.argv[1])
+assets = root / "share/agentguard/integrations"
+failures = []
+with tempfile.TemporaryDirectory() as scratch:
+    home = pathlib.Path(scratch) / "home with space"
+    bin_dir = home / ".local/bin"
+    first = pathlib.Path(scratch) / "first"
+    bin_dir.mkdir(parents=True)
+    first.mkdir()
+    for hook in (root / "bin").glob("agent-hook-*"):
+        for directory, answer in ((bin_dir, "installed"), (first, "caller")):
+            stub = directory / hook.name
+            stub.write_text(
+                '#!/bin/sh\nprintf "%s|%s|%s|%s" ' + answer
+                + ' "${0##*/}" "$AGENTGUARD_NAME" "$PATH"\n'
+            )
+            stub.chmod(0o755)
+
+    def run(shell, command, path):
+        env = {"HOME": str(home), "BASH_ENV": "/nonexistent/startup"}
+        if path is not None:
+            env["PATH"] = path
+        result = subprocess.run(
+            [*shell, "-c", command], env=env, capture_output=True, text=True, timeout=30
+        )
+        return result.stdout, result.stderr.strip()
+
+    shells = [["/bin/sh"]] + [
+        [found] for name in ("bash", "dash", "zsh") if (found := shutil.which(name))
+    ]
+    for runtime in ("claude", "codex", "gemini", "muse", "grok"):
+        source = next((assets / runtime).glob("hooks.*"))
+        data = tomllib.loads(source.read_text()) if source.suffix == ".toml" else json.loads(source.read_text())
+        commands = sorted({
+            hook["command"]
+            for groups in data["hooks"].values()
+            for group in groups
+            for hook in group["hooks"]
+        })
+        guard = next(command for command in commands if command.endswith(" agent-hook-pre-bash"))
+        cases = [(["/bin/sh"], command, "") for command in commands]
+        cases += [
+            (shell, guard, path)
+            for shell in shells
+            for path in ("", None, "/usr/bin:/bin", "/nonexistent")
+        ]
+        for shell, command, path in cases:
+            hook = command.rsplit(" ", 1)[-1]
+            output, error = run(shell, command, path)
+            if not output.startswith(f"installed|{hook}|{runtime}|"):
+                failures.append(f"{runtime} {hook} via {shell[0]} with PATH={path!r}: {output or error}")
+            elif not {str(bin_dir), "/usr/bin", "/bin"} <= set(output.split("|", 3)[3].split(":")):
+                failures.append(f"{runtime} {hook}: the hook itself gets no usable PATH: {output}")
+            # An empty entry would search the project directory for programs.
+            elif "" in output.split("|", 3)[3].split(":"):
+                failures.append(f"{runtime} {hook}: empty PATH entry: {output}")
+        # The caller's own PATH still decides when it does have the hooks.
+        output, error = run(["/bin/sh"], guard, f"{first}:/usr/bin:/bin")
+        if not output.startswith("caller|"):
+            failures.append(f"{runtime}: the caller's PATH must come first: {output or error}")
+print("\n".join(failures), file=sys.stderr)
+sys.exit(bool(failures))
+PY
+_assert_exit "every registered command finds its hook without it on PATH" 0 "$?"
+
+# The same with the real guard: it must refuse, not merely start.
+path_home=$(_tmpdir)
+mkdir -p "$path_home/.local/bin"
+ln -s "$root/bin/agent-hook-pre-bash" "$path_home/.local/bin/agent-hook-pre-bash"
+if [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] || [ -x /usr/local/bin/jq ] || [ -x /bin/jq ]; then
+  for path_runtime in claude gemini muse grok; do
+    path_command=$(jq -r '[.. | .command? | strings | select(endswith(" agent-hook-pre-bash"))][0]' \
+      "$root/share/agentguard/integrations/$path_runtime/hooks.json")
+    printf '%s' '{"session_id":"minimal-path","tool_name":"Bash","tool_input":{"command":"git push --force"}}' |
+      /usr/bin/env -i HOME="$path_home" TMPDIR="$path_home" PATH= /bin/sh -c "$path_command" \
+        >/dev/null 2>"$path_home/err"
+    _assert_eq "$path_runtime: the guard refuses a forbidden command on an empty PATH" "2|1" \
+      "$?|$(grep -c 'BLOCKED: git push --force' "$path_home/err")"
+  done
+fi
 
 reconcile_dir=$(mktemp -d 2>/dev/null || mktemp -d -t agentguard-reconcile-test) || exit 1
 trap 'rm -rf "$reconcile_dir"' EXIT

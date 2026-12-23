@@ -1287,6 +1287,43 @@ await check("treats a missing executable as advisory", async () => {
   }
 });
 
+await check("gives hooks the usual install directories on a minimal PATH", async () => {
+  const guard = path.join(home, ".local/bin/agent-hook-pre-bash");
+  const seen = path.join(root, "hook-path");
+  const savedPath = process.env.PATH;
+  const usual = [
+    path.join(home, ".local/bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ];
+  let hooks;
+  fs.renameSync(guard, `${guard}.saved`);
+  fs.writeFileSync(guard, `#!/bin/sh\nprintf '%s' "$PATH" >'${seen}'\nprintf '{}'\n`, {
+    mode: 0o755,
+  });
+  try {
+    hooks = await plugin();
+    // The caller's own entries stay first, and an unset or empty PATH adds no
+    // empty entry, which would mean the project directory.
+    for (const [caller, own] of [["/caller/bin", ["/caller/bin"]], ["", []], [undefined, []]]) {
+      if (caller === undefined) delete process.env.PATH;
+      else process.env.PATH = caller;
+      await hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "minimal", callID: `minimal-${own.length}-${caller}` },
+        { args: { command: "safe" } },
+      );
+      assert.deepEqual(fs.readFileSync(seen, "utf8").split(":"), [...own, ...usual]);
+    }
+  } finally {
+    process.env.PATH = savedPath;
+    fs.renameSync(`${guard}.saved`, guard);
+    fs.rmSync(seen, { force: true });
+    await hooks?.dispose();
+  }
+});
+
 await check("fails closed when a protected hook cannot launch", async () => {
   clearLog();
   const hookPath = path.join(home, ".local/bin/agent-hook-pre-bash");

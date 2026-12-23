@@ -29,8 +29,8 @@ different configuration-management strategies.
 | OpenCode | `opencode/agentguard.js` | Native plugin adapter |
 
 The declarative fragments deliberately contain no permissions, allowlists,
-models, MCP servers, UI preferences, paths, hostnames, or environment-specific
-policy; a hook may answer permission prompts only behind an opt-in knob.
+models, MCP servers, UI preferences, machine-specific paths, hostnames, or
+environment-specific policy; a hook may answer permission prompts only behind an opt-in knob.
 Keeping them policy-free is what makes the same assets safe to consume outside
 the repository that first needed them.
 
@@ -39,6 +39,12 @@ lowest-common-denominator schema. These runtimes differ in event vocabulary,
 matcher syntax, timeout behavior, and supported lifecycle events. Committed
 native assets make those differences visible in review and avoid hiding
 runtime-specific compatibility behind generator conditionals.
+
+Every command appends the usual install directories, `~/.local/bin` first, to
+the `PATH` it was started with. Runtimes treat a hook that cannot be found as a
+non-blocking error, so an agent started by a service, a scheduler, or an editor
+with a minimal `PATH` would otherwise run without any guard. The caller's own
+entries stay first, so nothing that already resolves changes.
 
 Every event in each declarative fragment ends with `agent-hook-telemetry`,
 registered with a match-all matcher so the audit trail covers every tool, not

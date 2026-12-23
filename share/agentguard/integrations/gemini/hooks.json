@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-session-start",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-session-start",
             "timeout": 10000,
             "type": "command"
           }
@@ -13,7 +13,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -24,7 +24,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-session-end",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-session-end",
             "timeout": 30000,
             "type": "command"
           }
@@ -33,7 +33,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -44,7 +44,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-prompt-submit",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-prompt-submit",
             "timeout": 10000,
             "type": "command"
           }
@@ -54,7 +54,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -66,7 +66,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-stop",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-stop",
             "type": "command"
           }
         ],
@@ -75,7 +75,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -87,7 +87,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-bash",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-bash",
             "timeout": 600000,
             "type": "command"
           }
@@ -97,7 +97,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-edit",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-edit",
             "timeout": 10000,
             "type": "command"
           }
@@ -107,7 +107,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-mcp",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-pre-mcp",
             "timeout": 10000,
             "type": "command"
           }
@@ -117,7 +117,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -129,7 +129,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-post-edit",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-post-edit",
             "timeout": 60000,
             "type": "command"
           }
@@ -139,7 +139,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-post-bash",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-post-bash",
             "timeout": 120000,
             "type": "command"
           }
@@ -149,7 +149,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-post-mcp",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-post-mcp",
             "timeout": 10000,
             "type": "command"
           }
@@ -159,7 +159,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -171,7 +171,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
@@ -182,7 +182,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-notification",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-notification",
             "type": "command"
           }
         ],
@@ -191,7 +191,7 @@
       {
         "hooks": [
           {
-            "command": "env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
+            "command": "PATH=\"${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID=\"gemini-${PPID}\" agent-hook-telemetry",
             "timeout": 10000,
             "type": "command"
           }
