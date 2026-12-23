@@ -146,6 +146,8 @@ for key in (
     "AGENTGUARD_PROTECTED_BARE_GIT_LAUNCHER",
 ):
     env.pop(key, None)
+# Empty, not unset: unset would read the user's own settings file.
+env["AGENTGUARD_PROTECTED_BARE_GIT_DIR"] = ""
 
 cwd = os.environ.get("AGENTGUARD_ROOT")
 payload = hook_input.encode()
