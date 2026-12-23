@@ -33,7 +33,7 @@ is opinionated, so read it before you install.
 
 | Action | What triggers it |
 | --- | --- |
-| **Block** | `rm -rf` on `/`, `~`, `$HOME`, its parent, `.`, or `..`; `sudo` and `doas`; `git reset --hard`; `git clean -f`; `git push --force` (`--force-with-lease` stays allowed), `--mirror`, and `--prune`; `chmod 777`; `kill` of PID 1, 0, or -1; interactive commands such as editors, `man`, `top`-style monitors, debuggers, and `watch`; edits to `.env`, SSH keys, `*.pem`, `.netrc`, and credential files |
+| **Block** | `rm -rf` on `/`, `~`, `$HOME`, its parent, `.`, or `..`; `sudo` and `doas`; `git reset --hard`; `git clean -f`; `git push --force` (`--force-with-lease` stays allowed), `--mirror`, and `--prune`; `chmod 777`; `kill` of PID 1, 0, or -1; interactive commands such as editors, `man`, `top`-style monitors, debuggers, and `watch`; [commands that would print a credential](#printed-credentials), such as a bare `env`; edits to `.env`, SSH keys, `*.pem`, `.netrc`, and credential files |
 | **Block (opinionated)** | `grep -r` (use `rg`), tree-walking `find` (use `fd`), and raw `git absorb` (use [`git absorb-and-rebase`](https://github.com/cgraf78/git-tools)) |
 | **Warn** | other `rm -rf`, `kill -9`, `killall`, `pkill`, world-writable `chmod`, a foreground `sleep` of 60 seconds or more (suggests `wait-until`, which ships with AgentGuard), credentials in command output, and repeated edits to one file (blocked after 10) |
 | **Remind** | review the diff before committing; commit-message format and public-repo leak checks on `git commit`; after a push or `gh pr create`, the pull request is not done until its checks pass (suggests [`git pr-watch`](https://github.com/cgraf78/git-tools) when it is installed) |
@@ -771,6 +771,19 @@ To add a new managed agent runtime:
   the foreground without `run_in_background`, because either way nobody
   receives the watcher's result; `AGENTGUARD_WATCH_BLOCK=1` blocks instead
   (see [watch obligations](docs/watch-protocol.md)).
+
+- <a id="printed-credentials"></a>`agent-hook-pre-bash` also refuses a command that would print a credential,
+  because whatever a command prints stays in transcripts and logs. It covers
+  `env`, `set`, `printenv`, `export -p`, `declare -x`, and `echo "$NAME"` while an
+  exported variable holds a value in a known token format; `/proc/PID/environ`, `ps` with the
+  environment (`ps e`), and `tmux show-environment`; and the GitHub CLI's token
+  (`gh auth token`, `gh auth status --show-token`, `hosts.yml` and token files
+  in `~/.config/gh`). The hook sends an invented credential through the rest of
+  the pipeline, so filters that drop it are fine: `env | cut -d= -f1`,
+  `env | grep '^PATH='`, `gh auth token | wc -c`. Output captured in `$(...)` or
+  piped into a program the hook does not know is allowed too. This prevents
+  accidents only: a program that reads the environment itself, or a shell on
+  another host, is not covered. The refusal names variables, never values.
 
 - `agent-hook-pre-search` dispatches file-search tool calls to agent-specific
   extensions and enforces nothing itself. `agent-hook-pre-search-muse` blocks

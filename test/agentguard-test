@@ -37,6 +37,7 @@ runtime_shell_files=(
   "$root/lib/agentguard/agentguard.sh"
   "$root/lib/agentguard/detect.sh"
   "$root/lib/agentguard/guard-bash.sh"
+  "$root/lib/agentguard/guard-credential-print.sh"
   "$root/lib/agentguard/guard-edit.sh"
   "$root/lib/agentguard/guard-mcp.sh"
   "$root/lib/agentguard/guard-search.sh"

@@ -322,6 +322,62 @@ _pre_bash_warn_long_sleep() {
   _hook_warn 'Long foreground sleep (60s or more) blocks this agent turn. To wait for a concrete condition, use `wait-until` (e.g. `wait-until --file PATH --timeout 90`, or --pattern/--in, --pid, --cmd). For a longer wait, '"$longer"' instead of a long foreground sleep or polling your own output files.'
 }
 
+# --- Printed credentials ---
+# Cheap text check: whether command $1 could print a credential from the
+# environment or a token file. guard-credential-print.sh decides; it runs only
+# for the few commands that pass here.
+_pre_bash_may_print_credentials() {
+  local text="$1" re
+  local start='(^|[^[:alnum:]_.$-])' end=$'[[:blank:]]*($|[;|&<>()}"\'`\n])'
+  # A command this long carries data, and reading it would take too long.
+  [ "${#text}" -le 65536 ] || return 1
+  case "$text" in
+    */environ* | *printenv* | *show-env* | *showenv* | *hosts.yml* | *.config/gh* | \
+      *'auth token'* | *'auth status'*-*t*)
+      return 0
+      ;;
+  esac
+  case "$text" in
+    *env*)
+      re="${start}env($end|[[:blank:]]+(-|[0-9]>))"
+      [[ "$text" =~ $re ]] && return 0
+      ;;
+  esac
+  case "$text" in
+    *export* | *declare* | *typeset* | *set*)
+      re="${start}(export|set|declare|typeset)($end|[[:blank:]]+-[A-Za-z]*[px])"
+      [[ "$text" =~ $re ]] && return 0
+      ;;
+  esac
+  case "$text" in
+    *echo*'$'* | *print*'$'*)
+      # Which variables hold a credential is decided later; its name usually
+      # says so.
+      re='\$\{?[A-Za-z0-9_]*(TOKEN|KEY|SECRET|PASS|PAT|CRED|AUTH)[A-Za-z0-9_]*(\}|:?-|[^A-Za-z0-9_]|$)'
+      [[ "$text" =~ $re ]] && return 0
+      ;;
+  esac
+  case "$text" in
+    *ps[[:blank:]]*)
+      re="${start}ps([[:blank:]]+[^[:blank:]|;&]+){0,6}[[:blank:]]+([A-Za-z]*e[A-Za-z]*|-[A-Za-z]*E[A-Za-z]*)($end|[[:blank:]])"
+      [[ "$text" =~ $re ]] && return 0
+      ;;
+  esac
+  return 1
+}
+
+_HOOK_CREDENTIAL_PRINT_LOADED=''
+if _pre_bash_may_print_credentials "$AGENTGUARD_CMD_TRIMMED"; then
+  # The classifier finds a command behind its wrappers. Source it here and not
+  # in a function, where its tables (`declare -A`) would be local.
+  # shellcheck source=hook-command-classifier.sh
+  source "$_HOOK_BIN_DIR/../lib/agentguard/hook-command-classifier.sh" ||
+    _hook_fail_closed 'cannot load hook-command-classifier.sh'
+  _hook_load_module _HOOK_CREDENTIAL_PRINT_LOADED guard-credential-print.sh _HOOK_CREDENTIAL_PRINT_MODULE_READY ||
+    _hook_fail_closed 'cannot load guard-credential-print.sh'
+  _credential_print_block "$AGENTGUARD_CMD_TRIMMED"
+fi
+
 if _pre_bash_needs_classifier "$AGENTGUARD_CMD_TRIMMED"; then
   _pre_bash_command_bytes 2>/dev/null
   [ "$_PRE_BASH_BYTES" -le "$_PRE_BASH_MAX_BYTES" ] ||
@@ -332,7 +388,8 @@ if _pre_bash_needs_classifier "$AGENTGUARD_CMD_TRIMMED"; then
   # A failed source would leave every guard below calling missing
   # functions, which Bash reports and then continues past to an allow.
   # shellcheck source=hook-command-classifier.sh
-  source "$_HOOK_BIN_DIR/../lib/agentguard/hook-command-classifier.sh" ||
+  declare -F _fragment_command_index_from_words >/dev/null ||
+    source "$_HOOK_BIN_DIR/../lib/agentguard/hook-command-classifier.sh" ||
     _hook_fail_closed 'cannot load hook-command-classifier.sh'
   _pre_bash_limit "${AGENTGUARD_CLASSIFY_TIMEOUT:-}" 30 3600 _PRE_BASH_CLASSIFY_TIMEOUT
   _AGENTGUARD_DEADLINE=$((SECONDS + _PRE_BASH_CLASSIFY_TIMEOUT))

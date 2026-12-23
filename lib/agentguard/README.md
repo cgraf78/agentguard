@@ -58,7 +58,10 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   of `hook-helpers.sh`. `hook-grep-mask.sh` (the `grep -r` guard's
   substitution mask) is likewise loaded by `agent-hook-pre-bash` only when a
   grep with a substitution already looks recursive; a module that fails to
-  load blocks the call as an internal error. Extensions may call the stubbed
+  load blocks the call as an internal error. The same holds for
+  `guard-credential-print.sh`, which refuses commands that would print a
+  credential; it loads for a command that names a place holding some, and
+  reads its pipelines with `shell-pipelines.awk`. Extensions may call the stubbed
   entry points (`_hook_hm_session_start`, `_hook_hm_prompt_submit`,
   `_hook_hm_context_reset`, `_hook_hm_project_hint`, `_hook_timeout_prefix`,
   `_hook_trap_signals`, and `_hook_phase_rename`) and the Hive Memory helpers

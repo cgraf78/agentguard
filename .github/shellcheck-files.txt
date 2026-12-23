@@ -30,6 +30,7 @@ program	support/live-copy
 program	lib/agentguard/agentguard.sh
 program	lib/agentguard/detect.sh
 program	lib/agentguard/guard-bash.sh
+program	lib/agentguard/guard-credential-print.sh
 program	lib/agentguard/guard-edit.sh
 program	lib/agentguard/guard-mcp.sh
 program	lib/agentguard/guard-search.sh
@@ -60,6 +61,7 @@ program	test/suites/agent-bash-reexec-test
 program	test/suites/agent-command-classifier-test
 program	test/suites/agent-churn-bypass-test
 program	test/suites/agent-hook-attention-test
+program	test/suites/agent-hook-bash-credential-print-test
 program	test/suites/agent-hook-bash-fast-test
 program	test/suites/agent-hook-bash-bounds-test
 program	test/suites/agent-hook-bash-find-grep-test
