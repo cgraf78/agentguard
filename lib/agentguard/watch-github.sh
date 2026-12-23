@@ -322,13 +322,17 @@ _hook_gh_push_scopes() {
 # and in the background post-bash sees the call before the push or the new
 # pull request exists.
 _hook_gh_watch_chain() {
-  local fragment word sub index
-  local -a words=()
   case "${AGENTGUARD_CMD_TRIMMED:-}" in
     *push* | *pr-open* | *pr-submit* | *pr-restack* | *pr-sync-stack* | *gh*) ;;
     *) return 1 ;;
   esac
-  _hook_load_code_fragments "$AGENTGUARD_CMD_TRIMMED"
+  _hook_scan_code_first "$AGENTGUARD_CMD_TRIMMED" _hook_gh_watch_chain_in "$1"
+}
+
+# _hook_gh_watch_chain_in <variable> <fragments>
+_hook_gh_watch_chain_in() {
+  local fragment word sub index
+  local -a words=()
   while IFS= read -r fragment; do
     case "$fragment" in
       *push* | *pr-open* | *pr-submit* | *pr-restack* | *pr-sync-stack*)
@@ -364,7 +368,7 @@ _hook_gh_watch_chain() {
         *) break ;;
       esac
     done
-  done <<<"$_HOOK_CODE_FRAGMENTS"
+  done <<<"$2"
   return 1
 }
 
@@ -672,14 +676,17 @@ _hook_gh_git_runs() {
 # (_hook_gh_mark_ended_arms) for the watch pass to drop. Succeeds when any
 # of them was.
 _hook_gh_classify() {
+  _hook_load_command_classifier || return 1
+  _hook_scan_code_first "$1" _hook_gh_classify_fragments
+}
+
+_hook_gh_classify_fragments() {
   local fragment found=1 key
   local -a ends=()
   _HOOK_GH_W_CREATES='' _HOOK_GH_W_PUSH='' _HOOK_GH_W_PUSH_FRAGMENT=''
   _HOOK_GH_W_STARTS='' _HOOK_GH_W_ENDS=''
   _HOOK_GH_W_TARGETS=()
   _HOOK_GH_W_ENDED_ARMS=' '
-  _hook_load_command_classifier || return 1
-  _hook_load_code_fragments "$1"
   while IFS= read -r fragment; do
     if _git_subcommand_is "$fragment" push; then
       if _hook_gh_push_updates "$fragment"; then
@@ -737,7 +744,7 @@ _hook_gh_classify() {
           ;;
       esac
     fi
-  done <<<"$_HOOK_CODE_FRAGMENTS"
+  done <<<"$1"
   [ "${#ends[@]}" -eq 0 ] || _hook_gh_mark_ended_arms ${ends[@]+"${ends[@]}"}
   return "$found"
 }

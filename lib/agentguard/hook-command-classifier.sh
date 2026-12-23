@@ -1290,7 +1290,11 @@ _flush_active_heredoc_payloads() {
   # text, so EOF must be treated as a delimiter for classification purposes.
   [ "$active" -eq 1 ] || return 0
   _heredoc_body_payloads "$body"
-  [ -z "$_HOOK_CODE_TEXT_OFF$_HOOK_CODE_ONLY" ] || return 0
+  [ -z "$_HOOK_CODE_ONLY" ] || return 0
+  # Quotes in a body are ordinary text, yet reading them as quotes can reach a
+  # deeper heredoc that the reading above stops at. Keep what either finds.
+  [[ "$body" != *[\'\"]* ]] || _executable_expansion_payloads "$body"
+  [ -z "$_HOOK_CODE_TEXT_OFF" ] || return 0
   # The body was cleaned as well, so look at the original too.
   _hook_code_text "$body" 1 heredoc
   [ "$_HOOK_CODE_TEXT" = "$body" ] || _executable_expansion_payloads "$body" heredoc
@@ -1954,10 +1958,30 @@ _hook_cache_executable_fragments() {
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$(_hook_executable_fragments_uncached "$text" 0)"
 }
 
-# Put the fragments of command $1's code alone in _HOOK_CODE_FRAGMENTS, in the
-# order they run. Bookkeeping that depends on the order reads these; guards
-# must see everything and read the cache above.
+# Run "$@" with the fragments of command text $1 as its last argument, for
+# bookkeeping that depends on their order. The code alone has them in the order
+# they run, so it goes first. Everything, where the ones that only the original
+# text shows come last, follows if "$@" finds nothing (fails).
+_hook_scan_code_first() {
+  local text="$1"
+  shift
+  _hook_load_code_fragments "$text"
+  "$@" "$_HOOK_CODE_FRAGMENTS" && return 0
+  _hook_load_all_fragments "$text"
+  [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE" != "$_HOOK_CODE_FRAGMENTS" ] || return 1
+  "$@" "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+}
+
+_hook_load_all_fragments() {
+  if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
+    [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$1" ]; then
+    _hook_cache_executable_fragments "$1"
+  fi
+}
+
+# Put the fragments of the code of command text $1 in _HOOK_CODE_FRAGMENTS.
 _HOOK_CODE_FRAGMENTS=''
+unset _HOOK_CODE_FRAGMENTS_TEXT
 
 _hook_load_code_fragments() {
   local text="$1"
@@ -1967,10 +1991,7 @@ _hook_load_code_fragments() {
     _HOOK_CODE_FRAGMENTS="$(_hook_executable_fragments_uncached "$text" 0)"
   else
     # Nothing to remove at any depth, so both are the same.
-    if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
-      [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$text" ]; then
-      _hook_cache_executable_fragments "$text"
-    fi
+    _hook_load_all_fragments "$text"
     _HOOK_CODE_FRAGMENTS="$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
   fi
   _HOOK_CODE_FRAGMENTS_TEXT="$text"
@@ -5379,9 +5400,10 @@ _git_add_stages_everything() {
 # shell would give them, then restored afterward. `bash -c` sees only exported
 # variables; command substitutions run in a subshell copy that sees shell-local
 # variables too, but neither payload may leak assignments back to the outer
-# command sequence.
+# command sequence. $4 is the scan to run, by default the full one.
 _block_isolated_protected_bare_git_untracked_scans() {
-  local text="$1" depth="$2" inheritance="$3" name saved_paths saved_case_active saved_case_word saved_case_matched
+  local text="$1" depth="$2" inheritance="$3" scan="${4:-_block_protected_bare_git_untracked_scans}"
+  local name saved_paths saved_case_active saved_case_word saved_case_matched
   local -A saved_assignments=() saved_exports=() saved_readonly=() saved_functions=()
 
   saved_paths="$_PROTECTED_BARE_GIT_PATH_VARS"
@@ -5422,7 +5444,7 @@ _block_isolated_protected_bare_git_untracked_scans() {
     done
   fi
 
-  _block_protected_bare_git_untracked_scans "$text" "$depth"
+  "$scan" "$text" "$depth"
 
   _HOOK_ASSIGNMENTS=()
   _HOOK_EXPORTED_ASSIGNMENTS=()
@@ -5620,10 +5642,14 @@ _block_protected_bare_git_untracked_scans() {
   local text="${1:-$AGENTGUARD_CMD_TRIMMED}" depth="${2:-0}" code
   _hook_code_text "$text"
   code="$_HOOK_CODE_TEXT"
-  _scan_protected_bare_git_text "$code" "$depth"
-  if _has_original_text "$text" "$code" && [ -z "$_HOOK_BLOCKED" ]; then
-    _scan_original_text "$text" "$depth" _scan_protected_bare_git_text "$text" "$depth"
+  if ! _has_original_text "$text" "$code"; then
+    _scan_protected_bare_git_text "$code" "$depth"
+    return 0
   fi
+  # Isolated, so that both scans start with the same variables and functions.
+  _block_isolated_protected_bare_git_untracked_scans "$code" "$depth" subshell _scan_protected_bare_git_text
+  [ -n "$_HOOK_BLOCKED" ] ||
+    _scan_original_text "$text" "$depth" _scan_protected_bare_git_text "$text" "$depth"
 }
 
 _scan_protected_bare_git_text() {

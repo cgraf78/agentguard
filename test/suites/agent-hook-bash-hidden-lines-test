@@ -120,9 +120,21 @@ for _hidden_body in \
   "bash -c '[[ \"x ]] # y\" =~ (x ]] # y) ]]; git reset --hard'" \
   "eval '[[ \"x ]] # y\" =~ (x ]] # y) ]]; git reset --hard'" \
   $'# plain\nbash -c \'[[ "x ]] # y" =~ (x ]] # y) ]]; git reset --hard\'' \
-  $'cat <<E\n$([[ "x ]] # y" =~ (x ]] # y) ]]; git reset --hard)\nE'; do
+  $'cat <<E\n$([[ "x ]] # y" =~ (x ]] # y) ]]; git reset --hard)\nE' \
+  $'echo $(cat <<Z\nit\'s $(cat <<Y\nit\'s $(git reset --hard)\nY\n)\nZ\n)'; do
   _pre_bash_text "$_hidden_body"
   _assert_eq "still blocked: ${_hidden_body//$'\n'/ | }" "2" "$HOOK_EXIT"
+done
+# Watch bookkeeping needs the commands in order, so it reads the code alone and
+# falls back to everything.
+for _hidden_body in 'git push origin x' 'gh pr merge 5 -R o/r --squash' 'gh pr create --fill'; do
+  _assert_eq "still classified: $_hidden_body" "found" \
+    "$(AGENTGUARD_PROCESS_DETECT=0 bash -c '
+      source "$1/hook-helpers.sh"
+      source "$1/watch.sh"
+      source "$1/watch-github.sh"
+      _hook_gh_classify "$2" && echo found
+    ' _ "$AGENTGUARD_ROOT/lib/agentguard" $'echo a |(cat <<E\nit\'s\nE\n)\necho \'a # b\'; '"$_hidden_body")"
 done
 _assert_eq "a fragment that both scans find is listed once" "1" \
   "$(AGENTGUARD_PROCESS_DETECT=0 bash -c '
