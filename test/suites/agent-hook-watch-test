@@ -1602,7 +1602,7 @@ _stop
 _assert_eq "one prompt: stale done plus a newer exit satisfies, no block" 0 "$HOOK_EXIT"
 _assert_not_contains "one prompt: stale done plus a newer exit, no reminder" "KEY_A" "$HOOK_STDERR"
 _producer_reset
-for _agent in codex muse gemini agent; do
+for _agent in codex muse gemini grok agent; do
   _new_sid
   _seed_key o_r_12 1000 o_r KEY_A
   _stop "$_agent"
@@ -1717,6 +1717,7 @@ for _case in \
   "codex^git pr-watch --wait 12 &^false^0 detached" \
   "muse^nohup git pr-watch --wait 12^false^0 detached" \
   "gemini^git pr-watch --wait 12 &^false^0 detached" \
+  "grok^git pr-watch --wait 12 &^false^0 detached" \
   "claude^echo next: git pr-watch --wait 12^false^0 none" \
   "claude^printf '%s\\n' run git pr-watch --wait^false^0 none" \
   "claude^cat pr-watch.log & git pr-watch --wait 12^true^0 none" \

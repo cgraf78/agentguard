@@ -3143,6 +3143,22 @@ SCRIPT
 ) | _stdin_contains PASS
 _assert_eq "source_agent: sources -gemini file when gemini detected" "0" "$?"
 
+# _hook_source_agent sources the file of an agent found by its variable alone
+cat >"$MOCK_AGENT_DIR/hook-grok" <<'SCRIPT'
+_AGENT_EXTENSION_SOURCED="grok"
+SCRIPT
+# shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
+(
+  unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  GROK_SESSION_ID="grok-1"
+  source "$HELPERS"
+  _HOOK_SELF="$MOCK_AGENT_DIR/hook"
+  _hook_source_agent
+  [ "${_AGENT_EXTENSION_SOURCED:-}" = "grok" ] && echo "PASS" || echo "FAIL"
+) | _stdin_contains PASS
+_assert_eq "source_agent: sources -grok file when grok detected" "0" "$?"
+
 # _hook_source_agent skips cleanly when no extension file exists
 MOCK_NOEXT_DIR=$(_tmpdir)
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
