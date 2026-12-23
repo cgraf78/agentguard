@@ -21,6 +21,9 @@ jobs:
     with:
       matrix-set: full
       profiles: base,jq,python
+      # The suites are CPU-bound and the emulator is the slowest leg. Give it all
+      # four vCPUs of the hosted runner instead of the default two.
+      termux-cores: 4
       shellcheck-inventory-path: .github/shellcheck-files.txt
       test-command: AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test
 
