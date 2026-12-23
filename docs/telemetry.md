@@ -190,6 +190,7 @@ normal finish path.
 | `decision` | hook | Permission decision a PermissionRequest hook answered with (`allow`); omitted when it left the prompt to the user. |
 | `phases` | hook | Milliseconds (microsecond precision) per hook phase; see [Phase timings](#phase-timings). Bash 5 only. |
 | `phases_unavailable` | hook | `true` when the hook's shell has no fork-free clock (Bash before 5, such as macOS `/bin/bash` 3.2), in place of `phases`. |
+| `slow` | hook | Only when the hook took a second or more, on Linux with Bash 5: why it may have been slow. See [Slow hooks](#slow-hooks). |
 | `counters` | hook | [Extension counters](#extension-counters) summed by name for this invocation. Omitted when unused. |
 | `hm_exit` | hook | Exit status of the hook's last Hive Memory (`hm`) call; omitted when `hm` did not run. `124` is the `AGENTGUARD_HIVE_MEMORY_TIMEOUT` guard. |
 | `timeouts` | all | Names of exhausted time budgets. `input` marks a first-byte timeout at `AGENTGUARD_HOOK_STDIN_TIMEOUT`. `lint` marks a lint run stopped at `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` by post-edit or post-bash (the outcome stays `ok`, see agent-hook-post-edit(1)). |
@@ -244,6 +245,26 @@ timing to see them.
 | `hm` | hooks that call Hive Memory | The whole Hive Memory exchange: the timeout-guarded `hm hook` call and applying its response. Its status is `hm_exit`. |
 | `ext:<file>` | hooks with extensions | Each sourced extension, keyed by its file name (`ext:agent-hook-pre-bash-work`). Characters outside `[A-Za-z0-9._:-]` become `_`. An extension may add its own `ext:`-prefixed keys with `_hook_timed` (lib/agentguard/README.md); their time is not counted again under the extension's key. |
 | `finish` | hooks that reach their normal finish | Writing the response, and the exit trap's work before the record is taken. A hook that exits early leaves that time in the phase that was open. |
+
+### Slow hooks
+
+A record of a hook that took a second or more on Linux also has `slow`:
+
+- `cpu_ms`: CPU time of the hook and the children it waited for, in steps of
+  10 ms. Omitted when a signal or a time budget (`signal`, `timeouts`) ended the
+  work, because a stopped child is not counted, and when the hook's parent has
+  exited.
+- `host_wait_ms`: how long at least one task on the host waited for `memory`,
+  `io`, and `cpu` while the hook ran, from the kernel's pressure counters
+  (`/proc/pressure`). Omitted where the kernel does not provide them.
+
+A hook with a `duration_ms` far above `cpu_ms` was waiting, unless a busy child
+was stopped: by the agent at the hook's time limit, which only
+`agent-hook-post-edit` can tell, or by an extension. If `memory` is close
+to the duration, the host was short of memory and starting any process was
+slow; look at the host, not at the phase that happened to be open.
+
+### Phase clock
 
 Timing reads Bash 5's `EPOCHREALTIME` and adds no processes. Shells without
 it record `phases_unavailable: true` rather than starting a clock process at

@@ -218,6 +218,34 @@ _hook_phases_json() {
   printf -v "$1" '{%s}' "$json"
 }
 
+# Store why this hook may have been slow, as JSON, in the variable named by $1:
+# the CPU time it and its finished children used, and how long tasks on the
+# host waited for memory, disk, and CPU while it ran. Little CPU time and a long
+# wait mean the host was slow, not the hook. Linux only; builtins only.
+_hook_slow_json() {
+  # An extension may have left any IFS behind.
+  local stat='' now='' json='' IFS=$' \t\n'
+  local -a fields=() before=() after=()
+  # A child that was stopped, or was still running when the hook was, is not
+  # counted, so CPU time would make a busy hook look like a waiting one.
+  if [ -z "$_HOOK_SIGNAL$_HOOK_TELEMETRY_TIMEOUTS" ] && { read -r stat </proc/$$/stat; } 2>/dev/null; then
+    # The command name may hold spaces and parentheses, so split after the last.
+    read -r -a fields <<<"${stat##*) }"
+    # utime, stime, cutime, and cstime, in ticks of 10 ms on every Linux. In a
+    # PID namespace that sees the outer /proc this is another process, so check
+    # the parent. The namespace's first process has none (0), like the host's.
+    [ "${#fields[@]}" -lt 15 ] || [ "$PPID" = 0 ] || [ "${fields[1]}" != "$PPID" ] ||
+      json="\"cpu_ms\":$(((fields[11] + fields[12] + fields[13] + fields[14]) * 10))"
+  fi
+  if [ -n "${_HOOK_PRESSURE_START:-}" ] && _hook_pressure_totals now; then
+    read -r -a before <<<"$_HOOK_PRESSURE_START"
+    read -r -a after <<<"$now"
+    json+="${json:+,}\"host_wait_ms\":{\"memory\":$(((after[0] - before[0]) / 1000)),\"io\":$(((after[1] - before[1]) / 1000)),\"cpu\":$(((after[2] - before[2]) / 1000))}"
+  fi
+  [ -n "$json" ] || return 1
+  printf -v "$1" '{%s}' "$json"
+}
+
 # Called from the EXIT trap (_hook_exit): write one audit record for this hook
 # invocation. Running from the trap rather than _hook_finish covers every exit
 # path, including early no-op exits and fail-closed parse errors, and observes
@@ -237,7 +265,7 @@ _hook_telemetry_exit() {
   local status="${1:-$?}" hook kind root agent key dir end_us elapsed duration
   local stem tmp event='' raw='' truncated='' max ctx cmd files server fields
   local pwd="${PWD:-}"
-  local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ"
+  local phases=null phases_off=null program="$_HOOK_TELEMETRY_JQ" slow=''
   local -a extra_args=()
   local field_kb bound rawlen rawbytes limit trim_def tail_def
   _agentguard_telemetry_enabled || return 0
@@ -293,6 +321,11 @@ _hook_telemetry_exit() {
   if [ "$kind" = hook ]; then
     if [ -n "$_HOOK_PHASES_ON" ]; then
       _hook_phases_json phases "$end_us"
+      if [ "$elapsed" -ge 1000000 ] && _hook_slow_json slow; then
+        extra_args+=(--argjson slow "$slow")
+        # shellcheck disable=SC2016 # a jq variable, not a shell expansion.
+        program+=' | .slow = $slow'
+      fi
     else
       phases_off=true
     fi
@@ -304,7 +337,7 @@ _hook_telemetry_exit() {
       IFS= read -r -d '' tail_def <"$_AGENTGUARD_LIB_DIR/telemetry-error-tail.jq" 2>/dev/null
       if [ -n "$tail_def" ]; then
         program="$tail_def$program | add_error_tail"
-        extra_args=(--arg error_tail "$_HOOK_ERROR_TAIL"
+        extra_args+=(--arg error_tail "$_HOOK_ERROR_TAIL"
           --argjson tail_first "${_HOOK_ERROR_TAIL_FIRST:-false}")
       fi
     fi
