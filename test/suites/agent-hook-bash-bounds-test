@@ -4,8 +4,8 @@
 # A hook that outlives its host timeout is a non-blocking error, so the
 # command runs unguarded. These cases pin the complexity fixes (large commands
 # classify in seconds, not minutes) and the fail-closed bounds (oversized or
-# too-slow input blocks with a clear reason). Wall ceilings have 10x or more
-# headroom over typical runs; they catch the old quadratic and cubic costs,
+# too-slow input blocks with a clear reason). Wall ceilings have at least 5x
+# headroom over typical CI runs; they catch the old quadratic and cubic costs,
 # not noise.
 
 # shellcheck disable=SC1090,SC1091,SC2016 # dynamic helper path; literal shell text.
@@ -169,6 +169,55 @@ for _bad in 0 -1 abc 007; do
   _bounds_run 60 AGENTGUARD_CLASSIFY_TIMEOUT="$_bad"
   _assert_eq "invalid timeout '$_bad' uses the default" "0" "$HOOK_EXIT"
 done
+
+echo ""
+echo "=== pre-bash: long runs of one character stay linear ==="
+
+# The helpers that trim blanks and strip brackets have no deadline check of
+# their own, and a hook the host times out does not block. When they were
+# quadratic, the opening, closing, and inner-blank cases took 17 to 27 seconds.
+# Time the helpers directly: on a slow host the whole hook reaches its deadline
+# in an earlier scan and would hide the cost.
+_bounds_run_of() {
+  local run
+  printf -v run '%*s' "$2" ''
+  printf '%s' "${run// /$1}"
+}
+
+# Run helper $2 on word $3, check that it yields $4, and bound the time.
+_bounds_helper() {
+  local desc="$1" result _bounds_began=$SECONDS
+  result=$(
+    source "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh"
+    "$2" "$3"
+  )
+  _BOUNDS_ELAPSED=$((SECONDS - _bounds_began))
+  _assert_eq "$desc: result" "$4" "$result"
+  _bounds_assert_within "$desc" 10
+}
+
+_bounds_open=$(_bounds_run_of '({' 20000)
+_bounds_close=$(_bounds_run_of ')' 40000)
+_bounds_blanks=$(_bounds_run_of ' ' 50000)
+_bounds_helper "40000 opening brackets" _clean_command_word "${_bounds_open}git" git
+_bounds_helper "40000 closing brackets" _clean_command_word "git$_bounds_close" git
+_bounds_helper "40000 brackets inside a word" _clean_command_word \
+  "a${_bounds_close}b)" "a${_bounds_close}b"
+_bounds_helper "50000 blanks inside a fragment" _trim_hook_fragment \
+  " a${_bounds_blanks}b " "a${_bounds_blanks}b"
+_bounds_helper "50000 blanks after a fragment" _trim_hook_fragment "a$_bounds_blanks" a
+
+# Runs longer than the helpers' 256-character window still come off whole.
+{
+  _bounds_run_of '(' 300
+  printf 'git push --force'
+  _bounds_run_of ')' 300
+  _bounds_run_of ' ' 300
+} >"$_bounds_command"
+_bounds_run 60
+_assert_eq "force push inside 300 parentheses: blocked" "2" "$HOOK_EXIT"
+_assert_contains "force push inside 300 parentheses: push guard ran" \
+  "git push --force" "$HOOK_STDERR"
 
 echo ""
 echo "=== pre-bash: oversized text is not exported ==="
