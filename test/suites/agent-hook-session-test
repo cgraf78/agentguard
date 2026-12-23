@@ -46,6 +46,63 @@ ss_out=$(
 echo "$ss_out" | jq -e '.context' >/dev/null 2>&1
 _assert_eq "session-start: git repo with changes → emits context JSON" "0" "$?"
 
+# A status that hangs must not cost the session the rest of its start context:
+# the host kills the hook after about 10 seconds and drops everything. It must
+# not hold index.lock either, or `git add` in a shared checkout fails.
+mkdir -p "$MOCK_GIT_DIR/slow-git"
+cat >"$MOCK_GIT_DIR/slow-git/git" <<'SCRIPT'
+#!/usr/bin/env bash
+case " $* " in
+  *" status "*)
+    printf '%s\n' "$*" >"$MOCK_GIT_STATUS_ARGS"
+    case "$MOCK_GIT_STATUS" in
+      hangs) exec sleep 60 ;;
+      ignores-term)
+        trap '' TERM
+        for ((i = 0; i < 600; i++)); do sleep 0.1; done
+        ;;
+      leaves-child)
+        sleep 20 &
+        echo '?? newfile'
+        ;;
+    esac
+    ;;
+esac
+SCRIPT
+# Sapling can answer for a Git checkout, and would then run this `git` itself.
+printf '#!/bin/sh\nexit 1\n' >"$MOCK_GIT_DIR/slow-git/sl"
+chmod +x "$MOCK_GIT_DIR/slow-git/git" "$MOCK_GIT_DIR/slow-git/sl"
+# $1: how the status misbehaves, $2: the changes the session should be told.
+_assert_status_bounded() {
+  local started=$SECONDS elapsed
+  ss_out=$(
+    cd "$MOCK_GIT_DIR/repo" &&
+      MOCK_GIT_STATUS="$1" MOCK_GIT_STATUS_ARGS="$MOCK_GIT_DIR/status-args" \
+        PATH="$MOCK_GIT_DIR/slow-git:$PATH" \
+        AGENTGUARD_SESSION_ID="$TEST_SID" \
+        TMPDIR="$TEST_TMPDIR" \
+        AGENTGUARD_NAME="codex" \
+        "$MOCK_GIT_SS" </dev/null 2>/dev/null
+  )
+  elapsed=$((SECONDS - started))
+  _assert_eq "session-start, status $1: stopped in time (took ${elapsed}s)" "1" "$((elapsed < 30))"
+  _assert_contains "session-start, status $1: changes reported" "$2" "$ss_out"
+  _assert_contains "session-start, status $1: later context survives" "Explicit -C" "$ss_out"
+}
+_assert_status_bounded hangs "unknown: status took more than 3 seconds"
+_assert_status_bounded ignores-term "unknown: status took more than 3 seconds"
+_assert_status_bounded leaves-child "?? newfile"
+_assert_contains "session-start: status takes no optional locks" "--no-optional-locks" \
+  "$(<"$MOCK_GIT_DIR/status-args")"
+_assert_contains "session-start, no usable TMPDIR: changes are unknown, not absent" "unknown: no temporary file" "$(
+  cd "$MOCK_GIT_DIR/repo" &&
+    MOCK_GIT_STATUS=leaves-child MOCK_GIT_STATUS_ARGS="$MOCK_GIT_DIR/status-args" PATH="$MOCK_GIT_DIR/slow-git:$PATH" \
+      AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$MOCK_GIT_DIR/missing" AGENTGUARD_NAME=codex \
+      "$MOCK_GIT_SS" </dev/null 2>/dev/null
+)"
+_assert_eq "session-start: no status file is left behind" "" \
+  "$(compgen -G "$TEST_TMPDIR/agentguard-status.*")"
+
 # Smoke test — no crash
 (
   AGENTGUARD_SESSION_ID="$TEST_SID" \
