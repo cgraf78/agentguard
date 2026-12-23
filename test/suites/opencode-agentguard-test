@@ -13,7 +13,23 @@ root="${test_dir%/test/suites}"
 test_root=$(mktemp -d 2>/dev/null || mktemp -d -t opencode-agentguard-test) || exit 1
 # The native probe changes directories, so keep fixture paths rooted at launch.
 [[ "$test_root" == /* ]] || test_root="$PWD/$test_root"
-trap 'rm -rf "$test_root"' EXIT
+# `opencode` can leave a background process that outlives the test. It is this
+# test's when its environment names the private HOME, which only Linux shows.
+stop_native_leftovers() {
+  local signal entry
+  local -a found
+  for signal in TERM TERM KILL; do
+    # The search would find itself with the HOME it inherits.
+    mapfile -t found < <(HOME=/ grep -lzxF "HOME=$test_root/load-home" /proc/[0-9]*/environ 2>/dev/null)
+    ((${#found[@]})) || return 0
+    for entry in "${found[@]}"; do
+      entry=${entry#/proc/}
+      kill -s "$signal" "${entry%/environ}" 2>/dev/null
+    done
+    sleep 1
+  done
+}
+trap '[[ ! -d /proc/self ]] || stop_native_leftovers; rm -rf "$test_root"' EXIT
 
 fixture_home="$test_root/home"
 fixture_bin="$fixture_home/.local/bin"

@@ -107,6 +107,16 @@ async function until(probe, what, milliseconds = 10_000) {
   }
 }
 
+// The context of the first prompt that gets any. A prompt waits only so long for
+// the start hook; on a slow machine what it says comes with a later prompt.
+async function context(pi, milliseconds = 10_000) {
+  const end = Date.now() + milliseconds;
+  let message;
+  do message = (await prompt(pi))?.message;
+  while (!message && Date.now() < end);
+  return message?.content ?? "";
+}
+
 const gone = (pid, what, milliseconds) =>
   until(() => {
     try { process.kill(pid, 0); return false; } catch { return true; }
@@ -711,7 +721,7 @@ await check("a reload that cuts the start hook short runs it again", async () =>
   process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
   const reloaded = host();
   await reloaded.emit("session_start", { reason: "reload" });
-  assert.match((await prompt(reloaded)).message.content, /memory/);
+  assert.match(await context(reloaded), /memory/);
 });
 
 await check("a run started by another extension submits no prompt", async () => {
@@ -905,7 +915,7 @@ await check("a start hook that waited at a reload runs afterwards", async () => 
   process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
   const reloaded = host();
   await reloaded.emit("session_start", { reason: "reload" });
-  assert.match((await prompt(reloaded)).message.content, /memory/);
+  assert.match(await context(reloaded), /memory/);
 });
 
 await check("records of a session are written in order", async () => {
