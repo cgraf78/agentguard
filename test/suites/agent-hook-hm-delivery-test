@@ -42,7 +42,7 @@ if [ -n "${TEST_TAIL_BYTES:-}" ]; then
 fi
 SCRIPT
 
-# A session-start extension that adds a status line, like a checkout's age.
+# A session-start extension that adds a status line.
 cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-session-start-work" <<'SCRIPT'
 # shellcheck shell=bash
 if [ -n "${TEST_TAIL_BYTES:-}" ]; then
