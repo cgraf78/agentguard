@@ -31,6 +31,15 @@ _assert_sleep_silent() {
 echo ""
 echo "=== pre-bash: long foreground sleep warns ==="
 
+_run_hook "$PRE_BASH" "$(_sleep_payload 'sleep 300')"
+_assert_contains "a longer wait: background execution" "background execution if it has one" "$HOOK_STDERR"
+# Pi's shell has no background mode.
+# shellcheck disable=SC2034 # read by _run_hook_env via dynamic scope.
+_RUN_HOOK_ENV=(AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=pi)
+_run_hook_env "$PRE_BASH" "$(_sleep_payload 'sleep 300')"
+_assert_contains "a longer wait on Pi: a longer wait-until" "a larger --timeout, in the foreground" "$HOOK_STDERR"
+_assert_not_contains "a longer wait on Pi: no background execution" "background execution" "$HOOK_STDERR"
+
 # Fast path (a single simple command) and classifier path (separators) must
 # agree, so each duration form appears both bare and inside a list.
 for _sleep_command in \
