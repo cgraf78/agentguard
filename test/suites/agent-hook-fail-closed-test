@@ -189,6 +189,20 @@ _fc_install
 _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload "$_fc_mask_grep")"
 _assert_eq "grep mask module present: substitution -r allowed" "0:{}" "$HOOK_EXIT:$HOOK_STDOUT"
 
+# The guard against printed credentials loads only for a command that passes
+# its text check.
+for _fc_case in missing partial; do
+  _fc_install
+  case "$_fc_case" in
+    missing) rm -f "$_fc_root/lib/agentguard/guard-credential-print.sh" ;;
+    partial) printf '%s\n' '# cut short' >"$_fc_root/lib/agentguard/guard-credential-print.sh" ;;
+  esac
+  _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'cat /proc/1/environ')"
+  _fc_assert_internal_block "$_fc_case credential module"
+  _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'ls')"
+  _assert_eq "$_fc_case credential module: other commands allowed" "0" "$HOOK_EXIT"
+done
+
 echo ""
 echo "=== guard hooks: healthy runs are unchanged ==="
 
