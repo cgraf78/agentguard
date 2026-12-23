@@ -4068,8 +4068,8 @@ LOAD_PLUGIN
   export TMPDIR="$load_home/tmp" AGENTGUARD_TEST_OPENCODE_LOAD_MARKER="$load_marker"
   cd "$load_home" || exit 1
   native_version=$("$opencode_cli" --version) || exit 1
-  native_version=${native_version##* }
-  native_version=${native_version#v}
+  # Builds print more around the version, before or after it.
+  [[ "$native_version" =~ [0-9]+\.[0-9]+\.[0-9]+ ]] && native_version=${BASH_REMATCH[0]}
   case "$native_version" in
     1.*)
       "$opencode_cli" debug config >/dev/null || exit 1

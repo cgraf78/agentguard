@@ -72,11 +72,20 @@ _shell_word_token() {
 }
 
 _trim_hook_fragment() {
-  local value="$1" out_name="${2:-}"
-  # Anchored regexes stay linear; `${value%%[![:space:]]*}`-style longest
-  # matches are quadratic in the fragment length.
+  local value="$1" out_name="${2:-}" _thf_tail
+  # A `^` regex stays linear; `${value%%[![:space:]]*}`-style longest matches
+  # are quadratic in the fragment length. So is a `+$` regex when a long run
+  # sits inside the fragment: it retries from every blank of the run, and
+  # `a`, 50000 spaces, `b` ran 24 seconds past the classification deadline.
+  # Trailing blanks therefore come off in runs of up to 256. Keep the regex:
+  # in a UTF-8 locale, a glob misses blanks after an invalid byte.
   [[ "$value" =~ ^[[:space:]]+ ]] && value="${value:${#BASH_REMATCH[0]}}"
-  [[ "$value" =~ [[:space:]]+$ ]] && value="${value:0:${#value}-${#BASH_REMATCH[0]}}"
+  while :; do
+    _thf_tail="$value"
+    [ "${#_thf_tail}" -le 256 ] || _thf_tail="${_thf_tail: -256}"
+    [[ "$_thf_tail" =~ [[:space:]]+$ ]] || break
+    value="${value:0:${#value}-${#BASH_REMATCH[0]}}"
+  done
   if [ -n "$out_name" ]; then
     printf -v "$out_name" '%s' "$value"
   else
@@ -779,11 +788,12 @@ _hook_code_text() {
 # Whatever this scan finds in nested text is what it would find without the
 # cleaning pass, so the two scans together cover at least that.
 _scan_original_text() {
-  local text="$1" _HOOK_ORIGINAL_DEPTH="$2" command
+  local text="$1" _HOOK_ORIGINAL_DEPTH="$2" command count=0
+  # Each command of the code, with its position there.
   local -A _HOOK_CODE_COMMANDS=()
   shift 2
   while IFS= read -r -d '' command; do
-    _HOOK_CODE_COMMANDS["x$command"]=1
+    _HOOK_CODE_COMMANDS["x$command"]=$((count++))
   done < <(_hook_command_lines "$text")
   local _HOOK_CODE_TEXT_OFF=1
   "$@"
@@ -1110,7 +1120,8 @@ _logical_command_incomplete() {
 # embedded newlines inside quotes or command substitutions; newline-delimited
 # streams would turn inert prose into fake executable fragments.
 _hook_command_lines() {
-  local text="${1:-$AGENTGUARD_CMD_TRIMMED}"
+  # Empty text has no commands: only a missing argument means the whole command.
+  local text="${1-$AGENTGUARD_CMD_TRIMMED}"
   local line pending="" marker delim strip_tabs _active
   local -a heredoc_delims=() heredoc_strips=()
 
@@ -1852,10 +1863,12 @@ _active_heredoc_payloads() {
     _flush_active_heredoc_payloads "$body" "${heredoc_actives[0]}"
 }
 
-# Print the executable fragments of command text $1: those of its code, then any
-# that only the original text shows.
+# Print the executable fragments of command text $1 in the order they run, which
+# extensions rely on: those of the original text, then any that only its code
+# shows.
 _hook_executable_fragments_uncached() {
-  local text="$1" depth="${2:-0}" code fragments fragment
+  local text="$1" depth="${2:-0}" code fragments fragment count=0 _HOOK_MARK_DEPTH
+  local -a blocks=('')
   local -A seen=()
   _hook_code_text "$text"
   code="$_HOOK_CODE_TEXT"
@@ -1864,21 +1877,49 @@ _hook_executable_fragments_uncached() {
     _hook_scan_fragments "$code" "$depth"
     return 0
   fi
+  # The code is scanned first, one block of fragments per command. The scan of
+  # the original skips the commands it shares with the code and prints a mark
+  # with their position, where their block belongs. A command that looks like a
+  # mark can only move fragments: every block is printed in the end.
+  _HOOK_MARK_DEPTH="$depth"
   fragments="$(_hook_scan_fragments "$code" "$depth")"
-  [ -z "$fragments" ] || printf '%s\n' "$fragments"
   while IFS= read -r fragment; do
-    seen["x$fragment"]=1
+    if [ "$fragment" = $'\1' ]; then
+      blocks[++count]=''
+    elif [ -n "$fragment" ]; then
+      blocks[count]+="$fragment"$'\n'
+    fi
   done <<<"$fragments"
   while IFS= read -r fragment; do
-    [ -n "${seen["x$fragment"]+x}" ] || printf '%s\n' "$fragment"
+    if [[ "$fragment" =~ ^$'\1'([0-9]+)$ ]]; then
+      _hook_print_fragments "${blocks[10#${BASH_REMATCH[1]}]-}"
+    elif [ "$fragment" != $'\1' ]; then
+      _hook_print_fragments "$fragment"
+    fi
   done < <(_scan_original_text "$text" "$depth" _hook_scan_fragments "$text" "$depth")
+  while IFS= read -r fragment; do
+    [ -n "${seen["x$fragment"]+x}" ] || printf '%s\n' "$fragment"
+  done < <(printf '%s' "${blocks[@]}")
+}
+
+# Print each line of $1 and note it in the caller's `seen`.
+_hook_print_fragments() {
+  local fragment
+  while IFS= read -r fragment; do
+    [ -n "$fragment" ] || continue
+    printf '%s\n' "$fragment"
+    seen["x$fragment"]=1
+  done <<<"$1"
 }
 
 _hook_scan_fragments() {
   local text="$1" depth="${2:-0}" command fragment payload
 
   while IFS= read -r -d '' command; do
-    ! _original_command_is_code "$command" "$depth" || continue
+    if _original_command_is_code "$command" "$depth"; then
+      printf '\1%s\n' "${_HOOK_CODE_COMMANDS["x$command"]}"
+      continue
+    fi
     # Split a normalized parent fragment for command-word classifiers, but scan
     # executable expansions from the original command so nested heredocs keep
     # their newlines and can be classified accurately.
@@ -1925,6 +1966,8 @@ _hook_scan_fragments() {
         done < <(_executable_expansion_payloads "$command")
       fi
     fi
+    # The end of this command's block (see _hook_executable_fragments_uncached).
+    [ "${_HOOK_MARK_DEPTH-}" != "$depth" ] || printf '\1\n'
   done < <(_hook_command_lines "$text")
 
   # Unquoted heredoc bodies perform expansions before the command receives
@@ -2992,14 +3035,25 @@ _remember_assignment() {
 }
 
 # The hottest word helper: the result store is inlined (see _shell_word_token).
+#
+# Brackets come off in runs of up to 256. Taking one per pass copied the rest of
+# the word each time, so 50000 parentheses ran 25 seconds past the
+# classification deadline, which nothing checks here. The window also bounds
+# the longest-match expansions, which are quadratic over a whole word, as a
+# `[)}]+$` regex is when a long run sits inside the word instead of ending it.
 _clean_command_word() {
-  local _ccw_word
+  local _ccw_word _ccw_run
   _shell_word_token "$1" _ccw_word
   while [[ "$_ccw_word" == "("* || "$_ccw_word" == "{"* ]]; do
-    _ccw_word="${_ccw_word#?}"
+    _ccw_run="${_ccw_word:0:256}"
+    _ccw_run="${_ccw_run%%[!\(\{]*}"
+    _ccw_word="${_ccw_word:${#_ccw_run}}"
   done
   while [[ "$_ccw_word" == *")" || "$_ccw_word" == *"}" ]]; do
-    _ccw_word="${_ccw_word%?}"
+    _ccw_run="$_ccw_word"
+    [ "${#_ccw_run}" -le 256 ] || _ccw_run="${_ccw_run: -256}"
+    _ccw_run="${_ccw_run##*[!\)\}]}"
+    _ccw_word="${_ccw_word:0:${#_ccw_word}-${#_ccw_run}}"
   done
   if [ -n "${2:-}" ]; then
     while [[ "$_ccw_word" == *$'\n' ]]; do

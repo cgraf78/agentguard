@@ -149,6 +149,9 @@ _HOOK_PORTABLE_TIMEOUT_SCRIPT='
     wait "$target_pid" 2>/dev/null || true
   fi
   target_pid=""
+  # The command is done, so the timer has nothing left to say. Stopping it
+  # can kill its sleep first, and it then reports that as a timer failure.
+  trap "" USR1 USR2
   stop_watchdog
   trap - EXIT HUP INT QUIT TERM USR1 USR2
 
