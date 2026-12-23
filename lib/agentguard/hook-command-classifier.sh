@@ -72,11 +72,20 @@ _shell_word_token() {
 }
 
 _trim_hook_fragment() {
-  local value="$1" out_name="${2:-}"
-  # Anchored regexes stay linear; `${value%%[![:space:]]*}`-style longest
-  # matches are quadratic in the fragment length.
+  local value="$1" out_name="${2:-}" _thf_tail
+  # A `^` regex stays linear; `${value%%[![:space:]]*}`-style longest matches
+  # are quadratic in the fragment length. So is a `+$` regex when a long run
+  # sits inside the fragment: it retries from every blank of the run, and
+  # `a`, 50000 spaces, `b` ran 24 seconds past the classification deadline.
+  # Trailing blanks therefore come off in runs of up to 256. Keep the regex:
+  # in a UTF-8 locale, a glob misses blanks after an invalid byte.
   [[ "$value" =~ ^[[:space:]]+ ]] && value="${value:${#BASH_REMATCH[0]}}"
-  [[ "$value" =~ [[:space:]]+$ ]] && value="${value:0:${#value}-${#BASH_REMATCH[0]}}"
+  while :; do
+    _thf_tail="$value"
+    [ "${#_thf_tail}" -le 256 ] || _thf_tail="${_thf_tail: -256}"
+    [[ "$_thf_tail" =~ [[:space:]]+$ ]] || break
+    value="${value:0:${#value}-${#BASH_REMATCH[0]}}"
+  done
   if [ -n "$out_name" ]; then
     printf -v "$out_name" '%s' "$value"
   else
@@ -2939,14 +2948,25 @@ _remember_assignment() {
 }
 
 # The hottest word helper: the result store is inlined (see _shell_word_token).
+#
+# Brackets come off in runs of up to 256. Taking one per pass copied the rest of
+# the word each time, so 50000 parentheses ran 25 seconds past the
+# classification deadline, which nothing checks here. The window also bounds
+# the longest-match expansions, which are quadratic over a whole word, as a
+# `[)}]+$` regex is when a long run sits inside the word instead of ending it.
 _clean_command_word() {
-  local _ccw_word
+  local _ccw_word _ccw_run
   _shell_word_token "$1" _ccw_word
   while [[ "$_ccw_word" == "("* || "$_ccw_word" == "{"* ]]; do
-    _ccw_word="${_ccw_word#?}"
+    _ccw_run="${_ccw_word:0:256}"
+    _ccw_run="${_ccw_run%%[!\(\{]*}"
+    _ccw_word="${_ccw_word:${#_ccw_run}}"
   done
   while [[ "$_ccw_word" == *")" || "$_ccw_word" == *"}" ]]; do
-    _ccw_word="${_ccw_word%?}"
+    _ccw_run="$_ccw_word"
+    [ "${#_ccw_run}" -le 256 ] || _ccw_run="${_ccw_run: -256}"
+    _ccw_run="${_ccw_run##*[!\)\}]}"
+    _ccw_word="${_ccw_word:0:${#_ccw_word}-${#_ccw_run}}"
   done
   if [ -n "${2:-}" ]; then
     while [[ "$_ccw_word" == *$'\n' ]]; do
