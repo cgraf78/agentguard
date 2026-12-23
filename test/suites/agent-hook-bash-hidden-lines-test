@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# agent-hook-bash-hidden-lines-test: text that Bash never runs must not hide
+# the commands after it from agent-hook-pre-bash.
+#
+# Comments, here-strings, and heredoc bodies can hold a lone quote or
+# parenthesis. A scanner that reads one as syntax treats the following lines as
+# quoted text, and every guard skips them.
+
+# shellcheck disable=SC2016 # the cases are command text, not expansions here.
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+_hidden_dir=$(_tmpdir)
+
+_pre_bash_text() {
+  _run_hook "$PRE_BASH" "$(jq -cn --arg c "$1" '{tool_input: {command: $c}}')"
+}
+
+# $1: case name, $2: text before the guarded command, $3: joiner (default a
+# newline). Bash itself is the oracle: the case only counts if it runs what
+# follows the text.
+_assert_not_hidden() {
+  local name="$1" text="$2" joiner="${3:-$'\n'}" ran
+  ran=$(cd "$_hidden_dir" && x=value bash --norc -c "exec 9>&1 >/dev/null 2>&1
+$text${joiner}echo RAN >&9" 2>/dev/null </dev/null)
+  _assert_eq "$name: Bash runs the next command" "RAN" "$ran"
+  _pre_bash_text "$text${joiner}git reset --hard"
+  _assert_eq "$name: the next command is blocked" "2" "$HOOK_EXIT"
+  _pre_bash_text "$text${joiner}echo fine"
+  _assert_eq "$name: a harmless next command is allowed" "0" "$HOOK_EXIT"
+}
+
+echo "=== hidden lines: comments ==="
+_assert_not_hidden "apostrophe" "# don't"
+_assert_not_hidden "double quote" '# say "hi'
+_assert_not_hidden "backtick" '# the `x'
+_assert_not_hidden "after a command" "echo a # what's here"
+_assert_not_hidden "after a semicolon" "echo a;# don't"
+_assert_not_hidden "ending in a backslash" "# not continued \\"
+_assert_not_hidden "in a substitution" $'x=$(\n# don\'t\necho a)'
+_assert_not_hidden "in a quoted substitution" $'x="$(echo a # don\'t\n)"'
+_assert_not_hidden "in backticks" 'echo `# don'"'"'t` a' '; '
+_assert_not_hidden "in an array" $'a=(x # it\'s\n y)'
+_assert_not_hidden "in a subshell" $'( # it\'s\necho a)'
+_assert_not_hidden "in a case arm" $'case a in\na) # it\'s\necho a ;;\nesac'
+
+echo "=== hidden lines: number signs that are not comments ==="
+_assert_not_hidden "inside a word" "echo a#b" '; '
+_assert_not_hidden "after a line continuation" $'echo a\\\n#b' '; '
+_assert_not_hidden "after an escaped space" 'echo a\ #b' '; '
+_assert_not_hidden "in quotes" "echo \"# it's\" '# \"'" '; '
+_assert_not_hidden "in parameter expansions" 'echo "${#x} ${x# } $#" ${x#v}' '; '
+_assert_not_hidden "in arithmetic" 'echo $((16#ff)) $(( 2 + 3 ))' '; '
+_assert_not_hidden "in a regular expression" '[[ a#1 =~ ^(.*)#([0-9]+)$ ]]' '; '
+_assert_not_hidden "at the start of a group" '[[ "## x" =~ ^(##|# ) ]]' '; '
+_assert_not_hidden "after a class in a test" $'[[ 1 =~ ^[[:digit:]]+( #)?$ &&\n x =~ (#)?x ]]' '; '
+_assert_not_hidden "in an extended glob" 'shopt -s extglob; [[ "" == @(|#*) ]]' '; '
+_assert_not_hidden "in a subscript" 'declare -A a; a[k #1]=5' '; '
+_assert_not_hidden "in a compound subscript" 'declare -A a=([k #1]=5)' '; '
+_assert_not_hidden "in quotes after a case arm" 'm="$(case a in a) echo "x # y";; esac)"' '; '
+_assert_not_hidden "in quotes after a quoted pattern" $'echo "${x%\'"\'}" "${x%\'"\'}" } \'"\' } \'"\' \' # foo\'' '; '
+_assert_not_hidden "in backticks around a subshell" 'echo `(ls # x)`' '; '
+# Zsh runs what follows these; Bash rejects some of them.
+for _hidden_text in 'ls (#i)readme' '[[ a == (a|#b) ]]' '[[ aab == (a|b)# ]]' 'print (a|b)#(N)' 'echo $[ #x ]' \
+  'case $x in (a|#*) echo c;; esac' 'echo ${x:-{a} #}'; do
+  _pre_bash_text "$_hidden_text; git reset --hard"
+  _assert_eq "Zsh, $_hidden_text: the next command is blocked" "2" "$HOOK_EXIT"
+done
+
+echo "=== hidden lines: here-strings and heredocs ==="
+_assert_not_hidden "here-string" 'read -r a <<< "$x"'
+_assert_not_hidden "here-string without a space" 'cat <<<"$x"'
+_assert_not_hidden "here-string in a substitution" 'y=$(cat <<<"$x")'
+_assert_not_hidden "left shift" 'echo $((1 << 2))'
+_assert_not_hidden "top-level heredoc" $'cat <<E\nit\'s (\nE'
+_assert_not_hidden "two heredocs" $'cat <<A <<B\nit\'s\nA\n"\nB'
+_assert_not_hidden "subshell heredoc" $'(cat <<E\nit\'s\nE\n)'
+_assert_not_hidden "plain nested heredoc" $'m=$(cat <<\'E\'\nfoo\nE\n)'
+_assert_not_hidden "apostrophe in a nested heredoc" $'m="$(cat <<\'E\'\nDon\'t.\nE\n)"'
+_assert_not_hidden "double quote in a nested heredoc" $'m="$(cat <<\'E\'\nsay "x\nE\n)"' ' && '
+_assert_not_hidden "parenthesis in a nested heredoc" $'m="$(cat <<\'E\'\nsad :(\nE\n)"'
+_assert_not_hidden "tab-stripped nested heredoc" $'m=$(cat <<-E\n\tit\'s\n\tE\n)'
+_assert_not_hidden "nested heredoc ended by its parenthesis" $'m=$(cat <<E\nit\'s\nE)'
+_assert_not_hidden "process substitution heredoc" $'cat <(cat <<E\nit\'s\nE\n)'
+
+echo "=== hidden lines: substitutions in an expanding body run ==="
+for _hidden_body in \
+  $'cat <<E\nDon\'t $(git reset --hard)\nE' \
+  $'cat <<E\nsay "x `git reset --hard`\nE' \
+  $'cat <<E\n$(git reset --hard # it\'s\n)\nE' \
+  $'m="$(cat <<E\nit\'s $(git reset --hard)\nE\n)"' \
+  $'m=$(cat <<E\n$(git reset --hard # it\'s\n)\nE\n)' \
+  $'m=$(git log # it\'s\ngit reset --hard)'; do
+  _pre_bash_text "$_hidden_body"
+  _assert_eq "blocked: ${_hidden_body//$'\n'/ | }" "2" "$HOOK_EXIT"
+done
+
+echo "=== hidden lines: text that never runs is not a command ==="
+for _hidden_body in \
+  $'for i in 1; do\n  # don\'t; git reset --hard\n  echo $i\ndone' \
+  $'cat <<E\ngit reset --hard\nE' \
+  $'m=$(cat <<\'E\'\n$(git reset --hard)\ngit reset --hard\nE\n)' \
+  $'m=$(cat <<E\n\\$(git reset --hard)\nE\n)'; do
+  _pre_bash_text "$_hidden_body"
+  _assert_eq "allowed: ${_hidden_body//$'\n'/ | }" "0" "$HOOK_EXIT"
+done
+
+echo "=== hidden lines: a mistake about what never runs hides nothing ==="
+# The cleaning pass gets each of these wrong. The guards scan the original
+# text too, so they still see the last command.
+for _hidden_body in \
+  'x="`echo \"a # b\"; git reset --hard`"' \
+  'm="$(echo q |case a in a) echo "x # y";; esac)"; git reset --hard' \
+  $'echo a |(cat <<E\nit\'s\nE\n)\necho \'a # b\'; git reset --hard' \
+  $'declare -A a=([ #x]=1); git reset --hard\ncase a in a) echo b;; esac' \
+  '[[ $x =~ (x ]] # y) ]]; git reset --hard' \
+  $'m="$(echo [b)"\necho "abc\n# def"; git reset --hard; echo "x\n)"' \
+  $'echo "$\\\n(echo "a # b")"; git reset --hard'; do
+  _pre_bash_text "$_hidden_body"
+  _assert_eq "still blocked: ${_hidden_body//$'\n'/ | }" "2" "$HOOK_EXIT"
+done
+_assert_eq "a fragment that both scans find is listed once" "1" \
+  "$(AGENTGUARD_PROCESS_DETECT=0 bash -c '
+    source "$1/hook-helpers.sh"
+    source "$1/hook-command-classifier.sh"
+    _hook_executable_fragments "$2" | grep -c "git reset"
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard" $'# one\nls\ngit reset --hard')"
+
+echo "=== hidden lines: only text that never runs is removed ==="
+_code_text() {
+  AGENTGUARD_PROCESS_DETECT=0 bash -c '
+    source "$1/hook-helpers.sh"
+    source "$1/hook-command-classifier.sh"
+    _hook_code_text "$2"
+    first=$_HOOK_CODE_TEXT
+    _hook_code_text "$first"
+    [ "$_HOOK_CODE_TEXT" = "$first" ] || printf "NOT STABLE: "
+    printf "%s" "$first"
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard" "$1"
+}
+_assert_eq "comments go, code and line breaks stay" $'\necho a \n  echo "b # c"' \
+  "$(_code_text $'# one\necho a # two\n  echo "b # c"')"
+_assert_eq "a top-level heredoc stays whole" $'cat <<E\n# it\'s\nE\nls' \
+  "$(_code_text $'cat <<E\n# it\'s\nE\nls')"
+_assert_eq "a nested heredoc leaves its substitutions" $'m="$(cat  $(id) $(date)\n)"' \
+  "$(_code_text $'m="$(cat <<E\nit\'s $(id)\n`date`\nE\n)"')"
+for _hidden_text in 'x=`cat <<E' $'x=$(cat <<E\n# a' $'echo "a # b\n# c' $'x="$(case a in a) echo b;; esac)" # c' \
+  $'echo "${x:-\'}" # c' $'x=$(echo # b'; do
+  _assert_eq "unclear nesting leaves all of it: ${_hidden_text//$'\n'/ | }" "$_hidden_text" \
+    "$(_code_text "$_hidden_text")"
+done
+_assert_eq "text without either is untouched" $'echo "a\n b" \\\n c' \
+  "$(_code_text $'echo "a\n b" \\\n c')"
+
+_test_summary

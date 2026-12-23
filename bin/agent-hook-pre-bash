@@ -852,6 +852,7 @@ case "$-" in
 
       while IFS= read -r -d '' command; do
         _agentguard_deadline_ok || return 1
+        [ "$depth" -gt 0 ] || ! _original_command_is_code "$command" || continue
         if _may_have_expansion_payloads "$command"; then
           while IFS= read -r -d '' payload; do
             _vcs_authoring_in_executable_text "$payload" $((depth + 1)) &&
@@ -1300,7 +1301,9 @@ case "$-" in
       done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
 
       if _command_text_has_shell_expansion "$AGENTGUARD_CMD_TRIMMED" &&
-        _vcs_authoring_in_shell_expansions "$AGENTGUARD_CMD_TRIMMED"; then
+        { _vcs_authoring_in_shell_expansions "$AGENTGUARD_CMD_TRIMMED" ||
+          _scan_original_text "$AGENTGUARD_CMD_TRIMMED" \
+            _vcs_authoring_in_shell_expansions "$AGENTGUARD_CMD_TRIMMED"; }; then
         _GUARD_VCS_AUTHORING_IN_EXPANSION=1
       fi
     }
@@ -1334,6 +1337,9 @@ case "$-" in
     if _protected_bare_git_scan_candidate "$AGENTGUARD_CMD_TRIMMED"; then
       # Keep the common path cheap: most commands never enter the scanner above.
       _block_protected_bare_git_untracked_scans
+      if [ -z "$_HOOK_BLOCKED" ]; then
+        _scan_original_text "$AGENTGUARD_CMD_TRIMMED" _block_protected_bare_git_untracked_scans || :
+      fi
     fi
 
     # Block rm -rf on dangerous paths, warn on all other rm -rf.
