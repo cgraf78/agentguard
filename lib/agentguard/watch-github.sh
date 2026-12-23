@@ -328,10 +328,7 @@ _hook_gh_watch_chain() {
     *push* | *pr-open* | *pr-submit* | *pr-restack* | *pr-sync-stack* | *gh*) ;;
     *) return 1 ;;
   esac
-  if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
-    [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$AGENTGUARD_CMD_TRIMMED" ]; then
-    _hook_cache_executable_fragments "$AGENTGUARD_CMD_TRIMMED"
-  fi
+  _hook_load_code_fragments "$AGENTGUARD_CMD_TRIMMED"
   while IFS= read -r fragment; do
     case "$fragment" in
       *push* | *pr-open* | *pr-submit* | *pr-restack* | *pr-sync-stack*)
@@ -367,7 +364,7 @@ _hook_gh_watch_chain() {
         *) break ;;
       esac
     done
-  done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+  done <<<"$_HOOK_CODE_FRAGMENTS"
   return 1
 }
 
@@ -682,6 +679,7 @@ _hook_gh_classify() {
   _HOOK_GH_W_TARGETS=()
   _HOOK_GH_W_ENDED_ARMS=' '
   _hook_load_command_classifier || return 1
+  _hook_load_code_fragments "$1"
   while IFS= read -r fragment; do
     if _git_subcommand_is "$fragment" push; then
       if _hook_gh_push_updates "$fragment"; then
@@ -739,7 +737,7 @@ _hook_gh_classify() {
           ;;
       esac
     fi
-  done < <(_hook_executable_fragments "$1")
+  done <<<"$_HOOK_CODE_FRAGMENTS"
   [ "${#ends[@]}" -eq 0 ] || _hook_gh_mark_ended_arms ${ends[@]+"${ends[@]}"}
   return "$found"
 }

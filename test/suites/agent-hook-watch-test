@@ -2029,9 +2029,9 @@ if [ "$(id -u)" != 0 ] && [ "$(bash -c 'echo ${BASH_VERSINFO[0]}')" -ge 4 ]; the
     "$(_hook_shells "$POST_BASH" claude "$(_payload ls "a b")")"
   # A read-only gh call and a merge without obligations take the gh prefilter
   # and the classifier, and nothing more.
-  _assert_eq "post-bash, gh pr view: exact shell count" 14 \
+  _assert_eq "post-bash, gh pr view: exact shell count" 13 \
     "$(_hook_shells "$POST_BASH" claude "$(_payload "gh pr view 12" "")")"
-  _assert_eq "post-bash, gh pr merge without watch state: exact shell count" 14 \
+  _assert_eq "post-bash, gh pr merge without watch state: exact shell count" 13 \
     "$(_hook_shells "$POST_BASH" claude "$(_payload "gh pr merge 12 --squash" "")")"
 else
   echo "  SKIP: hook shell counts (root ignores PS4, or no BASHPID)"

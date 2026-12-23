@@ -116,7 +116,11 @@ for _hidden_body in \
   $'declare -A a=([ #x]=1); git reset --hard\ncase a in a) echo b;; esac' \
   '[[ $x =~ (x ]] # y) ]]; git reset --hard' \
   $'m="$(echo [b)"\necho "abc\n# def"; git reset --hard; echo "x\n)"' \
-  $'echo "$\\\n(echo "a # b")"; git reset --hard'; do
+  $'echo "$\\\n(echo "a # b")"; git reset --hard' \
+  "bash -c '[[ \"x ]] # y\" =~ (x ]] # y) ]]; git reset --hard'" \
+  "eval '[[ \"x ]] # y\" =~ (x ]] # y) ]]; git reset --hard'" \
+  $'# plain\nbash -c \'[[ "x ]] # y" =~ (x ]] # y) ]]; git reset --hard\'' \
+  $'cat <<E\n$([[ "x ]] # y" =~ (x ]] # y) ]]; git reset --hard)\nE'; do
   _pre_bash_text "$_hidden_body"
   _assert_eq "still blocked: ${_hidden_body//$'\n'/ | }" "2" "$HOOK_EXIT"
 done

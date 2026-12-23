@@ -380,18 +380,23 @@ _heredoc_specs() {
 # - A top-level heredoc stays: the line loops skip its body themselves.
 #
 # This is not a full shell parser, so it can be wrong about what never runs.
-# The guards therefore also scan the original text (see _scan_original_text):
-# a mistake here can miss a hidden command, but never hides a visible one. When
-# the nesting is unclear the whole text stays as it was. That covers constructs
-# still open at the end, a heredoc in backticks or without an end, a `case` in
-# a substitution, and quotes or braces inside `${...}`. The result is in _HOOK_CODE_TEXT (a global,
-# so callers need no `$(...)` fork). $2 is the nesting depth of heredoc bodies,
-# and $3 is `heredoc` if the text is itself a body, where only substitutions
+# Every scan of command text, nested or not, therefore covers the original
+# text too (see _scan_original_text): a mistake here can miss a hidden
+# command, but never hides a visible one. When the nesting is unclear the
+# whole text stays as it was. That covers constructs still open at the end, a
+# heredoc in backticks or without an end, a `case` in a substitution, and
+# quotes or braces inside `${...}`.
+#
+# The result is in _HOOK_CODE_TEXT (a global, so callers need no `$(...)`
+# fork). $2 is the nesting depth of heredoc bodies, and $3 is `heredoc` if the
+# text is itself a body, where only substitutions
 # are code.
 _HOOK_CODE_TEXT=''
 _HOOK_CODE_TEXT_SOURCE=''
 # Set while scanning the original text: nothing is removed then.
 _HOOK_CODE_TEXT_OFF=''
+# Set for a caller that wants the code alone (see _hook_load_code_fragments).
+_HOOK_CODE_ONLY=''
 _HOOK_CODE_TEXT_RESULT=''
 
 _hook_code_text() {
@@ -769,14 +774,14 @@ _hook_code_text() {
   _HOOK_CODE_TEXT="$out"
 }
 
-# Run "$@", a scan of command text $1, again on the original text if
-# _hook_code_text removed anything from it. Fails without running it otherwise.
+# Run "$@", a scan of command text $1 at nesting depth $2, on the original text.
+# Call it after the same scan of the code, if _hook_code_text removed anything.
+# Whatever this scan finds in nested text is what it would find without the
+# cleaning pass, so the two scans together cover at least that.
 _scan_original_text() {
-  local text="$1" command
+  local text="$1" _HOOK_ORIGINAL_DEPTH="$2" command
   local -A _HOOK_CODE_COMMANDS=()
-  shift
-  _hook_code_text "$text"
-  [ "$_HOOK_CODE_TEXT" != "$text" ] || return 1
+  shift 2
   while IFS= read -r -d '' command; do
     _HOOK_CODE_COMMANDS["x$command"]=1
   done < <(_hook_command_lines "$text")
@@ -784,11 +789,17 @@ _scan_original_text() {
   "$@"
 }
 
-# Whether top-level command $1 reads the same in the original text as in the
-# code, so that scanning it again would find nothing new. Only for scans that
-# judge each command on its own.
+# Whether command $1 at depth $2 reads the same in the original text as in the
+# code. The scan of the code then covered it, nested text included. Only for
+# scans that judge each command on its own.
 _original_command_is_code() {
-  [ -n "$_HOOK_CODE_TEXT_OFF" ] && [ -n "${_HOOK_CODE_COMMANDS["x$1"]+x}" ]
+  [ -n "$_HOOK_CODE_TEXT_OFF" ] && [ "$2" -eq "$_HOOK_ORIGINAL_DEPTH" ] &&
+    [ -n "${_HOOK_CODE_COMMANDS["x$1"]+x}" ]
+}
+
+# Whether text $1 needs a second scan because its code $2 differs.
+_has_original_text() {
+  [ "$1" != "$2" ] && [ -z "$_HOOK_CODE_ONLY" ]
 }
 
 # The helpers below share _hook_code_text's variables.
@@ -1279,6 +1290,10 @@ _flush_active_heredoc_payloads() {
   # text, so EOF must be treated as a delimiter for classification purposes.
   [ "$active" -eq 1 ] || return 0
   _heredoc_body_payloads "$body"
+  [ -z "$_HOOK_CODE_TEXT_OFF$_HOOK_CODE_ONLY" ] || return 0
+  # The body was cleaned as well, so look at the original too.
+  _hook_code_text "$body" 1 heredoc
+  [ "$_HOOK_CODE_TEXT" = "$body" ] || _executable_expansion_payloads "$body" heredoc
 }
 
 # `$'...'` is data, not an executable expansion context. It still needs a
@@ -1822,15 +1837,33 @@ _active_heredoc_payloads() {
     _flush_active_heredoc_payloads "$body" "${heredoc_actives[0]}"
 }
 
+# Print the executable fragments of command text $1: those of its code, then any
+# that only the original text shows.
 _hook_executable_fragments_uncached() {
+  local text="$1" depth="${2:-0}" code fragments fragment
+  local -A seen=()
+  _hook_code_text "$text"
+  code="$_HOOK_CODE_TEXT"
+  if ! _has_original_text "$text" "$code"; then
+    # Most commands: no second scan, and no process to capture the first.
+    _hook_scan_fragments "$code" "$depth"
+    return 0
+  fi
+  fragments="$(_hook_scan_fragments "$code" "$depth")"
+  [ -z "$fragments" ] || printf '%s\n' "$fragments"
+  while IFS= read -r fragment; do
+    seen["x$fragment"]=1
+  done <<<"$fragments"
+  while IFS= read -r fragment; do
+    [ -n "${seen["x$fragment"]+x}" ] || printf '%s\n' "$fragment"
+  done < <(_scan_original_text "$text" "$depth" _hook_scan_fragments "$text" "$depth")
+}
+
+_hook_scan_fragments() {
   local text="$1" depth="${2:-0}" command fragment payload
 
-  # Here rather than in the process substitutions below, which would lose it.
-  _hook_code_text "$text"
-  text="$_HOOK_CODE_TEXT"
-
   while IFS= read -r -d '' command; do
-    [ "$depth" -gt 0 ] || ! _original_command_is_code "$command" || continue
+    ! _original_command_is_code "$command" "$depth" || continue
     # Split a normalized parent fragment for command-word classifiers, but scan
     # executable expansions from the original command so nested heredocs keep
     # their newlines and can be classified accurately.
@@ -1891,27 +1924,6 @@ _hook_executable_fragments_uncached() {
   fi
 }
 
-# Fragments of the whole command $1: those of its code, then any that only the
-# original text shows.
-_hook_all_executable_fragments() {
-  local text="$1" fragments fragment
-  local -A seen=()
-  _hook_code_text "$text"
-  if [ "$_HOOK_CODE_TEXT" = "$text" ]; then
-    # Most commands: no second scan, and no process to capture the first.
-    _hook_executable_fragments_uncached "$text" 0
-    return 0
-  fi
-  fragments="$(_hook_executable_fragments_uncached "$text" 0)"
-  [ -z "$fragments" ] || printf '%s\n' "$fragments"
-  while IFS= read -r fragment; do
-    seen["x$fragment"]=1
-  done <<<"$fragments"
-  while IFS= read -r fragment; do
-    [ -n "${seen["x$fragment"]+x}" ] || printf '%s\n' "$fragment"
-  done < <(_scan_original_text "$text" _hook_executable_fragments_uncached "$text" 0)
-}
-
 _hook_executable_fragments() {
   local text="$1" depth="${2:-0}" fragments
 
@@ -1930,7 +1942,7 @@ _hook_executable_fragments() {
     _hook_executable_fragments_uncached "$text" "$depth"
     return 0
   fi
-  fragments="$(_hook_all_executable_fragments "$text")"
+  fragments="$(_hook_executable_fragments_uncached "$text" 0)"
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT="$text"
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$fragments"
   [ -n "$fragments" ] && printf '%s\n' "$fragments"
@@ -1939,7 +1951,29 @@ _hook_executable_fragments() {
 _hook_cache_executable_fragments() {
   local text="$1"
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT="$text"
-  _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$(_hook_all_executable_fragments "$text")"
+  _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$(_hook_executable_fragments_uncached "$text" 0)"
+}
+
+# Put the fragments of command $1's code alone in _HOOK_CODE_FRAGMENTS, in the
+# order they run. Bookkeeping that depends on the order reads these; guards
+# must see everything and read the cache above.
+_HOOK_CODE_FRAGMENTS=''
+
+_hook_load_code_fragments() {
+  local text="$1"
+  if [[ "$text" == *'#'* || "$text" == *'<<'* ]]; then
+    [ "${_HOOK_CODE_FRAGMENTS_TEXT-}" != "$text" ] || return 0
+    local _HOOK_CODE_ONLY=1
+    _HOOK_CODE_FRAGMENTS="$(_hook_executable_fragments_uncached "$text" 0)"
+  else
+    # Nothing to remove at any depth, so both are the same.
+    if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
+      [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$text" ]; then
+      _hook_cache_executable_fragments "$text"
+    fi
+    _HOOK_CODE_FRAGMENTS="$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+  fi
+  _HOOK_CODE_FRAGMENTS_TEXT="$text"
 }
 
 _agentguard_command_fact_is_executable() {
@@ -5583,11 +5617,18 @@ _block_protected_bare_git_line() {
 # command stream: assignments before the heredoc are visible, while assignments
 # after it cannot leak backward into the heredoc's command substitutions.
 _block_protected_bare_git_untracked_scans() {
-  local text="${1:-$AGENTGUARD_CMD_TRIMMED}" depth="${2:-0}" line pending="" marker body="" payload delim strip_tabs active
-  local -a heredoc_delims=() heredoc_strips=() heredoc_actives=()
-
+  local text="${1:-$AGENTGUARD_CMD_TRIMMED}" depth="${2:-0}" code
   _hook_code_text "$text"
-  text="$_HOOK_CODE_TEXT"
+  code="$_HOOK_CODE_TEXT"
+  _scan_protected_bare_git_text "$code" "$depth"
+  if _has_original_text "$text" "$code" && [ -z "$_HOOK_BLOCKED" ]; then
+    _scan_original_text "$text" "$depth" _scan_protected_bare_git_text "$text" "$depth"
+  fi
+}
+
+_scan_protected_bare_git_text() {
+  local text="$1" depth="$2" line pending="" marker body="" payload delim strip_tabs active
+  local -a heredoc_delims=() heredoc_strips=() heredoc_actives=()
 
   # A single physical line has no heredoc body to expand (see
   # _hook_command_lines).

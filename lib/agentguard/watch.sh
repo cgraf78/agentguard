@@ -942,10 +942,7 @@ _hook_watch_launch() {
   needle="${sub:-$command}"
   case "${AGENTGUARD_CMD_TRIMMED:-}" in *"$needle"*) ;; *) return 1 ;; esac
   _hook_load_command_classifier || return 1
-  if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
-    [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$AGENTGUARD_CMD_TRIMMED" ]; then
-    _hook_cache_executable_fragments "$AGENTGUARD_CMD_TRIMMED"
-  fi
+  _hook_load_code_fragments "$AGENTGUARD_CMD_TRIMMED"
   while IFS= read -r fragment; do
     case "$fragment" in
       *"$needle"*) ;;
@@ -981,7 +978,7 @@ _hook_watch_launch() {
         nohup | setsid) detached=1 ;;
       esac
     done
-  done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+  done <<<"$_HOOK_CODE_FRAGMENTS"
   [ "$found" = 1 ] || return 1
   # stderr: the setlocale warning from the scan's local C locale.
   if [ "$detached" = 1 ] || _hook_watch_text_detaches "$needle" "${sub:+$command}" 2>/dev/null; then
