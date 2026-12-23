@@ -17,3 +17,4 @@ secure-classifier bin/agentguard-classify-command
 hook bin/agentguard-churn-bypass
 classifier bin/agentguard-telemetry
 adapter share/agentguard/integrations/opencode/agentguard.js
+adapter share/agentguard/integrations/pi/agentguard.js

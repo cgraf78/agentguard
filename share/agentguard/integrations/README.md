@@ -27,6 +27,8 @@ different configuration-management strategies.
 | Grok | `grok/hooks.json` | Hook-only JSON settings fragment |
 | Muse | `muse/hooks.json` | Supported hook-only JSON settings fragment |
 | OpenCode | `opencode/agentguard.js` | Native plugin adapter |
+| Pi | `pi/agentguard.js` | Native extension |
+| Shared by the adapters | `_shared/hook-process.js` | Code generated into both; not an asset to install |
 
 The declarative fragments deliberately contain no permissions, allowlists,
 models, MCP servers, UI preferences, machine-specific paths, hostnames, or
@@ -71,7 +73,7 @@ and how to repair it. The repair depends on how AgentGuard was installed, so
 whoever installs it can put that text, one line, in
 `~/.config/agentguard/repair-hint`. Only the first line of a regular file
 counts, up to 300 characters. Without the file the line ends with a generic
-text. The launchers in `bin/` and the OpenCode adapter use the same file.
+text. The launchers in `bin/` and both adapters use the same file.
 
 Three consequences follow. A host must not register these commands before
 AgentGuard is installed, and must remove them before it removes AgentGuard; a
@@ -92,8 +94,8 @@ of pane marks.
 Every event in each declarative fragment ends with `agent-hook-telemetry`,
 registered with a match-all matcher so the audit trail covers every tool, not
 only the guarded ones (see `docs/telemetry.md`). It never blocks or injects
-context. The OpenCode adapter has no declarative fragment; it spawns the
-recorder itself for every tool call and lifecycle event.
+context. The OpenCode and Pi adapters have no declarative fragment; they spawn
+the recorder themselves for every tool call and lifecycle event.
 
 Codex runs a hook only after its trust hash is approved. The interactive TUI
 asks to review new or changed hooks at startup; headless runs skip untrusted
@@ -113,8 +115,8 @@ shdeps dep-file cgraf78/agentguard \
 
 A consumer should merge a declarative fragment as one provider-owned layer and
 keep personal policy in separate local layers. The OpenCode adapter should be
-copied or linked only into a target the consumer explicitly owns; unmanaged
-plugin files must never be overwritten.
+copied or linked, and the Pi adapter copied, only into a target the consumer
+explicitly owns; unmanaged plugin and extension files must never be overwritten.
 
 Plain recursive merge is insufficient for a long-lived provider layer: it
 cannot remove an event AgentGuard retired, and a changed command can remain

@@ -12,7 +12,7 @@ ${XDG_STATE_HOME:-~/.local/state}/agentguard/telemetry/
 └── sessions/
     ├── .maintain.due               epoch second the next automatic maintenance pass is due
     ├── .maintain.lock/             present while a maintenance pass runs
-    └── <agent>/                    claude, codex, gemini, grok, muse, opencode, agent
+    └── <agent>/                    claude, codex, gemini, grok, muse, opencode, pi, agent
         └── <session-key>/          the runtime's own session id (see below)
             ├── <epoch-us>-<pid>-telemetry.json   full event payload
             ├── <epoch-us>-<pid>-pre-bash.json    guard decision
@@ -42,6 +42,7 @@ one timeline and can be matched to the runtime's own transcript:
 | Grok | `GROK_SESSION_ID`, which Grok exports to hooks; subagent events stay under the parent session | the runtime's session store |
 | Muse | `MUSE_SESSION_ID` (the top-level chat id), else the payload's `session_id` | the runtime's session store |
 | OpenCode | The plugin's top-level `sessionID`; subagent sessions stay under it with `agent_id` | the runtime's session store |
+| Pi | Pi's session id, which `/new`, `/fork`, and `/clone` change | `~/.pi/agent/sessions/<project>/<time>_<session-id>.jsonl` |
 
 AgentGuard's guard state is keyed per live process instead (Gemini by its CLI
 pid, Grok subagents by a per-child key), which is right for state wiped at
@@ -93,6 +94,7 @@ their values and the `payload` stay native to each runtime:
 | Gemini CLI | `BeforeTool` / `AfterTool` | snake_case | `run_shell_command` | `replace`, `write_file` |
 | Grok | `pre_tool_use` / `post_tool_use` | camelCase (`toolInput`) | `Bash`, `run_terminal_command` | `Edit`, `Write`, `search_replace` |
 | OpenCode | `PreToolUse` / `PostToolUse` | snake_case (adapter envelope) | `Bash` | `Edit`, `Write`, `MultiEdit` (tools no guard inspects keep OpenCode's native names and arguments) |
+| Pi | `PreToolUse` / `PostToolUse` | snake_case (adapter envelope) | `Bash` | `Edit`, `Write` (other tools keep Pi's names and arguments); a call made by a script has `parent_tool_use_id` |
 
 The first two recipes read guard decision records, which carry the command
 and edit files AgentGuard already parsed, so they work the same on every
@@ -430,6 +432,7 @@ nested agent can disable recording for it.
 | Grok | All tools; prompts, tool failures, subagents, notifications, stop, session start/end | yes |
 | Muse | All tools; prompts, permission requests, tool failures, subagents, compaction, notifications, interrupts, stop, stop failures, session start/end | yes |
 | OpenCode | All tools; prompts, permission requests, tool failures, subagents, compaction, interrupts, turn failures (`StopFailure`), stop, session start/end | yes |
+| Pi | All tools; prompts, tool failures and refusals, compaction, notifications, interrupts, turn failures (`StopFailure`), stop, session start/end. Pi has no permission requests or subagents | yes |
 
 Every runtime records the same core set wherever it exposes the event:
 prompts, every tool call before and after (with failures), permission

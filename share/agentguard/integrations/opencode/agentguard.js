@@ -1,7 +1,7 @@
 // agentguard-managed:opencode-plugin
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, constants as fsConstants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -75,7 +75,6 @@ const HOST = {
   // inherit it and misread its own Stops.
   environment: (hook) =>
     hook === "agent-hook-stop" ? { AGENTGUARD_STOP_BLOCK_ENDS_TURN: "1" } : {},
-  report: (text) => console.error(`[opencode-agentguard] ${text}`),
 };
 
 // BEGIN GENERATED HOOK PROCESS BOOTSTRAP
@@ -89,7 +88,6 @@ const HOST = {
 // access, readFile, stat, and path from the node: modules, and defines HOST:
 //   timeoutScale       variable that scales every time limit, for tests
 //   environment(hook)  extra variables for one hook
-//   report(text)       where a failed cleanup is reported
 
 const TIMEOUTS = new Map([
   ["agent-hook-pre-bash", 600_000],
@@ -266,6 +264,9 @@ const GUARD_ALLOWS = 10;
 // A hook that never ran, or died before it read its input.
 class HookStartError extends Error {}
 
+// The caller's signal ended the hook before it answered.
+class HookCancelledError extends Error {}
+
 // The refusal for a guard that did not reach a verdict. It says what the
 // registered commands of the other runtimes say (their hooks.json), with the
 // repair text from the same one-line file.
@@ -299,24 +300,40 @@ async function cannotStart(detail) {
 // trace. Log each failure so the cause is visible, and retry once: a second ps
 // snapshot covers a transient failure, while the fixed attempt count and
 // per-attempt timeout keep a fail-closed denial's added latency bounded.
-function sweepSession(leaderPid) {
+async function sweepSession(leaderPid, log) {
   for (let attempt = 1; attempt <= SESSION_SWEEP_ATTEMPTS; attempt += 1) {
-    const result = spawnSync(
-      TRUSTED_CLEANUP_PYTHON,
-      ["-I", "-c", POSIX_SESSION_KILLER, String(leaderPid), TRUSTED_CLEANUP_PS],
-      {
-        // `-I` removes the current directory and PYTHON* environment from
-        // module discovery. A neutral cwd and fixed system PATH are defense in
-        // depth: cleanup must never import a checkout module or execute a
-        // project/toolchain replacement for Python or ps.
-        cwd: path.parse(process.execPath).root,
-        env: hookEnvironment({ PATH: TRUSTED_CLEANUP_PATH }),
-        stdio: "ignore",
-        timeout: SESSION_SWEEP_TIMEOUT,
-      },
-    );
+    const result = await new Promise((resolve) => {
+      let error;
+      let sweep;
+      try {
+        sweep = spawn(
+          TRUSTED_CLEANUP_PYTHON,
+          ["-I", "-c", POSIX_SESSION_KILLER, String(leaderPid), TRUSTED_CLEANUP_PS],
+          {
+            // `-I` removes the current directory and PYTHON* environment from
+            // module discovery. A neutral cwd and fixed system PATH are defense
+            // in depth: cleanup must never import a checkout module or execute
+            // a project/toolchain replacement for Python or ps.
+            cwd: path.parse(process.execPath).root,
+            env: hookEnvironment({ PATH: TRUSTED_CLEANUP_PATH }),
+            stdio: "ignore",
+            timeout: SESSION_SWEEP_TIMEOUT,
+            killSignal: "SIGKILL",
+          },
+        );
+      } catch (thrown) {
+        resolve({ error: thrown });
+        return;
+      }
+      sweep.once("error", (emitted) => {
+        error = emitted;
+        // A process that never started reports no exit.
+        if (sweep.pid === undefined) resolve({ error });
+      });
+      sweep.once("exit", (status, signal) => resolve({ status, signal, error }));
+    });
     if (result.status === 0) return true;
-    HOST.report(
+    log(
       `session cleanup sweep attempt ${attempt}/${SESSION_SWEEP_ATTEMPTS} failed: ` +
         `status ${result.status ?? "none"}, signal ${result.signal ?? "none"}, ` +
         `error ${result.error?.code ?? "none"}`,
@@ -337,20 +354,21 @@ function serialize(payload) {
   return `${text}\n`;
 }
 
-function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
+function spawnHook(command, hook, payload, { cwd, sessionID, name, environment, abort, log }) {
   return new Promise((resolve, reject) => {
     // A timed-out hook may have spawned helpers. A separate POSIX process group
     // lets us enforce the timeout across the whole tree instead of leaving
     // detached descendants to mutate state after the host has denied the call.
     const grouped = process.platform !== "win32";
     const options = {
-      cwd: directory,
+      cwd,
       detached: grouped,
       env: hookEnvironment({
         PATH: hookPath(),
-        AGENTGUARD_NAME: runtimeName,
+        AGENTGUARD_NAME: name,
         AGENTGUARD_SESSION_ID: sessionID,
         ...HOST.environment(hook),
+        ...environment,
         // An empty or cut-short script ends with 0, so ask guards for a status
         // of their own when they allow a call. runHook() maps it back.
         ...(hook.startsWith("agent-hook-pre-") ? { AGENTGUARD_CONFIRM_ALLOW: "1" } : {}),
@@ -369,11 +387,16 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
     let stdout = "";
     let stderr = "";
     let settled = false;
-    let terminated = false;
+    let terminated;
 
+    // Every caller waits for the one cleanup. It runs without blocking the
+    // host, which may be drawing a terminal or serving another session.
     function terminate() {
-      if (terminated) return;
-      terminated = true;
+      terminated ??= stopSession();
+      return terminated;
+    }
+
+    async function stopSession() {
       if (grouped && child.pid) {
         let groupKilled = false;
         try {
@@ -393,11 +416,12 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
         // enumerate the full session or a denied hook could leave one alive to
         // mutate files after the host has returned.
         //
-        // This synchronous call runs only while handling a timeout or protocol
-        // failure. Waiting for it here preserves the stronger invariant that
-        // no owned session member is left running when the hook promise rejects.
+        // This runs only while handling a timeout, a cancellation, or a protocol
+        // failure. Callers wait for it, so no owned session member is left
+        // running when the hook promise rejects.
         const sessionSwept =
-          Boolean(TRUSTED_CLEANUP_PYTHON && TRUSTED_CLEANUP_PS) && sweepSession(child.pid);
+          Boolean(TRUSTED_CLEANUP_PYTHON && TRUSTED_CLEANUP_PS) &&
+          (await sweepSession(child.pid, log));
         if (sessionSwept || groupKilled) return;
 
         // A damaged or unusually minimal environment may omit Python or ps.
@@ -413,12 +437,26 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
       child.kill("SIGKILL");
     }
 
-    const timer = setTimeout(() => {
+    // Settle once, and reject only after the session is gone.
+    function fail(error, stop = true) {
       if (settled) return;
       settled = true;
-      terminate();
-      reject(new Error(`${hook} timed out after ${timeoutFor(hook)}ms`));
-    }, timeoutFor(hook));
+      clearTimeout(timer);
+      abort?.removeEventListener("abort", cancel);
+      const stopped = stop ? terminate().catch(() => {}) : undefined;
+      Promise.resolve(stopped).then(() => reject(error));
+    }
+
+    function cancel() {
+      fail(new HookCancelledError(`${hook} was cancelled`));
+    }
+
+    const timer = setTimeout(
+      () => fail(new Error(`${hook} timed out after ${timeoutFor(hook)}ms`)),
+      timeoutFor(hook),
+    );
+    if (abort?.aborted) cancel();
+    else abort?.addEventListener("abort", cancel, { once: true });
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -432,22 +470,16 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
       // A hook that exits before consuming a large payload can raise EPIPE on
       // the parent stream. Without a listener Node terminates the host; treating
       // it as a protocol failure keeps protected pre-hooks fail closed.
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      terminate();
-      reject(new HookStartError(`${hook} input failed: ${error.message}`));
+      fail(new HookStartError(`${hook} input failed: ${error.message}`));
     });
     child.on("error", (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new HookStartError(`${hook} launch failed: ${error.message}`));
+      fail(new HookStartError(`${hook} launch failed: ${error.message}`), false);
     });
     child.on("close", (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      abort?.removeEventListener("abort", cancel);
       // Keep the private-session cleanup capability with the completed result.
       // JSON/protocol validation happens one layer above because it needs hook
       // semantics, but that validation must still be able to stop descendants
@@ -458,12 +490,17 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
   });
 }
 
-// Run one hook and judge its result. Resolves to { missing, context }.
+// Run one hook and judge its result. Resolves to { missing, context }. An error
+// for a hook that ran to its end carries its exit status in `hookStatus`.
+//
+// Options: cwd, sessionID and name of the agent; protectedPre for a guard;
+// environment for extra variables; abort, a signal that cancels; log for notes.
 //
 // A protected pre-hook must reach a verdict. One that is missing, does not
 // start, or ends with anything but an allow or a denial (2) refuses the call.
 // A missing hook of any other kind is the caller's to report.
-async function runHook(hook, payload, { cwd, sessionID, name, protectedPre = false, log }) {
+async function runHook(hook, payload, options) {
+  const { protectedPre = false, log } = options;
   const command = await executable(hook);
   if (!command) {
     if (protectedPre) throw await cannotStart(`${hook} not found`);
@@ -472,7 +509,7 @@ async function runHook(hook, payload, { cwd, sessionID, name, protectedPre = fal
 
   let result;
   try {
-    result = await spawnHook(command, hook, payload, cwd, sessionID, name);
+    result = await spawnHook(command, hook, payload, options);
   } catch (error) {
     if (protectedPre && error instanceof HookStartError) throw await cannotStart(error.message);
     throw error;
@@ -514,7 +551,8 @@ async function runHook(hook, payload, { cwd, sessionID, name, protectedPre = fal
     // stop the entire private session before the caller observes the denial.
     // Successful hooks are intentionally left alone: lifecycle extensions may
     // own asynchronous work beyond the immediate callback.
-    result.terminate();
+    await result.terminate();
+    if (!result.signal) error.hookStatus = result.code;
     throw error;
   }
 }
@@ -618,14 +656,69 @@ function spawnRecorder(command, body, directory, sessionID, runtimeName) {
   return { done, terminate };
 }
 
-// Waits for `promises` to settle, but never longer than `milliseconds`.
+// Wait for all promises, but not longer. Resolves to whether they settled.
 async function settleWithin(promises, milliseconds) {
   let timer;
   const deadline = new Promise((resolve) => {
-    timer = setTimeout(resolve, milliseconds);
+    timer = setTimeout(() => resolve(false), milliseconds);
   });
-  await Promise.race([Promise.allSettled(promises), deadline]);
+  const settled = await Promise.race([Promise.allSettled(promises).then(() => true), deadline]);
   clearTimeout(timer);
+  return settled;
+}
+
+// The audit records that are still being written, for one agent process.
+//
+// A record takes its cwd from the payload, so the recorder itself starts in
+// `directory`: a call naming a missing workdir must still leave its record, even
+// though its guard cannot run.
+function createRecorders(name, directory) {
+  const entries = new Set();
+
+  // Write one record. Returns its completion, so that a later record can be
+  // ordered behind it with `after`.
+  //
+  // Nothing awaits this work, so a slow or hung recorder cannot delay a
+  // callback. Resolution matches the guard hooks, and absence is silent:
+  // unlike a guard, a missing recorder changes nothing the user relies on.
+  // Until the child exists, stopping the entry cancels the spawn, so unload
+  // cannot leave behind a recorder that resolved its path just afterwards.
+  function record(body, sessionID, after) {
+    const entry = {
+      terminate() {
+        entry.cancelled = true;
+      },
+    };
+    // Records are stamped when their recorder finishes, so a record spawned
+    // behind `after` cannot land before it: a fast tool's PostToolUse would
+    // otherwise often precede its own PreToolUse in the timeline.
+    entry.done = Promise.resolve(after)
+      .then(() => executable(RECORDER))
+      .then((command) => {
+        if (!command || entry.cancelled) return;
+        const child = spawnRecorder(command, body, directory, sessionID, name);
+        entry.terminate = child.terminate;
+        return child.done;
+      })
+      .catch(() => {})
+      .finally(() => entries.delete(entry));
+    entries.add(entry);
+    return entry.done;
+  }
+
+  // Unload is the one point that waits, briefly, so a SessionEnd record written
+  // just before it can land. Stragglers are owned children and are stopped
+  // rather than left to outlive the adapter.
+  async function drain(milliseconds = scaled(RECORDER_DRAIN)) {
+    if (entries.size === 0) return;
+    await settleWithin(
+      [...entries].map((entry) => entry.done),
+      milliseconds,
+    );
+    for (const entry of entries) entry.terminate();
+  }
+
+  return { record, drain };
 }
 // END GENERATED HOOK PROCESS BOOTSTRAP
 
@@ -983,9 +1076,8 @@ export const AgentGuardPlugin = async ({
   // tools need their own pre-hook context and cleanup boundary.
   const sessions = new Map();
   const calls = new Map();
-  // In-flight recorder children, drained with a bound at unload.
-  const recorders = new Set();
   const runtimeName = agentName();
+  const recorders = createRecorders(runtimeName, directory);
   let configState;
   let runtimeMcpServers;
   let runtimeMcpInventoryComplete = true;
@@ -1157,52 +1249,13 @@ export const AgentGuardPlugin = async ({
     } catch {
       return after;
     }
-    // Nothing awaits this work, so a slow or hung recorder cannot delay a
-    // callback. Resolution matches the guard hooks, and absence is silent:
-    // unlike a guard, a missing recorder changes nothing the user relies on.
-    // Until the child exists, stopping the entry cancels the spawn, so unload
-    // cannot leave behind a recorder that resolved its path just afterwards.
-    const entry = {
-      terminate() {
-        entry.cancelled = true;
-      },
-    };
-    // Records are stamped when their recorder finishes, so a record spawned
-    // behind `after` cannot land before it: a fast tool's PostToolUse would
-    // otherwise often precede its own PreToolUse in the timeline.
-    entry.done = Promise.resolve(after)
-      .then(() => executable(RECORDER))
-      .then((command) => {
-        if (!command || entry.cancelled) return;
-        // The record takes its cwd from the payload, so the recorder always
-        // starts in the plugin directory: a Bash call naming a missing workdir
-        // must still leave its audit record, even though its guard cannot run.
-        const child = spawnRecorder(command, body, directory, root, runtimeName);
-        entry.terminate = child.terminate;
-        return child.done;
-      })
-      .catch(() => {})
-      .finally(() => recorders.delete(entry));
-    recorders.add(entry);
-    return entry.done;
+    return recorders.record(body, root, after);
   }
 
   function auditLifecycle(session, payload) {
     // A session's lifecycle records keep their dispatch order, as they would
     // with any runtime that runs one lifecycle hook to completion at a time.
     session.audited = audit(session.id, () => payload, session.audited);
-  }
-
-  async function drainRecorders() {
-    // Unload is the one point that waits, briefly, so a SessionEnd record
-    // written just before it can land. Stragglers are owned children and are
-    // stopped rather than left to outlive the plugin.
-    if (recorders.size === 0) return;
-    await settleWithin(
-      [...recorders].map((entry) => entry.done),
-      scaled(RECORDER_DRAIN),
-    );
-    for (const entry of recorders) entry.terminate();
   }
 
   function observe(sessionID, eventName, fields = {}) {
@@ -1706,7 +1759,7 @@ export const AgentGuardPlugin = async ({
           );
         }
       }
-      await drainRecorders();
+      await recorders.drain();
     },
   };
 };

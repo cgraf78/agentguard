@@ -242,6 +242,10 @@ _hook_hm_note_once() {
 #     session-start context persists through compaction and resume, so
 #     compaction needs no reset, and /clear starts a new session id. Hook
 #     stdout over 16,384 bytes is dropped whole.
+#   - Pi (1.10.0, 2026-12-23) keeps the adapter's messages in the session,
+#     whole, until compaction. The adapter runs the compact hook then, and also
+#     when the user moves to an earlier point of the session (/tree), which can
+#     be before the memory was given. /new, /fork and /clone have new ids.
 # Other runtimes stay untracked.
 
 # Whether this hook belongs to the context window the hm session key names.
@@ -304,6 +308,7 @@ _hook_hm_delivery_policy() {
       _HOOK_HM_LIMIT_KIND=stdout
       _HOOK_HM_LIMIT=16384
       ;;
+    pi) _HOOK_HM_LIFETIME=persistent ;;
     *) return 1 ;;
   esac
 }

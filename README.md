@@ -9,7 +9,7 @@
 
 AgentGuard is a set of hook scripts that sit between your coding agent and
 your machine. One implementation covers Claude Code, Codex, Gemini CLI, Grok,
-Muse, and OpenCode, so every agent you run gets the same policy.
+Muse, OpenCode, and Pi, so every agent you run gets the same policy.
 
 - **Before a tool call runs**, it blocks the classic footguns: `rm -rf ~`,
   `git push --force`, `git reset --hard`, `sudo`, `chmod 777`, edits to `.env`
@@ -168,7 +168,8 @@ if you use it.
 - `share/agentguard/shell.sh` is a stable no-op shell loader for integration
   harnesses that source each dependency's shell API uniformly.
 - `share/agentguard/integrations/` contains canonical native hook fragments for
-  Claude Code, Codex, Gemini CLI, Grok, and Muse, plus the OpenCode runtime adapter.
+  Claude Code, Codex, Gemini CLI, Grok, and Muse, plus the OpenCode and Pi runtime
+  adapters.
 - `agent-hook-pre-edit` warns after `AGENTGUARD_EDIT_CHURN_WARN` edits to a
   file and blocks after `AGENTGUARD_EDIT_CHURN_BLOCK` edits, counting only
   edits from the last `AGENTGUARD_EDIT_CHURN_WINDOW_MIN` minutes. Defaults are
@@ -188,7 +189,7 @@ if you use it.
   edit for the pass just finished. Each counter keeps at most the larger of
   the thresholds and 64 edits.
 - Guard hooks (`agent-hook-pre-*`) fail closed. Hosts block a tool call only
-  on exit status 2 (OpenCode's adapter on any nonzero status) and treat every
+  on exit status 2 (the OpenCode and Pi adapters on anything but an allow) and treat every
   other status as a non-blocking hook error that runs the tool unguarded, so
   an unexpected exit status, a Bash runtime error raised inside AgentGuard's
   own files (even one a command substitution swallowed), or a missing
@@ -299,6 +300,7 @@ AgentGuard publishes native, policy-free integration assets:
 | Grok | `share/agentguard/integrations/grok/hooks.json` |
 | Muse | `share/agentguard/integrations/muse/hooks.json` |
 | OpenCode | `share/agentguard/integrations/opencode/agentguard.js` |
+| Pi | `share/agentguard/integrations/pi/agentguard.js` |
 
 The declarative fragments contain only AgentGuard hook activation: native event
 names and matchers, timeouts, runtime identity, session identity, and hook
@@ -319,6 +321,11 @@ sets `AGENTGUARD_STOP_BLOCK_ENDS_TURN=1` for the Stop hook because OpenCode
 does not continue a turn when that hook exits 2. Hook
 executables are invoked directly with shell startup controls removed so their
 documented launcher boundary remains intact.
+
+The Pi extension does the same for Pi 1.2.0 and later, and starts hooks with the
+same code. A Stop hook that exits 2 does continue a Pi turn. Its
+[README](share/agentguard/integrations/pi/README.md) lists what it guards and
+what it cannot cover.
 
 ## Examples
 
@@ -366,7 +373,7 @@ filter, compare its output, and prove a second reconciliation is unchanged.
   unguarded when no compatible Bash is available or a fixed inspection or
   scrub tool fails.
 - `jq` 1.6 or newer for hook payload parsing and JSON responses.
-- OpenCode supplies the Node.js runtime for its adapter. On POSIX systems, the
+- OpenCode and Pi supply the Node.js runtime for their adapters. On POSIX systems, an
   adapter uses Python 3 and `ps` when available to sweep an entire timed-out
   process session. Python runs in isolated mode from a neutral directory;
   direct process-group cleanup remains the fallback.
@@ -903,7 +910,8 @@ To add a new managed agent runtime:
   rings although the host flags it as a continuation; other re-entrant and
   repeated callbacks stay silent until another valid prompt re-arms the shared
   AgentGuard state. A block ends the turn anyway on Codex and on hosts that set
-  `AGENTGUARD_STOP_BLOCK_ENDS_TURN=1` (the OpenCode adapter does), so that Stop
+  `AGENTGUARD_STOP_BLOCK_ENDS_TURN=1` (the OpenCode adapter does, and the Pi
+  adapter once a turn was continued 10 times), so that Stop
   rings, and so does a Stop that dies first (a crashed extension or a host
   timeout's HUP or TERM) without a block. A SIGKILL timeout (OpenCode's)
   cannot ring. Codex Stop continuations are currently suppressed because

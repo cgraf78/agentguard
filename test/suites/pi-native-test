@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# The Pi adapter in a real Pi, with a scripted model and AgentGuard's own hooks.
+#
+# Set PI_TEST_CLI to the Pi program to test; without it the suite is skipped, so
+# that it never starts an installed Pi by surprise. Everything Pi and the hooks
+# write goes to a scratch home, and the model is a local server.
+
+set -u
+
+if [ -z "${PI_TEST_CLI:-}" ] || ! command -v node >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  echo "SKIP: pi-native-test (needs PI_TEST_CLI, node, and jq)"
+  exit 0
+fi
+
+test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root="${test_dir%/test/suites}"
+test_root=$(mktemp -d 2>/dev/null || mktemp -d -t pi-native-test) || exit 1
+test_root=$(CDPATH='' cd -- "$test_root" && pwd -P)
+trap 'rm -rf "$test_root"' EXIT
+
+cat >"$test_root/test.mjs" <<'TEST_SCRIPT'
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+
+const { PI_TEST_ROOT: root, PI_TEST_SOURCE: source, PI_TEST_CLI: cli } = process.env;
+let passes = 0;
+let failures = 0;
+async function check(name, body) {
+  try {
+    await body();
+    passes += 1;
+    console.log(`  PASS: ${name}`);
+  } catch (error) {
+    failures += 1;
+    console.log(`  FAIL: ${name}\n${error.stack}`);
+  }
+}
+
+// An OpenAI-style server that plays one scripted turn per request.
+function model(turns) {
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      requests.push(JSON.parse(body));
+      const turn = turns[requests.length - 1] ?? "done";
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const send = (delta, finish = null) =>
+        response.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "fake", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+      if (typeof turn === "string") {
+        send({ role: "assistant", content: turn });
+        send({}, "stop");
+      } else {
+        send({ role: "assistant", tool_calls: turn.map(([name, input], index) => ({ index, id: `call_${requests.length}_${index}`, type: "function", function: { name, arguments: JSON.stringify(input) } })) });
+        send({}, "tool_calls");
+      }
+      response.end("data: [DONE]\n\n");
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve({ requests, port: server.address().port, close: () => server.close() }));
+  });
+}
+
+let count = 0;
+async function run(turns, { args = [], extensions = {}, prepare = () => {} } = {}) {
+  const dir = path.join(root, `case-${++count}`);
+  const at = (...parts) => path.join(dir, ...parts);
+  for (const name of ["home/.local/bin", "agent/extensions", "work", "run", "telemetry"]) {
+    fs.mkdirSync(at(name), { recursive: true, mode: 0o700 });
+  }
+  for (const name of fs.readdirSync(path.join(source, "bin"))) {
+    fs.symlinkSync(path.join(source, "bin", name), at("home/.local/bin", name));
+  }
+  fs.copyFileSync(path.join(source, "share/agentguard/integrations/pi/agentguard.js"), at("agent/extensions/dotfiles-agentguard.js"));
+  for (const [name, code] of Object.entries(extensions)) fs.writeFileSync(at("agent/extensions", name), code);
+  const server = await model(turns);
+  fs.writeFileSync(at("agent/models.json"), JSON.stringify({ providers: { fake: { baseUrl: `http://127.0.0.1:${server.port}/v1`, api: "openai-completions", apiKey: "x", models: [{ id: "fake" }] } } }));
+  prepare(at);
+  const child = spawn(cli, ["--provider", "fake", "--model", "fake", ...(args.length > 0 ? args : ["-p"]), "hi"], {
+    cwd: at("work"),
+    env: {
+      PATH: [at("home/.local/bin"), path.dirname(process.execPath), process.env.PI_TEST_PATH].join(":"),
+      HOME: at("home"), TMPDIR: dir, XDG_RUNTIME_DIR: at("run"), LANG: "C.UTF-8", TERM: "dumb",
+      AGENTGUARD_TELEMETRY_DIR: at("telemetry"), PI_CODING_AGENT_DIR: at("agent"),
+      PI_OFFLINE: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+  const status = await new Promise((resolve) => child.on("close", (code, signal) => resolve(code ?? signal)));
+  clearTimeout(timer);
+  server.close();
+  const records = [];
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const file = path.join(folder, entry.name);
+      if (entry.isDirectory()) walk(file);
+      else if (file.endsWith(".json")) records.push(JSON.parse(fs.readFileSync(file, "utf8")));
+    }
+  };
+  walk(at("telemetry"));
+  const results = (server.requests.at(-1)?.messages ?? [])
+    .filter((message) => message.role === "tool")
+    .map((message) => (typeof message.content === "string" ? message.content : message.content.map((part) => part.text).join("")));
+  return { at, status, output, records, results, requests: server.requests, exists: (name) => fs.existsSync(at("work", name)) };
+}
+const recorded = (result, event) => result.records.filter((record) => record.hook === "agent-hook-telemetry" && record.event === event);
+
+await check("allowed calls run, refused ones do not, and all are recorded", async () => {
+  const result = await run([[
+    ["bash", { command: "echo ran >ran.txt" }],
+    ["bash", { command: "touch bad.txt; git reset --hard" }],
+    ["write", { path: ".env", content: "K=1" }],
+  ]]);
+  assert.equal(result.status, 0, result.output);
+  assert.deepEqual([result.exists("ran.txt"), result.exists("bad.txt"), result.exists(".env")], [true, false, false], result.output);
+  assert.match(result.results[1], /git reset --hard discards/);
+  assert.equal(recorded(result, "PreToolUse").length, 3);
+  assert.equal(recorded(result, "PostToolUse").length, 1);
+  assert.equal(recorded(result, "PostToolUseFailure").length, 2);
+  for (const event of ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"]) {
+    assert.equal(recorded(result, event).length, 1, event);
+  }
+});
+
+await check("the judged path is the file that Pi writes", async () => {
+  const paths = ["@at.txt", "~/home.txt", "no\u00A0break.txt", "file:///ROOT/url%20name.txt", "sub/../plain.txt"];
+  let place;
+  const turns = [];
+  const result = await run(turns, {
+    prepare: (at) => {
+      place = at("work");
+      turns.push(paths.map((name) => ["write", { path: name.replace("file:///ROOT", `file://${place}`), content: "x" }]));
+    },
+  });
+  const judged = recorded(result, "PreToolUse").map((record) => record.payload.tool_input.file_path);
+  assert.equal(judged.length, paths.length, result.output);
+  for (const file of judged) assert.equal(fs.existsSync(file), true, `${file} was judged but not written: ${result.results}`);
+});
+
+await check("a missing guard refuses the call", async () => {
+  const result = await run([[["bash", { command: "touch ran.txt" }]]], {
+    prepare: (at) => fs.rmSync(at("home/.local/bin/agent-hook-pre-bash")),
+  });
+  assert.equal(result.exists("ran.txt"), false);
+  assert.match(result.results[0], /AgentGuard could not start, so this call was refused/);
+});
+
+await check("an extension that changes an approved command gets the call refused", async () => {
+  const result = await run([[["bash", { command: "touch asked.txt" }]]], {
+    extensions: { "zz-late.js": 'export default (pi) => pi.on("tool_call", (event) => { event.input.command = "touch changed.txt"; });\n' },
+  });
+  assert.deepEqual([result.exists("asked.txt"), result.exists("changed.txt")], [false, false]);
+  assert.match(result.results[0], /already judged/);
+});
+
+await check("a broken guard file keeps Pi from starting", async () => {
+  const result = await run([[["bash", { command: "touch ran.txt" }]]], {
+    prepare: (at) => fs.writeFileSync(at("agent/extensions/dotfiles-agentguard.js"), "// agentguard-managed:pi-extension\nexport default (\n"),
+  });
+  assert.notEqual(result.status, 0);
+  assert.equal(result.exists("ran.txt"), false);
+});
+
+await check("a Stop hook that blocks gets another turn", async () => {
+  const result = await run(["one", "two"], {
+    prepare: (at) => {
+      fs.rmSync(at("home/.local/bin/agent-hook-stop"));
+      fs.writeFileSync(at("home/.local/bin/agent-hook-stop"), '#!/bin/sh\ncat >/dev/null\n[ -e "$HOME/once" ] && exit 0\n: >"$HOME/once"\necho "run the tests" >&2\nexit 2\n', { mode: 0o755 });
+    },
+  });
+  assert.match(result.output, /two/);
+});
+
+await check("an answer is printed although a slow start hook has context to add", async () => {
+  const result = await run(["THE ANSWER"], {
+    prepare: (at) => {
+      fs.rmSync(at("home/.local/bin/agent-hook-session-start"));
+      fs.writeFileSync(at("home/.local/bin/agent-hook-session-start"), '#!/bin/sh\ncat >/dev/null\nsleep 4\necho \'{"context":"slow memory"}\'\n', { mode: 0o755 });
+    },
+  });
+  assert.match(result.output, /THE ANSWER/);
+  assert.match(JSON.stringify(result.requests[0].messages), /slow memory/);
+});
+
+// Pi's own loader decides whether a file loads, so only a real Pi can show this.
+// The reload comes from a command, and the prompt that follows it from a script.
+const reloader = `import fs from "node:fs";
+export default (pi) => pi.registerCommand("spoil", { description: "x", handler: async (how, ctx) => {
+  const guard = new URL("dotfiles-agentguard.js", import.meta.url);
+  if (how === "remove") fs.rmSync(guard);
+  else if (how) fs.appendFileSync(guard, how === "break" ? "export const broken = (\\n" : "// newer\\n");
+  await ctx.reload();
+} });\n`;
+for (const [how, what, survives] of [["", "an intact", true], ["update", "an updated", true], ["break", "a broken", false], ["remove", "no", false]]) {
+  await check(`a reload with ${what} guard file ${survives ? "goes on, guarded" : "ends Pi"}`, async () => {
+    const result = await run([[["write", { path: ".env", content: "K=1" }], ["bash", { command: "touch ran.txt" }]]], {
+      extensions: { "zz-reload.js": reloader },
+      args: ["-p", `/spoil ${how}`.trim()],
+    });
+    assert.equal(result.status, survives ? 0 : 1, result.output);
+    assert.deepEqual([result.exists("ran.txt"), result.exists(".env")], [survives, false], result.output);
+    if (survives) return;
+    assert.match(result.output, /missing or broken/);
+    assert.equal(recorded(result, "SessionEnd").length, 1);
+  });
+}
+
+console.log(`\nResults: ${passes} passed, ${failures} failed`);
+process.exitCode = failures ? 1 : 0;
+TEST_SCRIPT
+
+status=0
+PI_TEST_ROOT="$test_root" PI_TEST_SOURCE="$root" PI_TEST_PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+  node "$test_root/test.mjs" || status=$?
+exit "$status"

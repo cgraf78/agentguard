@@ -99,3 +99,62 @@ jobs:
           trap 'rm -f "$ambient_config"' EXIT
           printf '%s\n' '{ invalid JSON' >"$ambient_config"
           OPENCODE_CONFIG="$ambient_config" test/suites/opencode-agentguard-test
+
+  pi:
+    name: Public Pi adapter (${{ matrix.version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest version the adapter supports, and a current one.
+          - version: 1.2.0
+            os: ubuntu-24.04
+          - version: 1.10.0
+            os: ubuntu-24.04
+          - version: 1.10.0
+            os: macos-15
+    env:
+      PI_TEST_VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Name checkout's throwaway initial branch so Git skips its hint.
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: init.defaultBranch
+          GIT_CONFIG_VALUE_0: main
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Pi
+        shell: bash
+        run: |- # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          # Pi needs Node.js 22.19 or later; the image's default can be older.
+          node_bin=$(printf '%s\n' "$RUNNER_TOOL_CACHE"/node/2[2-9].*/*/bin | sort -V | tail -n 1)
+          PATH="$node_bin:$PATH"
+          node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 19) ? 0 : 1)'
+          prefix="$RUNNER_TEMP/pi"
+          # Pi accepts newer versions of its own packages, so name them all: an
+          # old Pi with new parts would prove nothing about the old one.
+          packages=()
+          for name in coding-agent agent-core ai codemode mcp tui; do
+            packages+=("@earendil-works/pi-$name@$PI_TEST_VERSION")
+          done
+          npm install --prefix "$prefix" --no-save --package-lock=false "${packages[@]}"
+          for package in "${packages[@]}"; do
+            found=$(find "$prefix/node_modules" -path "*/${package%@*}/package.json" -exec jq -r .version {} +)
+            test "$found" = "$PI_TEST_VERSION"
+          done
+          echo "$node_bin" >>"$GITHUB_PATH"
+          echo "PI_TEST_CLI=$prefix/node_modules/.bin/pi" >>"$GITHUB_ENV"
+
+      - name: Test Pi adapter
+        shell: bash
+        run: |-
+          set -euo pipefail
+          version=$("$PI_TEST_CLI" --version)
+          test "${version##* }" = "$PI_TEST_VERSION"
+          test/suites/pi-agentguard-test
+          test/suites/pi-native-test

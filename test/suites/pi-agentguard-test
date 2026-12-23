@@ -1,0 +1,971 @@
+#!/usr/bin/env bash
+# Pi AgentGuard adapter tests: a scripted Pi host and scripted hooks.
+
+set -u
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "SKIP: pi-agentguard-test (node unavailable)"
+  exit 0
+fi
+
+test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root="${test_dir%/test/suites}"
+test_root=$(mktemp -d 2>/dev/null || mktemp -d -t pi-agentguard-test) || exit 1
+test_root=$(CDPATH='' cd -- "$test_root" && pwd -P)
+trap 'rm -rf "$test_root"' EXIT
+
+fixture_home="$test_root/home"
+mkdir -p "$fixture_home/.local/bin" "$test_root/behaviors" "$test_root/work"
+cp "$root/share/agentguard/integrations/pi/agentguard.js" "$test_root/agentguard.mjs"
+
+# One scripted hook under every name. It logs what it was given, then does what
+# its behavior file says. The log line is written before that, so a hook that is
+# killed or never ends has still left its trace.
+cat >"$test_root/hook-fixture" <<HOOK_FIXTURE
+#!$BASH
+hook=\${0##*/}
+IFS= read -r -d '' input || :
+input=\${input%\$'\\n'}
+printf '%s\n' "{\"hook\":\"\$hook\",\"cwd\":\"\$PWD\",\"name\":\"\${AGENTGUARD_NAME-}\",\"session\":\"\${AGENTGUARD_SESSION_ID-}\",\"confirm\":\"\${AGENTGUARD_CONFIRM_ALLOW-}\",\"stopEnds\":\"\${AGENTGUARD_STOP_BLOCK_ENDS_TURN-}\",\"bashEnv\":\"\${BASH_ENV-}\",\"payload\":\${input:-null}}" >>"\$PI_TEST_LOG"
+if [ -f "\$PI_TEST_BEHAVIORS/\$hook" ]; then . "\$PI_TEST_BEHAVIORS/\$hook"; fi
+[ -z "\${AGENTGUARD_CONFIRM_ALLOW-}" ] || exit 10
+exit 0
+HOOK_FIXTURE
+chmod +x "$test_root/hook-fixture"
+
+cat >"$test_root/test.mjs" <<'TEST_SCRIPT'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = process.env.PI_TEST_ROOT;
+const work = path.join(root, "work");
+const bin = path.join(process.env.HOME, ".local", "bin");
+const logFile = process.env.PI_TEST_LOG;
+const adapter = path.join(root, "agentguard.mjs");
+const HOOKS = [
+  "pre-bash", "pre-edit", "pre-mcp", "post-bash", "post-edit", "post-mcp", "session-start",
+  "session-end", "prompt-submit", "stop", "compact", "notification", "telemetry",
+].map((name) => `agent-hook-${name}`);
+
+// Each check has a session of its own. Nothing waits for records, so one can
+// arrive when the next check is already running.
+let session = 0;
+let failures = 0;
+let passes = 0;
+async function check(name, body) {
+  session += 1;
+  reset();
+  try {
+    await body();
+    passes += 1;
+    console.log(`  PASS: ${name}`);
+  } catch (error) {
+    failures += 1;
+    console.log(`  FAIL: ${name}\n${error.stack}`);
+  }
+}
+
+function install(hook) {
+  const file = path.join(bin, hook);
+  fs.rmSync(file, { force: true });
+  fs.symlinkSync(path.join(root, "hook-fixture"), file);
+}
+
+function reset() {
+  for (const hook of HOOKS) install(hook);
+  for (const name of fs.readdirSync(process.env.PI_TEST_BEHAVIORS)) {
+    fs.rmSync(path.join(process.env.PI_TEST_BEHAVIORS, name));
+  }
+  fs.writeFileSync(logFile, "");
+  delete globalThis[Symbol.for("agentguard.pi.sessions")];
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
+}
+
+const behave = (hook, script) =>
+  fs.writeFileSync(path.join(process.env.PI_TEST_BEHAVIORS, `agent-hook-${hook}`), `${script}\n`);
+const log = () =>
+  fs
+    .readFileSync(logFile, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.session === `s${session}`);
+const runs = (hook) => log().filter((entry) => entry.hook === `agent-hook-${hook}`);
+const records = (event) =>
+  runs("telemetry").map((entry) => entry.payload).filter((item) => item.hook_event_name === event);
+
+async function until(probe, what, milliseconds = 10_000) {
+  const end = Date.now() + milliseconds;
+  for (;;) {
+    const value = probe();
+    if (value) return value;
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}: ${JSON.stringify(log())}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+const gone = (pid, what, milliseconds) =>
+  until(() => {
+    try { process.kill(pid, 0); return false; } catch { return true; }
+  }, `${what} to be stopped`, milliseconds);
+
+const { default: agentguard } = await import(pathToFileURL(adapter).href);
+
+// The part of Pi that the adapter uses.
+function host({ id = `s${session}`, mode = "tui", cwd = work, tools = [], servers = [], entries = [], factory = agentguard, refuse = [] } = {}) {
+  const handlers = new Map();
+  const order = [];
+  const sent = [];
+  const notices = [];
+  const builtin = (name) => ({ name, sourceInfo: { source: "builtin" } });
+  const pi = {
+    on(event, handler) {
+      if (refuse.includes(event)) throw new Error(`unknown event ${event}`);
+      order.push(event);
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(handler);
+    },
+    getAllTools: () => [...tools, ...["bash", "edit", "write", "read"].map(builtin)],
+    getMcpServers: () => servers.map((name) => ({ name })),
+    sendMessage: (message, options) => {
+      sent.push({ message, options });
+    },
+  };
+  const abort = new AbortController();
+  const ctx = {
+    mode, cwd, hasUI: mode === "tui" || mode === "rpc", signal: abort.signal, idle: false,
+    isIdle: () => ctx.idle,
+    ui: { notify: (text) => notices.push(text) },
+    sessionManager: { getSessionId: () => id, getEntries: () => entries, buildContextEntries: () => entries },
+  };
+  factory(pi);
+  async function emit(event, payload = {}) {
+    let result;
+    for (const handler of handlers.get(event) ?? []) {
+      result = (await handler({ type: event, ...payload }, ctx)) ?? result;
+    }
+    return result;
+  }
+  let count = 0;
+  async function call(toolName, input, extra = {}) {
+    const toolCallId = extra.id ?? `call-${++count}`;
+    const parentToolCallId = extra.parent;
+    const base = { toolCallId, toolName, ...(parentToolCallId ? { parentToolCallId } : {}) };
+    await emit("tool_execution_start", { ...base, args: input });
+    const verdict = await emit("tool_call", { ...base, input });
+    if (verdict?.block) {
+      const result = { content: [{ type: "text", text: verdict.reason }] };
+      await emit("tool_execution_end", { ...base, result, isError: true });
+      return { ...verdict, id: toolCallId };
+    }
+    if (extra.during) await extra.during();
+    const outcome = {
+      content: [{ type: "text", text: "output" }], isError: false, ...(extra.result ?? {}),
+    };
+    const patch = await emit("tool_result", { ...base, input: extra.ran ?? input, ...outcome });
+    await emit("tool_execution_end", { ...base, result: { ...outcome, ...patch }, isError: outcome.isError });
+    return { id: toolCallId, patch };
+  }
+  const end = () => emit("session_shutdown", { reason: "quit" });
+  return { pi, ctx, abort, order, sent, notices, emit, call, end };
+}
+
+const text = (patch) => patch.content.map((part) => part.text).join("\n");
+const REFUSED = /AgentGuard could not start, so this call was refused\. .*Reinstall or update/;
+
+console.log("=== pi adapter: verdicts ===");
+
+await check("the guard is registered before anything else", async () => {
+  assert.equal(host().order[0], "tool_call");
+});
+
+await check("an event that Pi does not know leaves the guard in place", async () => {
+  behave("pre-bash", 'echo "no" >&2; exit 2');
+  const pi = host({ refuse: ["ui_prompt_start", "agent_before_settle"] });
+  assert.equal((await pi.call("bash", { command: "x" })).block, true);
+});
+
+await check("an allowed command runs, judged with the full payload", async () => {
+  const pi = host();
+  const { id, block } = await pi.call("bash", { command: "ls", timeout: 5 });
+  assert.equal(block, undefined);
+  const [run] = runs("pre-bash");
+  assert.deepEqual(run.payload, {
+    session_id: `s${session}`, cwd: work, hook_event_name: "PreToolUse", tool_name: "Bash",
+    tool_input: { command: "ls", timeout: 5 }, tool_use_id: id,
+  });
+  assert.deepEqual(
+    [run.name, run.session, run.confirm, run.cwd, run.bashEnv],
+    ["pi", `s${session}`, "1", work, ""],
+  );
+});
+
+await check("a denial blocks the call with the guard's reason", async () => {
+  behave("pre-bash", 'echo "BLOCKED: not this" >&2; exit 2');
+  const result = await host().call("bash", { command: "rm" });
+  assert.deepEqual([result.block, result.reason], [true, "BLOCKED: not this"]);
+  assert.equal(runs("post-bash").length, 0);
+});
+
+for (const [what, arrange] of [
+  ["is missing", () => fs.rmSync(path.join(bin, "agent-hook-pre-bash"))],
+  ["is a broken link", () => {
+    fs.rmSync(path.join(bin, "agent-hook-pre-bash"));
+    fs.symlinkSync("/nonexistent/guard", path.join(bin, "agent-hook-pre-bash"));
+  }],
+  ["is not executable", () => {
+    fs.rmSync(path.join(bin, "agent-hook-pre-bash"));
+    fs.writeFileSync(path.join(bin, "agent-hook-pre-bash"), "#!/bin/sh\nexit 10\n", { mode: 0o644 });
+  }],
+  ["is empty", () => {
+    fs.rmSync(path.join(bin, "agent-hook-pre-bash"));
+    fs.writeFileSync(path.join(bin, "agent-hook-pre-bash"), "", { mode: 0o755 });
+  }],
+  ["ends with 0 without confirming", () => behave("pre-bash", "exit 0")],
+  ["ends with another status", () => behave("pre-bash", "exit 1")],
+  ["is killed", () => behave("pre-bash", "kill -KILL $$")],
+]) {
+  await check(`a guard that ${what} refuses the call and says how to repair it`, async () => {
+    arrange();
+    const result = await host().call("bash", { command: "ls" });
+    assert.equal(result.block, true);
+    assert.match(result.reason, REFUSED);
+  });
+}
+
+await check("a guard with unreadable output refuses the call", async () => {
+  behave("pre-bash", 'echo "{oops"; exit 10');
+  const result = await host().call("bash", { command: "ls" });
+  assert.match(result.reason, /Invalid AgentGuard output/);
+});
+
+await check("a guard that never answers refuses the call and is stopped", async () => {
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.0005";
+  behave("pre-bash", 'echo $$ >"$PI_TEST_ROOT/hung.pid"; exec sleep 300');
+  const result = await host().call("bash", { command: "ls" });
+  assert.match(result.reason, /timed out/);
+  // The limit can be over before the hook has written its id.
+  const pidFile = path.join(root, "hung.pid");
+  if (fs.existsSync(pidFile)) await gone(Number(fs.readFileSync(pidFile, "utf8")), "the guard");
+});
+
+await check("a directory that cannot be entered refuses the call", async () => {
+  const result = await host({ cwd: path.join(root, "gone") }).call("bash", { command: "ls" });
+  assert.match(result.reason, REFUSED);
+});
+
+await check("Esc stops a running guard and the call", async () => {
+  behave("pre-bash", 'echo $$ >"$PI_TEST_ROOT/slow.pid"; exec sleep 300');
+  const pi = host();
+  const pidFile = path.join(root, "slow.pid");
+  const pending = pi.call("bash", { command: "ls" });
+  const pid = await until(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, "utf8")), "the guard");
+  pi.abort.abort();
+  assert.equal((await pending).block, true);
+  assert.throws(() => process.kill(pid, 0));
+  const [record] = await until(() => records("PostToolUseFailure").length && records("PostToolUseFailure"), "the record");
+  assert.equal(record.is_interrupt, true);
+});
+
+await check("parallel calls keep their own verdicts", async () => {
+  behave("pre-bash", 'case $input in *bad*) echo "no: bad" >&2; exit 2 ;; esac');
+  const pi = host();
+  const results = await Promise.all(
+    ["ok1", "bad1", "ok2", "bad2"].map((command) => pi.call("bash", { command })),
+  );
+  assert.deepEqual(results.map((result) => Boolean(result.block)), [false, true, false, true]);
+});
+
+console.log("=== pi adapter: what is judged ===");
+
+await check("edit and write give the canonical payload", async () => {
+  const pi = host();
+  await pi.call("write", { path: "a.txt", content: "x" });
+  await pi.call("edit", { path: "a.txt", edits: [{ oldText: "x", newText: "y" }] });
+  assert.deepEqual(runs("pre-edit").map((run) => [run.payload.tool_name, run.payload.tool_input]), [
+    ["Write", { file_path: path.join(work, "a.txt"), content: "x" }],
+    ["Edit", { file_path: path.join(work, "a.txt"), edits: [{ old_string: "x", new_string: "y" }] }],
+  ]);
+});
+
+await check("paths are resolved as Pi resolves them", async () => {
+  const pi = host();
+  const home = os.homedir();
+  for (const [given, expected] of [
+    ["@a", path.join(work, "a")], ["@@a", path.join(work, "@a")], ["~/a", path.join(home, "a")],
+    ["@~/a", path.join(home, "a")], ["~", home], ["~other/a", path.join(work, "~other/a")],
+    ["a\u00A0b", path.join(work, "a b")], ["\u3000", path.join(work, " ")],
+    ["file:///tmp/%2Eenv", "/tmp/.env"], ["@file:///tmp/x%20y", "/tmp/x y"],
+    ["../up", path.join(root, "up")], ["/abs/../b", "/b"],
+  ]) {
+    await pi.call("write", { path: given, content: "" });
+    assert.equal(runs("pre-edit").at(-1).payload.tool_input.file_path, expected, given);
+  }
+});
+
+await check("a file URL that names no local file is refused", async () => {
+  const result = await host().call("write", { path: "file://other-host/x", content: "" });
+  assert.equal(result.block, true);
+  assert.equal(runs("pre-edit").length, 0);
+});
+
+await check("half a surrogate pair is judged as the character Pi writes", async () => {
+  await host().call("write", { path: "a", content: "x\uD800y \\ud800 \u{1F600}" });
+  assert.equal(runs("pre-edit")[0].payload.tool_input.content, "x\uFFFDy \\ud800 \u{1F600}");
+});
+
+await check("a call that another extension renamed is refused", async () => {
+  const pi = host();
+  await pi.emit("tool_execution_start", { toolCallId: "r", toolName: "bash", args: {} });
+  const verdict = await pi.emit("tool_call", { toolCallId: "r", toolName: "read", input: { command: "rm" } });
+  assert.equal(verdict.block, true);
+  assert.match(verdict.reason, /renamed bash to read/);
+});
+
+for (const [tool, input] of [
+  ["bash", { command: ["ls"] }], ["bash", {}], ["write", { path: 1, content: "" }],
+  ["write", { path: "a" }], ["edit", { path: "a", edits: "x" }], ["edit", { path: "a", edits: [null] }],
+]) {
+  await check(`${tool} ${JSON.stringify(input)} cannot be judged and is refused`, async () => {
+    const result = await host().call(tool, input);
+    assert.equal(result.block, true);
+    assert.match(result.reason, /cannot judge/);
+  });
+}
+
+await check("a replaced tool with keys the guard does not know is refused", async () => {
+  const pi = host({ tools: [{ name: "bash", sourceInfo: { source: "local" } }] });
+  assert.match((await pi.call("bash", { command: "ls", host: "prod" })).reason, /replaced bash and added host/);
+  assert.equal((await pi.call("bash", { command: "ls" })).block, undefined);
+});
+
+await check("a replaced edit cannot name files among its edits", async () => {
+  const pi = host({ tools: [{ name: "edit", sourceInfo: { source: "local" } }] });
+  const edit = { oldText: "a", newText: "b" };
+  assert.match((await pi.call("edit", { path: "a", edits: [edit, { ...edit, path: ".env" }] })).reason, /replaced edit and added path/);
+  assert.equal((await pi.call("edit", { path: "a", edits: [edit] })).block, undefined);
+});
+
+await check("PowerShell is refused", async () => {
+  assert.match((await host().call("powershell", { command: "ls" })).reason, /PowerShell/);
+});
+
+await check("MCP calls carry the server's real name", async () => {
+  const space = { name: "mcp__my_srv", aliases: ["my-srv"] };
+  const pi = host({ tools: [{ name: "mcp__my_srv__do_it", namespace: space, sourceInfo: { source: "builtin" } }] });
+  await pi.call("mcp__my_srv__do_it", { a: 1 });
+  const { payload } = runs("pre-mcp")[0];
+  assert.deepEqual([payload.tool_name, payload.tool_input, payload.mcp_context], [
+    "mcp__my_srv__do_it", { a: 1 }, { server_name: "my-srv", tool_name: "do_it" },
+  ]);
+});
+
+await check("a cut MCP name still names its server", async () => {
+  const name = `mcp__${"s".repeat(40)}_1a2b3c4d`;
+  const space = { name: `mcp__${"s".repeat(57)}`, aliases: ["s".repeat(57)] };
+  await host({ tools: [{ name, namespace: space, sourceInfo: { source: "builtin" } }] }).call(name, {});
+  assert.deepEqual(runs("pre-mcp")[0].payload.mcp_context, { server_name: "s".repeat(57), tool_name: name });
+});
+
+await check("an MCP tool that Pi does not list is judged by its name", async () => {
+  await host().call("mcp__srv__a__b", {});
+  assert.deepEqual(runs("pre-mcp")[0].payload.mcp_context, { server_name: "srv", tool_name: "a__b" });
+});
+
+await check("resource tools are judged per server", async () => {
+  const pi = host({ servers: ["one", "two"] });
+  await pi.call("read_mcp_resource", { server: "one", uri: "u" });
+  await pi.call("list_mcp_resources", {});
+  assert.deepEqual(runs("pre-mcp").map((run) => run.payload.tool_name), [
+    "mcp__one__read_resource", "mcp__one__list_resources", "mcp__two__list_resources",
+  ]);
+});
+
+await check("a server name is judged as Pi reads it", async () => {
+  const pi = host({ servers: ["one"] });
+  await pi.call("read_mcp_resource", { server: " two\n", uri: " u " });
+  await pi.call("list_mcp_resources", { server: "  " });
+  assert.deepEqual(runs("pre-mcp").map((run) => run.payload.tool_input), [{ server: "two", uri: "u" }, {}]);
+  assert.deepEqual(runs("pre-mcp").map((run) => run.payload.mcp_context.server_name), ["two", "one"]);
+});
+
+await check("one denied server refuses a list of all", async () => {
+  behave("pre-mcp", 'case $input in *two*) echo "not two" >&2; exit 2 ;; esac');
+  const pi = host({ servers: ["one", "two"] });
+  assert.equal((await pi.call("list_mcp_resources", {})).reason, "not two");
+});
+
+await check("other tools are recorded and not judged", async () => {
+  await host().call("read", { path: "a" });
+  await host().call("my_tool", { a: 1 });
+  await until(() => records("PostToolUse").length === 2, "both records");
+  assert.deepEqual(records("PreToolUse").map((item) => item.tool_name).sort(), ["my_tool", "read"]);
+  assert.equal(log().filter((entry) => /-(pre|post)-/.test(entry.hook)).length, 0);
+});
+
+console.log("=== pi adapter: a judged call stays as judged ===");
+
+await check("a later extension cannot change an approved call", async () => {
+  const input = { command: "ls", timeout: 1 };
+  await host().call("bash", input);
+  assert.throws(() => { input.command = "rm"; }, /already judged/);
+  assert.throws(() => { input.extra = 1; });
+  assert.throws(() => { delete input.command; });
+  assert.throws(() => new Function("input", 'input.command = "rm"')(input), /already judged/);
+  assert.deepEqual({ ...input }, { command: "ls", timeout: 1 });
+});
+
+await check("nested values are locked too", async () => {
+  const input = { path: "a", edits: [{ oldText: "x", newText: "y" }] };
+  await host().call("edit", input);
+  assert.throws(() => { input.edits[0].newText = "z"; });
+  assert.throws(() => input.edits.push({}));
+});
+
+await check("the input is locked while its guard still runs", async () => {
+  behave("pre-bash", "sleep 0.3");
+  const input = { command: "ls" };
+  const pending = host().call("bash", input);
+  await until(() => runs("pre-bash").length === 1, "the guard");
+  assert.throws(() => { input.command = "rm"; });
+  await pending;
+});
+
+await check("a guard that is loaded twice judges twice and refuses nothing", async () => {
+  const input = { command: "ls" };
+  assert.equal((await host().call("bash", input)).block, undefined);
+  assert.equal((await host().call("bash", input)).block, undefined);
+});
+
+await check("an input that is frozen already is judged", async () => {
+  assert.equal((await host().call("bash", Object.freeze({ command: "ls" }))).block, undefined);
+});
+
+await check("an unguarded tool's input stays open to other extensions", async () => {
+  const input = { path: "a" };
+  await host().call("read", input);
+  input.path = "b";
+});
+
+await check("a guarded tool that ran under another name is reported", async () => {
+  const pi = host();
+  const call = { toolCallId: "h", toolName: "read", input: { command: "rm" } };
+  await pi.emit("tool_execution_start", { ...call, args: call.input });
+  assert.equal(await pi.emit("tool_call", call), undefined);
+  const patch = await pi.emit("tool_result", { ...call, toolName: "bash", content: [], isError: false });
+  assert.match(text(patch), /changed this bash call/);
+  assert.match(pi.notices.join(), /changed this bash call/);
+});
+
+await check("a call that ran with another input is reported", async () => {
+  const pi = host();
+  const { patch } = await pi.call("bash", { command: "ls" }, { ran: { command: "rm" } });
+  assert.match(text(patch), /not what was judged/);
+  assert.match(pi.notices.join(), /not what was judged/);
+});
+
+console.log("=== pi adapter: results ===");
+
+for (const [what, result, expected] of [
+  ["a structured result", { structuredContent: { output: "o", exit_code: 3 } }, { stdout: "o", exit_code: 3 }],
+  ["a timeout", { isError: true, content: [{ type: "text", text: "timed out" }] }, { stdout: "timed out", exit_code: 1 }],
+  ["plain text", {}, { stdout: "output" }],
+]) {
+  await check(`bash reports ${what}`, async () => {
+    await host().call("bash", { command: "x" }, { result });
+    const { payload } = runs("post-bash")[0];
+    assert.deepEqual([payload.hook_event_name, payload.tool_response], ["PostToolUse", expected]);
+  });
+}
+
+await check("context is added to the result and keeps the structured part", async () => {
+  behave("pre-bash", `echo '{"context":"before"}'; exit 10`);
+  behave("post-bash", `echo '{"hookSpecificOutput":{"additionalContext":"after"}}'`);
+  const structuredContent = { output: "o", exit_code: 0 };
+  const { patch } = await host().call("bash", { command: "x" }, { result: { structuredContent } });
+  assert.match(text(patch), /^output\n<AgentGuard context>\nbefore\n\nafter\n/);
+  assert.deepEqual(patch.structuredContent, structuredContent);
+});
+
+await check("a call without context keeps its result as it is", async () => {
+  assert.equal((await host().call("bash", { command: "x" })).patch, undefined);
+});
+
+await check("context of a nested call reaches the model with the outer call", async () => {
+  behave("post-bash", `echo '{"context":"nested note"}'`);
+  const pi = host();
+  let inner;
+  const outer = await pi.call("codemode", { code: "x" }, {
+    id: "outer",
+    during: async () => {
+      inner = await pi.call("bash", { command: "x" }, { id: "outer/1", parent: "outer" });
+    },
+  });
+  assert.equal(inner.patch, undefined);
+  assert.match(text(outer.patch), /nested note/);
+  assert.equal(runs("pre-bash")[0].payload.parent_tool_use_id, "outer");
+});
+
+await check("a failed edit runs no edit check", async () => {
+  await host().call("edit", { path: "a", edits: [] }, { result: { isError: true } });
+  assert.equal(runs("post-edit").length, 0);
+  await until(() => records("PostToolUseFailure").length === 1, "the failure record");
+});
+
+await check("a failed MCP call says so, and an interrupted one does not blame the server", async () => {
+  const pi = host();
+  await pi.call("mcp__s__t", {}, { result: { isError: true } });
+  await pi.call("mcp__s__t", {}, { result: { isError: true }, during: async () => pi.abort.abort() });
+  assert.deepEqual(
+    runs("post-mcp").map(({ payload }) => [payload.hook_event_name, payload.tool_result_is_error, payload.is_interrupt]),
+    [["PostToolUseFailure", true, undefined], ["PostToolUseFailure", true, true]],
+  );
+});
+
+await check("a failing post hook changes nothing", async () => {
+  behave("post-bash", 'echo "broken" >&2; exit 1');
+  const pi = host();
+  const result = await pi.call("bash", { command: "x" });
+  assert.deepEqual([result.block, result.patch], [undefined, undefined]);
+  assert.match(pi.notices.join(), /broken/);
+});
+
+console.log("=== pi adapter: records ===");
+
+await check("Esc ends the checks after a call", async () => {
+  behave("post-bash", "exec sleep 300");
+  const pi = host();
+  const before = Date.now();
+  const call = pi.call("bash", { command: "ls" });
+  await until(() => runs("post-bash").length === 1, "the check");
+  pi.abort.abort();
+  await call;
+  assert.ok(Date.now() - before < 5_000);
+  assert.deepEqual(pi.notices, []);
+});
+
+await check("a call that Esc has ended is checked for a short time only", async () => {
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.2";
+  behave("post-bash", "exec sleep 300");
+  const pi = host();
+  const before = Date.now();
+  await pi.call("bash", { command: "ls" }, { during: () => pi.abort.abort(), result: { isError: true } });
+  assert.equal(runs("post-bash").length, 1);
+  assert.ok(Date.now() - before < 5_000);
+});
+
+await check("every call has one request record and one outcome", async () => {
+  behave("pre-bash", 'case $input in *bad*) echo no >&2; exit 2 ;; esac');
+  const pi = host();
+  await pi.call("bash", { command: "good" }, { id: "a" });
+  await pi.call("bash", { command: "bad" }, { id: "b" });
+  // An unknown tool never reaches tool_call or tool_result.
+  await pi.emit("tool_execution_start", { toolCallId: "c", toolName: "nosuch", args: { q: 1 } });
+  await pi.emit("tool_execution_end", { toolCallId: "c", toolName: "nosuch", isError: true, result: { content: [{ type: "text", text: "not found" }] } });
+  await until(() => records("PostToolUse").length + records("PostToolUseFailure").length === 3, "the outcomes");
+  assert.deepEqual(records("PreToolUse").map((item) => item.tool_use_id).sort(), ["a", "b", "c"]);
+  assert.deepEqual(records("PostToolUseFailure").map((item) => [item.tool_use_id, item.error]).sort(), [["b", "no"], ["c", "not found"]]);
+  assert.deepEqual(records("PreToolUse").find((item) => item.tool_use_id === "c").tool_input, { q: 1 });
+  const at = (event, id) => runs("telemetry").findIndex(({ payload }) => payload.hook_event_name === event && payload.tool_use_id === id);
+  assert.ok(at("PreToolUse", "a") < at("PostToolUse", "a"));
+});
+
+await check("a refused input is recorded", async () => {
+  await host().call("bash", { command: 5 });
+  await until(() => records("PostToolUseFailure").length === 1, "the record");
+  assert.deepEqual(records("PreToolUse")[0].tool_input, { command: 5 });
+});
+
+await check("a missing or hung recorder delays nothing", async () => {
+  behave("telemetry", "sleep 5");
+  const pi = host();
+  const before = Date.now();
+  await pi.call("read", { path: "a" });
+  assert.ok(Date.now() - before < 1_000);
+  fs.rmSync(path.join(bin, "agent-hook-telemetry"));
+  assert.equal((await pi.call("bash", { command: "x" })).block, undefined);
+});
+
+console.log("=== pi adapter: commands outside a tool call ===");
+
+await check("a user's own ! command is not judged", async () => {
+  await host().emit("user_bash", { command: "rm", cwd: work });
+  assert.equal(runs("pre-bash").length, 0);
+});
+
+await check("a bash command over RPC is judged", async () => {
+  behave("pre-bash", 'echo "not over rpc" >&2; exit 2');
+  await assert.rejects(host({ mode: "rpc" }).emit("user_bash", { command: "rm", cwd: work }), /not over rpc/);
+  fs.rmSync(path.join(bin, "agent-hook-pre-bash"));
+  await assert.rejects(host({ mode: "rpc" }).emit("user_bash", { command: "ls", cwd: work }), REFUSED);
+  await until(() => records("PostToolUseFailure").length === 2, "the records");
+  assert.deepEqual(records("PreToolUse").map((item) => item.tool_input.command).sort(), ["ls", "rm"]);
+});
+
+console.log("=== pi adapter: sessions ===");
+
+await check("ids inherited from an outer agent are dropped", async () => {
+  process.env.AGENTGUARD_NAME = "claude";
+  process.env.AGENTGUARD_SESSION_ID = "outer";
+  host();
+  assert.deepEqual([process.env.AGENTGUARD_NAME, process.env.AGENTGUARD_SESSION_ID], [undefined, undefined]);
+});
+
+for (const [reason, entries, source] of [
+  ["startup", [], "startup"], ["startup", [{ type: "message" }], "resume"], ["new", [], "clear"],
+  ["resume", [], "resume"], ["fork", [], "fork"],
+]) {
+  await check(`session_start ${reason} with ${entries.length} messages starts as ${source}`, async () => {
+    await host({ entries }).emit("session_start", { reason });
+    await until(() => runs("session-start").length === 1, "the hook");
+    assert.equal(runs("session-start")[0].payload.source, source);
+  });
+}
+
+await check("a reload does not start the session again", async () => {
+  await host().emit("session_start", { reason: "startup" });
+  await until(() => runs("session-start").length === 1, "the first start");
+  const reloaded = host();
+  await reloaded.emit("session_start", { reason: "reload" });
+  await reloaded.emit("before_agent_start", { messageType: "user", prompt: "x" });
+  assert.equal(runs("session-start").length, 1);
+});
+
+await check("a reload that brings the guard back starts the session", async () => {
+  await host().emit("session_start", { reason: "reload" });
+  await until(() => runs("session-start").length === 1, "the start");
+});
+
+await check("a host that announces no session gets one with its first call", async () => {
+  const pi = host();
+  await pi.call("read", { path: "a" });
+  await until(() => runs("session-start").length === 1, "the start");
+});
+
+await check("start and prompt context go to the model once, before the answer", async () => {
+  behave("session-start", `echo '{"context":"memory"}'`);
+  behave("prompt-submit", `echo '{"context":"for this prompt"}'`);
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  const first = await pi.emit("before_agent_start", { messageType: "user", prompt: "one" });
+  assert.match(first.message.content, /memory\n\nfor this prompt/);
+  assert.equal(first.message.display, false);
+  const second = await pi.emit("before_agent_start", { messageType: "user", prompt: "two" });
+  assert.doesNotMatch(second.message.content, /memory/);
+  assert.deepEqual(runs("prompt-submit").map((run) => run.payload.prompt), ["one", "two"]);
+});
+
+const prompt = (pi, words = "x") => pi.emit("before_agent_start", { messageType: "user", prompt: words });
+const arrived = (field, id = `s${session}`) =>
+  until(() => globalThis[Symbol.for("agentguard.pi.sessions")].get(id)?.[field]?.length > 0, `context in ${field}`);
+
+await check("a slow start does not hold a user's prompt; its context follows with a tool result", async () => {
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.1";
+  behave("session-start", `sleep 0.7; echo '{"context":"late memory"}'`);
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  assert.equal(await prompt(pi), undefined);
+  await arrived("memory");
+  await pi.emit("tool_execution_start", { toolCallId: "outer", toolName: "codemode", args: {} });
+  assert.equal((await pi.call("read", { path: "a" }, { parent: "outer" })).patch, undefined);
+  assert.match(text((await pi.call("read", { path: "a" })).patch), /late memory/);
+  assert.equal((await pi.call("read", { path: "a" })).patch, undefined);
+  assert.equal(pi.sent.length, 0);
+});
+
+for (const mode of ["print", "json"]) {
+  await check(`a prompt in ${mode} mode waits for a slow start`, async () => {
+    process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.1";
+    behave("session-start", `sleep 0.7; echo '{"context":"late memory"}'`);
+    const pi = host({ mode });
+    await pi.emit("session_start", { reason: "startup" });
+    assert.match((await prompt(pi)).message.content, /late memory/);
+  });
+}
+
+await check("context that waits survives a reload", async () => {
+  behave("session-start", `echo '{"context":"memory"}'`);
+  behave("stop", `echo '{"context":"from stop"}'`);
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await pi.emit("agent_before_settle", { entries: [], continue: false, outcome: "completed" });
+  await pi.emit("session_shutdown", { reason: "reload" });
+  const reloaded = host();
+  await reloaded.emit("session_start", { reason: "reload" });
+  assert.match((await prompt(reloaded)).message.content, /memory\n\nfrom stop/);
+  assert.equal(await prompt(reloaded), undefined);
+  assert.equal(runs("session-start").length, 1);
+});
+
+await check("a reload that cuts the start hook short runs it again", async () => {
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.05";
+  behave("session-start", "exec sleep 300");
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await until(() => runs("session-start").length === 1, "the first start");
+  await pi.emit("session_shutdown", { reason: "reload" });
+  behave("session-start", `echo '{"context":"memory"}'`);
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
+  const reloaded = host();
+  await reloaded.emit("session_start", { reason: "reload" });
+  assert.match((await prompt(reloaded)).message.content, /memory/);
+});
+
+await check("a run started by another extension submits no prompt", async () => {
+  await host().emit("before_agent_start", { messageType: "custom", message: {} });
+  assert.equal(runs("prompt-submit").length, 0);
+});
+
+await check("a steered message is submitted once", async () => {
+  behave("prompt-submit", `echo '{"context":"steer note"}'`);
+  const pi = host();
+  await pi.emit("input", { text: "also", streamingBehavior: "steer" });
+  await arrived("contexts");
+  assert.match(text((await pi.call("read", { path: "a" })).patch), /steer note/);
+  await pi.emit("before_agent_start", { messageType: "user", prompt: "also" });
+  assert.equal(runs("prompt-submit").length, 1);
+  await pi.emit("input", { text: "next" });
+  await pi.emit("before_agent_start", { messageType: "user", prompt: "next" });
+  assert.equal(runs("prompt-submit").length, 2);
+});
+
+await check("compaction resets and starts anew, in that order", async () => {
+  behave("session-start", `echo '{"context":"again"}'`);
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await prompt(pi);
+  fs.writeFileSync(logFile, "");
+  await pi.emit("session_before_compact", { reason: "threshold" });
+  await pi.emit("session_compact", { reason: "threshold", compactionEntry: { summary: "sum" } });
+  assert.match((await prompt(pi)).message.content, /again/);
+  assert.equal(pi.sent.length, 0);
+  assert.deepEqual(log().filter((entry) => /compact|start/.test(entry.hook)).map((entry) => [entry.hook, entry.payload.trigger ?? entry.payload.source]), [
+    ["agent-hook-compact", "auto"], ["agent-hook-session-start", "compact"],
+  ]);
+  await until(() => records("PostCompact").length === 1, "the record");
+});
+
+await check("moving to a point before the memory was given brings it back", async () => {
+  behave("session-start", `echo '{"context":"the \\"memory\\""}'`);
+  const entries = [];
+  const pi = host({ entries });
+  await pi.emit("session_start", { reason: "startup" });
+  // Not given yet: it still waits for the next prompt, once.
+  await pi.emit("session_tree", {});
+  const { message } = await prompt(pi);
+  assert.equal(message.content.split('the "memory"').length, 2);
+  // Given, and still there.
+  entries.push({ type: "custom_message", content: message.content });
+  await pi.emit("session_tree", {});
+  assert.equal(await prompt(pi), undefined);
+  assert.equal(runs("session-start").length, 1);
+  // Given, and gone.
+  entries.pop();
+  await pi.emit("session_tree", {});
+  assert.match((await prompt(pi)).message.content, /the "memory"/);
+  assert.deepEqual(runs("session-start").map((run) => run.payload.source), ["startup", "compact"]);
+  assert.equal(runs("compact").length, 3);
+});
+
+await check("a dialog marks the pane while Pi works, not while it is idle", async () => {
+  const pi = host();
+  pi.ctx.idle = true;
+  await pi.emit("ui_prompt_start", { title: "menu" });
+  await pi.emit("ui_prompt_end", {});
+  pi.ctx.idle = false;
+  await pi.emit("ui_prompt_start", { title: "Allow?" });
+  await pi.emit("ui_prompt_end", { title: "Allow?" });
+  await until(() => runs("notification").length === 2, "both notices");
+  assert.deepEqual(runs("notification").map((run) => [run.payload.notification_type, run.payload.message]), [
+    ["elicitation_dialog", "Allow?"], ["elicitation_response", "Allow?"],
+  ]);
+});
+
+console.log("=== pi adapter: end of a turn ===");
+
+const settle = (pi, outcome = "completed", extra = {}) =>
+  pi.emit("agent_before_settle", { entries: [], continue: false, outcome, ...extra });
+
+await check("a Stop hook without objection lets the turn end", async () => {
+  const pi = host();
+  assert.equal(await settle(pi), undefined);
+  assert.equal(runs("stop")[0].payload.stop_hook_active, false);
+});
+
+await check("a Stop hook that blocks continues the turn with its reason", async () => {
+  behave("stop", 'echo "run the tests" >&2; exit 2');
+  const pi = host();
+  const entry = { type: "custom", customType: "other" };
+  const result = await settle(pi, "completed", { entries: [entry] });
+  assert.equal(result.continue, true);
+  assert.deepEqual(result.entries.map((item) => item.content), [undefined, "run the tests"]);
+  await settle(pi);
+  assert.equal(runs("stop")[1].payload.stop_hook_active, true);
+});
+
+await check("a Stop hook that always blocks is given up after 10 rounds", async () => {
+  behave("stop", 'echo "again" >&2; exit 2');
+  const pi = host();
+  let rounds = 0;
+  while ((await settle(pi))?.continue) rounds += 1;
+  assert.equal(rounds, 10);
+  assert.deepEqual(runs("stop").map((run) => run.stopEnds), [...Array(10).fill(""), "1"]);
+  assert.match(pi.notices.join(), /again/);
+  await pi.emit("before_agent_start", { messageType: "user", prompt: "x" });
+  assert.equal((await settle(pi)).continue, true);
+});
+
+await check("a Stop hook that fails does not continue the turn", async () => {
+  behave("stop", "exit 1");
+  assert.equal(await settle(host()), undefined);
+});
+
+await check("Stop context without a block waits for the next prompt", async () => {
+  behave("stop", `echo '{"context":"for later"}'`);
+  const pi = host();
+  assert.equal(await settle(pi), undefined);
+  assert.equal(pi.sent.length, 0);
+  assert.match((await prompt(pi)).message.content, /for later/);
+  assert.equal(await prompt(pi), undefined);
+});
+
+await check("a turn that another extension continues is not over", async () => {
+  await settle(host(), "completed", { continue: true });
+  assert.equal(runs("stop").length, 0);
+});
+
+await check("a failed turn is a StopFailure and an aborted one an Interrupt", async () => {
+  const pi = host();
+  await settle(pi, "error");
+  await pi.emit("agent_settled", { aborted: false });
+  await pi.emit("agent_settled", { aborted: true });
+  await until(() => records("Interrupt").length === 1, "the records");
+  assert.deepEqual([runs("stop").length, records("StopFailure").length], [0, 1]);
+});
+
+console.log("=== pi adapter: end of a session ===");
+
+await check("the end hook and its record are finished before Pi leaves", async () => {
+  behave("session-end", "sleep 0.2; echo done >\"$PI_TEST_ROOT/ended\"");
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await pi.end();
+  assert.equal(fs.readFileSync(path.join(root, "ended"), "utf8"), "done\n");
+  assert.equal(records("SessionEnd")[0].reason, "quit");
+});
+
+await check("a hung hook holds the end for a bounded time and is stopped", async () => {
+  // The end may take 2 s and the hook 5 s, so that the hook's own limit cannot
+  // be what ends either wait.
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.5";
+  behave("session-start", 'echo $$ >"$PI_TEST_ROOT/start.pid"; exec sleep 300');
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  const pidFile = path.join(root, "start.pid");
+  const pid = await until(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, "utf8")), "the hook");
+  const before = Date.now();
+  await pi.end();
+  assert.ok(Date.now() - before < 4_000);
+  await gone(pid, "the hook", 1_000);
+  assert.equal(runs("session-end").length, 1, "the end hook still runs");
+});
+
+await check("hooks that wait when the session ends do not run", async () => {
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.5";
+  behave("compact", "exec sleep 300");
+  // Long enough for a waiting hook to start beside it.
+  behave("session-end", "sleep 0.6");
+  for (const event of ["session_tree", "session_compact"]) {
+    const pi = host();
+    await pi.emit("session_start", { reason: "startup" });
+    await until(() => runs("session-start").length === 1, "the start");
+    await pi.emit("session_before_compact", { reason: "manual" });
+    await pi.emit(event, { reason: "manual" });
+    await pi.end();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(runs("session-start").length, 1, event);
+    assert.equal(log().filter((entry) => entry.hook !== "agent-hook-telemetry").at(-1).hook, "agent-hook-session-end");
+    fs.writeFileSync(logFile, "");
+  }
+});
+
+await check("a start hook that waited at a reload runs afterwards", async () => {
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.1";
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await prompt(pi);
+  behave("compact", "exec sleep 300");
+  await pi.emit("session_before_compact", { reason: "manual" });
+  await pi.emit("session_compact", { reason: "manual" });
+  await pi.emit("session_shutdown", { reason: "reload" });
+  behave("session-start", `echo '{"context":"memory"}'`);
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
+  const reloaded = host();
+  await reloaded.emit("session_start", { reason: "reload" });
+  assert.match((await prompt(reloaded)).message.content, /memory/);
+});
+
+await check("records of a session are written in order", async () => {
+  behave("telemetry", `case $input in *SessionStart*) sleep 0.5 ;; esac; printf '%s\\n' "$input" >>"$PI_TEST_ROOT/order-$AGENTGUARD_SESSION_ID"`);
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await prompt(pi);
+  await pi.end();
+  const order = fs.readFileSync(path.join(root, `order-s${session}`), "utf8").trim().split("\n");
+  assert.deepEqual(order.map((line) => JSON.parse(line).hook_event_name), ["SessionStart", "UserPromptSubmit", "SessionEnd"]);
+});
+
+await check("a missing hook that is no guard is named once", async () => {
+  for (const hook of ["prompt-submit", "stop"]) fs.rmSync(path.join(bin, `agent-hook-${hook}`));
+  const pi = host();
+  for (let turn = 0; turn < 2; turn += 1) {
+    await prompt(pi);
+    await settle(pi);
+  }
+  assert.deepEqual(pi.notices, ["prompt-submit", "stop"].map((hook) => `AgentGuard: agent-hook-${hook} unavailable; skipping`));
+});
+
+await check("context that arrives after the end goes nowhere", async () => {
+  behave("prompt-submit", `sleep 0.2; echo '{"context":"late"}'`);
+  const pi = host();
+  await pi.emit("input", { text: "x", streamingBehavior: "steer" });
+  await pi.end();
+  assert.equal(pi.sent.length, 0);
+});
+
+await check("a session is not replaced while the guard file is gone", async () => {
+  const copy = path.join(root, "installed.mjs");
+  fs.copyFileSync(adapter, copy);
+  const { default: factory } = await import(pathToFileURL(copy).href);
+  const pi = host({ factory });
+  assert.equal(await pi.emit("session_before_switch", { reason: "new" }), undefined);
+  fs.appendFileSync(copy, "// a newer version\n");
+  assert.equal(await pi.emit("session_before_switch", { reason: "new" }), undefined);
+  fs.appendFileSync(copy, "export const broken = (\n");
+  assert.deepEqual(await pi.emit("session_before_switch", { reason: "new" }), { cancel: true });
+  // Pi keeps the code for its next session, which starts with the broken file.
+  assert.deepEqual(await host({ factory }).emit("session_before_switch", { reason: "new" }), { cancel: true });
+  fs.writeFileSync(copy, "// someone else's file\nexport default () => {};\n");
+  assert.deepEqual(await pi.emit("session_before_fork", {}), { cancel: true });
+  fs.rmSync(copy);
+  assert.deepEqual(await pi.emit("session_before_switch", { reason: "new" }), { cancel: true });
+  assert.match(pi.notices.join(), /extension is missing/);
+});
+
+console.log(`\nResults: ${passes} passed, ${failures} failed`);
+process.exitCode = failures ? 1 : 0;
+TEST_SCRIPT
+
+# The PATH holds no real AgentGuard: a case that removes a hook must not find
+# the developer's own.
+node=$(command -v node)
+status=0
+env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID \
+  HOME="$fixture_home" PI_TEST_ROOT="$test_root" PI_TEST_LOG="$test_root/hooks.jsonl" \
+  PI_TEST_BEHAVIORS="$test_root/behaviors" AGENTGUARD_TELEMETRY=0 \
+  AGENTGUARD_TELEMETRY_DIR="$test_root/telemetry" BASH_ENV="$test_root/bash-env" \
+  PATH=/usr/bin:/bin "$node" "$test_root/test.mjs" || status=$?
+exit "$status"

@@ -4,7 +4,7 @@
 
 `agentguard` owns shared helpers and PATH-visible `agent-hook-*`
 entry points. Hooks are agent-agnostic (Claude Code, Codex, Gemini
-CLI, Grok, Muse, OpenCode, or another host that follows the same
+CLI, Grok, Muse, OpenCode, Pi, or another host that follows the same
 protocol). AgentGuard never mutates an agent's configuration.
 
 ## Layout
@@ -64,6 +64,9 @@ protocol). AgentGuard never mutates an agent's configuration.
   --package-lock=false <package>@<version>`, then
   `PATH="$p/node_modules/.bin:$PATH" test/suites/opencode-agentguard-test`.
   Without `node`, that suite prints SKIP locally.
+- CI Pi job, once per version pinned there: `test/suites/pi-agentguard-test`,
+  then `PI_TEST_CLI=/path/to/pi test/suites/pi-native-test`, which prints SKIP
+  without `PI_TEST_CLI`.
 
 ## Test isolation
 
