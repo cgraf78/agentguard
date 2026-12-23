@@ -75,11 +75,5 @@ if [ -z "$_HOOK_BLOCKED" ] && [ "$_HOOK_MCP_TOOL_NAME" = "search_files" ]; then
   fi
 fi
 
-if [ -z "$_HOOK_BLOCKED" ] && [ "$_HOOK_MCP_TOOL_NAME" = "knowledge_load" ]; then
-  if _hook_once_per_session "knowledge-load-warned"; then
-    _hook_warn 'knowledge_load can consume significant context window on large documents. Prefer knowledge_filtered_search for targeted lookups.'
-  fi
-fi
-
 _hook_source_extensions
 _hook_finish

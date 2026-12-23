@@ -853,9 +853,8 @@ To add a new managed agent runtime:
   reach hook processes.
 
 - `agent-hook-pre-mcp` guards MCP calls: it blocks a server after three
-  consecutive failures, warns on exact `search_files` leaf-tool calls without
-  a path filter, and warns once on exact `knowledge_load` leaf-tool calls
-  because large docs can consume significant context. The circuit breaker is
+  consecutive failures and warns on exact `search_files` leaf-tool calls without
+  a path filter. An extension can add advice about other tools. The circuit breaker is
   half-open: 60 seconds after the last failure or probe, the next call goes
   through as a probe. The counter is per server and shared by every agent in
   the session. The block message says when that retry is allowed and quotes

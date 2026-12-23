@@ -248,17 +248,12 @@ _assert_contains "two failed probes: advice still conditional" \
   "If the error points at your arguments" "$HOOK_STDERR"
 
 # The expensive-op warnings stay quiet when the breaker blocks the call, so
-# they do not read like its cause; the knowledge_load once-marker is not
-# spent either.
+# they do not read like its cause.
 _reset_state
 _mcp_record 3 0
 _run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__search_files","tool_input":{"query":"x"}}'
 _assert_eq "blocked search_files: blocked" "2" "$HOOK_EXIT"
 _assert_not_contains "blocked search_files: no path warning" "without a path filter" "$HOOK_STDERR"
-_run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__knowledge_load","tool_input":{"url":"https://example.com"}}'
-_assert_not_contains "blocked knowledge_load: no warning" "knowledge_load can consume" "$HOOK_STDERR"
-_assert_file_missing "blocked knowledge_load: once-marker unspent" \
-  "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID/knowledge-load-warned"
 
 # Below the threshold the cooldown does not apply.
 _reset_state
@@ -356,7 +351,7 @@ _run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__search_files","tool_input":{"path"
 _assert_not_contains "with path: no warning" "WARNING" "$HOOK_STDERR"
 
 # Non-search_files tool → no warning
-_run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__knowledge_filtered_search","tool_input":{"query":"test"}}'
+_run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__filtered_lookup","tool_input":{"query":"test"}}'
 _assert_not_contains "non-search tool: no search warning" "search_files" "$HOOK_STDERR"
 
 # Only the leaf MCP tool name should trigger this guard. Server names and other
@@ -366,37 +361,6 @@ _assert_not_contains "server-name search_files substring: no warning" "search_fi
 
 _run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__not_search_files","tool_input":{"query":"test"}}'
 _assert_not_contains "leaf suffix search_files substring: no warning" "search_files called without a path filter" "$HOOK_STDERR"
-
-# ---------------------------------------------------------------------------
-# Tests: agent-hook-pre-mcp — knowledge_load warn-once
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "=== pre-mcp: knowledge_load warn-once ==="
-
-_reset_state
-
-# First call → warns
-_run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__knowledge_load","tool_input":{"url":"https://example.com"}}'
-_assert_contains "first call: warns" "WARNING" "$HOOK_STDERR"
-_assert_contains "first call: mentions knowledge_load" "knowledge_load" "$HOOK_STDERR"
-_assert_contains "first call: warning reaches hook context" "knowledge_load can consume" "$HOOK_STDOUT"
-
-# Second call → silent
-_run_hook "$PRE_MCP" '{"tool_name":"mcp__srv__knowledge_load","tool_input":{"url":"https://other.com"}}'
-_assert_not_contains "second call: no warning" "WARNING" "$HOOK_STDERR"
-
-# Flag file exists
-if [ -f "$TEST_TMPDIR/agentguard/hook-state/$TEST_SID/knowledge-load-warned" ]; then
-  _pass "warn-once: flag file created"
-else
-  _fail "warn-once: flag file created"
-fi
-
-# Server names that contain knowledge_load are not the expensive load tool.
-_reset_state
-_run_hook "$PRE_MCP" '{"tool_name":"mcp__knowledge_load_cache__lookup","tool_input":{"url":"https://example.com"}}'
-_assert_not_contains "server-name knowledge_load substring: no warning" "knowledge_load can consume" "$HOOK_STDERR"
 
 # ---------------------------------------------------------------------------
 # Tests: agent-hook-pre-mcp — local `-work` variant delegation
