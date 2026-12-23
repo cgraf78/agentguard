@@ -248,7 +248,8 @@ budget=$(sed -n 's/.*--max-context-bytes \([0-9]*\).*/\1/p' "$case_dir/hm.log")
 _assert_eq "muse: existing context is subtracted from the stdout budget" "1" \
   "$((budget > 0 && budget < 16304))"
 
-for agent in gemini grok; do
+# Runtimes without a delivery policy, one of them unknown to AgentGuard.
+for agent in gemini grok example-agent; do
   _delivery_case
   _run_hook agent-hook-prompt-submit "$agent" "s-$agent" "$(_prompt_payload "s-$agent")" >/dev/null
   _assert_contains "$agent prompt: hm still called" "--text check the deploy" "$(_log)"
@@ -529,10 +530,10 @@ done
 
 _delivery_case
 _respond_with_context 100
-_run_hook agent-hook-session-start gemini s-gemini "$(_start_payload s-gemini startup)" \
+_run_hook agent-hook-session-start example-agent s-example-agent "$(_start_payload s-example-agent startup)" \
   HM_RESPONSE="$case_dir/response.json" >/dev/null
 : >"$case_dir/hm.log"
-_run_hook agent-hook-session-start gemini s-gemini "$(_start_payload s-gemini compact)" \
+_run_hook agent-hook-session-start example-agent s-example-agent "$(_start_payload s-example-agent compact)" \
   HM_RESPONSE="$case_dir/response.json" >/dev/null
 _assert_eq "untracked runtime: marker still suppresses later starts" "" "$(_log)"
 
@@ -612,7 +613,7 @@ _assert_eq "muse compact: keeps the epoch (session-start context survives)" "" "
 _assert_file_missing "muse compact: no pending reset" "$(_state_dir s-muse)/hm-context-dirty"
 
 _delivery_case
-_run_hook agent-hook-compact gemini s-gemini '{"session_id":"s-gemini"}' >/dev/null
+_run_hook agent-hook-compact example-agent s-example-agent '{"session_id":"s-example-agent"}' >/dev/null
 _assert_eq "untracked runtime: compact does not call hm" "" "$(_log)"
 
 # --- Exact budgets, timeouts, and the bounded drop cycle ---
