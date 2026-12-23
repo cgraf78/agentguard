@@ -114,28 +114,43 @@ _HOOK_PORTABLE_TIMEOUT_SCRIPT='
     *m*) monitor_was_on=1 ;;
   esac
   # A shell can inherit the monitor flag without active job control.
-  set +m
-  set -m
-  (
+  run_target() {
     [ "$monitor_was_on" -eq 1 ] || set +m
     exec "$@"
-  ) &
-  target_pid=$!
+  }
+  set +m
+  set -m
+  # On macOS, Bash can report that a child could not set its process group
+  # although its parent already had. It prints that before the redirections of
+  # the child apply, and callers read stderr as output of the command. Silence
+  # only the two launches, and give the command the real stderr through
+  # FD 9, so a FD 9 of the caller does not reach the command.
+  {
+    (run_target "$@" 2>&9 9>&-) &
+    target_pid=$!
+  } 9>&2 2>/dev/null || true
+  # Without a stderr to duplicate, Bash skips the block above.
+  if [ -z "$target_pid" ]; then
+    (run_target "$@") &
+    target_pid=$!
+  fi
   target_pgid=$target_pid
   wrapper_pid=$$
 
-  (
-    # The timer stays in the watchdog group. Waiting in the foreground lets
-    # Bash reap sleep before running the trap after a group-wide stop.
-    set +m
-    trap "exit 0" HUP INT QUIT TERM
-    if sleep "$seconds"; then
-      kill -USR1 "$wrapper_pid" 2>/dev/null || true
-    else
-      kill -USR2 "$wrapper_pid" 2>/dev/null || true
-    fi
-  ) </dev/null >/dev/null 2>&1 &
-  watchdog_pid=$!
+  {
+    (
+      # The timer stays in the watchdog group. Waiting in the foreground lets
+      # Bash reap sleep before running the trap after a group-wide stop.
+      set +m
+      trap "exit 0" HUP INT QUIT TERM
+      if sleep "$seconds"; then
+        kill -USR1 "$wrapper_pid" 2>/dev/null || true
+      else
+        kill -USR2 "$wrapper_pid" 2>/dev/null || true
+      fi
+    ) </dev/null >/dev/null 2>&1 &
+    watchdog_pid=$!
+  } 2>/dev/null
   [ "$monitor_was_on" -eq 1 ] || set +m
   handles_ready=1
   ((interrupt_status == 0)) || exit "$interrupt_status"
