@@ -1444,36 +1444,40 @@ _assert_eq "current: unknown session exits 1" "1" "$CLI_EXIT"
 echo ""
 echo "=== review hardening: keys, paths, and current ==="
 
+# A runtime without a launcher id: hooks key their state by the agent pid, and
+# only the payload names the session. Muse is one when MUSE_SESSION_ID is unset.
+idless_tool='{"session_id":"muse-chat-1","hook_event_name":"PreToolUse","cwd":"/work","tool_name":"Read","tool_input":{"file_path":"/etc/hosts"}}'
+
 # Session ids are untrusted: control characters, tabs, leading dots, and
 # overlong ids are reduced to a portable directory name, never dropped.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  "$(jq -cn '{session_id:"abc\tevil\u001b]0;x\u0007",hook_event_name:"BeforeTool"}')"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" \
+  "$(jq -cn '{session_id:"abc\tevil\u001b]0;x\u0007",hook_event_name:"PreToolUse"}')"
 _assert_eq "unsafe id: control characters become _" "abc_evil__0_x_" \
-  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini")"
+  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/muse")"
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  '{"session_id":".hidden","hook_event_name":"BeforeTool"}'
-_assert_eq "unsafe id: leading dot is replaced" "_hidden" "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini")"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" \
+  '{"session_id":".hidden","hook_event_name":"PreToolUse"}'
+_assert_eq "unsafe id: leading dot is replaced" "_hidden" "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/muse")"
 _fresh_root
 long_id=$(printf 'x%.0s' $(seq 1 300))
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  "{\"session_id\":\"$long_id\",\"hook_event_name\":\"BeforeTool\"}"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" \
+  "{\"session_id\":\"$long_id\",\"hook_event_name\":\"PreToolUse\"}"
 _assert_eq "unsafe id: overlong id is capped, record kept" "128" \
-  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini" | tr -d '\n' | wc -c | tr -d ' ')"
+  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/muse" | tr -d '\n' | wc -c | tr -d ' ')"
 
 # session_id is the payload's own id only, never a launcher fallback.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" ''
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" ''
 _assert_eq "session_id: absent without a payload id" "null" \
-  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/gemini-4242" | jq -r .session_id)"
+  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/4242" | jq -r .session_id)"
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  '{"session_id":{"id":"x"},"hook_event_name":"BeforeTool"}'
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" \
+  '{"session_id":{"id":"x"},"hook_event_name":"PreToolUse"}'
 _assert_eq "session_id: non-string payload id is not a key" "true" \
-  "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/gemini-4242" ] && echo true || echo false)"
+  "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/4242" ] && echo true || echo false)"
 _assert_eq "session_id: non-string payload id is not recorded" "null" \
-  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/gemini-4242" | jq -r .session_id)"
+  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/4242" | jq -r .session_id)"
 
 # Keying follows the detected agent, so a hand-wired Gemini (no identity
 # prefix) inside a Claude session still files under its own session id.
@@ -1482,6 +1486,12 @@ _run_hook_as "" "GEMINI_PROJECT_DIR=$TEST_TMPDIR CLAUDE_CODE_SESSION_ID=claude-o
   '{"session_id":"g-hand","hook_event_name":"BeforeTool"}'
 _assert_eq "hand-wired gemini: keyed by its own session id" "true" \
   "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-hand" ] && echo true || echo false)"
+# The same for a hand-wired Grok, whose subagent records join the parent's.
+_fresh_root
+_run_hook_as "" "GROK_SESSION_ID=grok-hand" "$TELEMETRY_HOOK" \
+  '{"sessionId":"grok-hand","hookEventName":"pre_tool_use","subagentType":"explore","promptId":"p9"}'
+_assert_eq "hand-wired grok: subagent keyed by the parent session" "grok-hand" \
+  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/grok")"
 
 # Muse's launcher falls back to its pid without MUSE_SESSION_ID; the payload
 # id keeps two chats in that process apart.
@@ -1490,6 +1500,22 @@ _run_hook_as muse "AGENTGUARD_SESSION_ID=777" "$TELEMETRY_HOOK" '{"session_id":"
 _run_hook_as muse "AGENTGUARD_SESSION_ID=777" "$TELEMETRY_HOOK" '{"session_id":"muse-chat-2","hook_event_name":"Stop"}'
 _assert_eq "id-less muse: payload ids keep chats apart" "muse-chat-1 muse-chat-2" \
   "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/muse" | paste -sd ' ' -)"
+_fresh_root
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" "$idless_tool"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$PRE_BASH" \
+  '{"session_id":"muse-chat-1","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'
+_assert_eq "id-less muse: decision record joins the same session" "2" \
+  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" | wc -l | tr -d ' ')"
+_assert_eq "id-less muse: pid state key kept as a field" "4242" \
+  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" | jq -r .state_key | sort -u)"
+_run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
+_assert_eq "current: id-less muse via its state key" \
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" "$CLI_OUT"
+_fresh_root
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" \
+  '{"session_id":"../escape","hook_event_name":"PreToolUse"}'
+_assert_eq "unsafe id: a path is reduced to one safe component" "_._escape" \
+  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/muse")"
 
 # Never write into a symlinked session directory (a pre-planted link on a
 # shared root would redirect records, and their secrets, elsewhere).
@@ -1540,31 +1566,31 @@ _assert_eq "inherited _HOOK_SELF: CLI writes no record" "$before" \
   "$(find "$AGENTGUARD_TELEMETRY_DIR" -name '*.json' | wc -l | tr -d ' ')"
 
 # current picks the most recently active matching session: a stale directory
-# named after a recycled Gemini pid must not beat the live session that
+# named after a recycled agent pid must not beat the live session that
 # carries that pid as state_key, and a nested agent resolves to itself.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" ''
-stale_dir="$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/gemini-4242"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" ''
+stale_dir="$AGENTGUARD_TELEMETRY_DIR/sessions/muse/4242"
 for f in "$stale_dir"/*.json; do mv "$f" "$stale_dir/1000000000000000-1-telemetry.json"; done
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" "$gemini_tool"
-_run_cli_as "AGENTGUARD_SESSION_ID=gemini-4242" path current
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" "$idless_tool"
+_run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
 _assert_eq "current: live session beats a stale pid directory" \
-  "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-1" "$CLI_OUT"
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" "$CLI_OUT"
 _fresh_root
 _run_hook_as claude "AGENTGUARD_SESSION_ID=claude-outer" "$TELEMETRY_HOOK" "$(jq -c '.session_id = "claude-outer"' <<<"$PRE_TOOL")"
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" "$gemini_tool"
-_run_cli_as "CLAUDE_CODE_SESSION_ID=claude-outer AGENTGUARD_SESSION_ID=gemini-4242" path current
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" "$idless_tool"
+_run_cli_as "CLAUDE_CODE_SESSION_ID=claude-outer AGENTGUARD_SESSION_ID=4242" path current
 _assert_eq "current: nested agent resolves to the inner session" \
-  "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-1" "$CLI_OUT"
-# No global cap: a quiet Gemini session behind 25 newer sessions still resolves.
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" "$CLI_OUT"
+# No global cap: a quiet session behind 25 newer sessions still resolves.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" "$gemini_tool"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" "$idless_tool"
 for i in $(seq 1 25); do
   _run_hook_as codex "" "$TELEMETRY_HOOK" "{\"session_id\":\"busy-$i\",\"hook_event_name\":\"Stop\"}"
 done
-_run_cli_as "AGENTGUARD_SESSION_ID=gemini-4242" path current
+_run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
 _assert_eq "current: state key found behind many newer sessions" \
-  "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-1" "$CLI_OUT"
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" "$CLI_OUT"
 
 # Gemini's structured MCP identity wins over splitting the qualified name,
 # which cannot recover a server name containing `_`.
@@ -1573,13 +1599,17 @@ _run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$PRE_MCP" \
   '{"session_id":"g-ctx","hook_event_name":"BeforeTool","tool_name":"mcp_google_drive_list","mcp_context":{"server_name":"google_drive","tool_name":"list"},"tool_input":{}}'
 _assert_eq "gemini mcp: mcp_context server name kept whole" "google_drive" \
   "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-ctx" | jq -r .mcp_server)"
-# A `/` in a user-controlled server name must not reach the state path.
+# A `/` in a user-controlled server name must not reach the state path. Only a
+# failed call writes there, and five levels up lead out of the state tree.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$PRE_MCP" \
-  '{"session_id":"g-slash","hook_event_name":"BeforeTool","tool_name":"mcp_x_list","mcp_context":{"server_name":"../../escape","tool_name":"list"},"tool_input":{}}'
-_assert_eq "mcp: slash in server name is contained" "0" "$HOOK_EXIT"
+_slash_state="$TEST_TMPDIR/agentguard/hook-state/4242"
+rm -rf "$_slash_state"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$POST_MCP" \
+  '{"session_id":"muse-slash","hook_event_name":"PostToolUse","tool_name":"mcp_x_list","mcp_context":{"server_name":"../../../../../escape","tool_name":"list"},"tool_result_is_error":true}'
 _assert_eq "mcp: nothing written outside the state tree" "false" \
   "$(compgen -G "$TEST_TMPDIR/escape*" >/dev/null && echo true || echo false)"
+_assert_eq "mcp: slash in server name is contained" "mcp-failures-.._.._.._.._.._escape" \
+  "$(_entries "$_slash_state" | grep '^mcp-failures-')"
 
 # sessions shows the first prompt even when the guard's payload-less hook
 # record for that prompt lands first, and for Grok's snake_case event name.
@@ -1721,10 +1751,10 @@ _fresh_root
 utf8_locale=$(locale -a 2>/dev/null | grep -i -m1 -E '^(C|en_US)\.utf-?8$' || true)
 if [ -n "$utf8_locale" ]; then
   cjk_id=$(printf '日%.0s' $(seq 1 100))
-  LC_ALL="$utf8_locale" _run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242 LC_ALL=$utf8_locale" "$TELEMETRY_HOOK" \
-    "{\"session_id\":\"$cjk_id\",\"hook_event_name\":\"BeforeTool\"}"
-  name=$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini")
-  _assert_eq "utf-8 id: record kept" "1" "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/$name" | wc -l | tr -d ' ')"
+  LC_ALL="$utf8_locale" _run_hook_as muse "AGENTGUARD_SESSION_ID=4242 LC_ALL=$utf8_locale" "$TELEMETRY_HOOK" \
+    "{\"session_id\":\"$cjk_id\",\"hook_event_name\":\"PreToolUse\"}"
+  name=$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/muse")
+  _assert_eq "utf-8 id: record kept" "1" "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/$name" | wc -l | tr -d ' ')"
   _assert_eq "utf-8 id: ASCII name within 128 bytes" "true" \
     "$(
       LC_ALL=C
@@ -1745,8 +1775,8 @@ _assert_eq "symlinked agent dir: nothing written through the link" "0" \
 
 # The first prompt is found even when the session id needs JSON escaping.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  "$(jq -cn '{session_id:"s\"1\\x",hook_event_name:"BeforeAgent",prompt:"escaped ask"}')"
+_run_hook_as muse "AGENTGUARD_SESSION_ID=4242" "$TELEMETRY_HOOK" \
+  "$(jq -cn '{session_id:"s\"1\\x",hook_event_name:"UserPromptSubmit",prompt:"escaped ask"}')"
 _run_cli sessions --json
 _assert_eq "sessions: first prompt with an escaped session id" "escaped ask" "$(jq -r .first_prompt <<<"$CLI_OUT")"
 

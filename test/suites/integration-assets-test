@@ -461,7 +461,7 @@ cat >"$reconcile_dir/live.json" <<'JSON'
     "OtherAgent": [
       {
         "hooks": [
-          {"type": "command", "command": "env AGENTGUARD_NAME=gemini other agent-hook-stop"}
+          {"type": "command", "command": "env AGENTGUARD_NAME=muse other agent-hook-stop"}
         ]
       }
     ],
@@ -501,7 +501,7 @@ if [[ "$reconcile_status" -eq 0 ]] && jq -e '
   ([.. | strings | select(contains("AGENTGUARD_NAME=claude current"))] | length) == 1 and
   ([.. | strings | select(. == "user-owned-hook")] | length) == 1 and
   ([.. | strings | select(. == "user-pre-hook")] | length) == 1 and
-  ([.. | strings | select(contains("AGENTGUARD_NAME=gemini"))] | length) == 1 and
+  ([.. | strings | select(contains("AGENTGUARD_NAME=muse"))] | length) == 1 and
   .hooks.state == {"consumer-owned": {"enabled": false}} and
   (.hooks | has("Retired") | not)
 ' "$reconcile_dir/result.json" >/dev/null; then

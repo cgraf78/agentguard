@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# agent-hook-process-key-test — hooks of a runtime that gives no session id.
+#
+# Their state is keyed by the agent process, so every hook of one session must
+# find the same key on its own. Grok without GROK_SESSION_ID is such a runtime.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+_run_hook_without_id() {
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    -u GROK_SESSION_ID -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID
+    AGENTGUARD_SESSION_ID=
+    AGENTGUARD_NAME=grok
+    TMPDIR="$TEST_TMPDIR"
+  )
+  _run_hook_env "$@"
+}
+
+echo ""
+echo "=== no session id: hooks share a process key ==="
+
+_run_hook_without_id "$PRE_BASH" '{"tool_input":{"command":"rm -rf /"}}'
+_assert_eq "no session id: rm -rf / blocked" "2" "$HOOK_EXIT"
+_assert_contains "no session id: rm -rf / BLOCKED msg" "BLOCKED" "$HOOK_STDERR"
+_run_hook_without_id "$PRE_BASH" '{"tool_input":{"command":"ls -la"}}'
+_assert_eq "no session id: ls passes" "0" "$HOOK_EXIT"
+
+# The hook's parent is this runner, so the key is grok-$$.
+state="$TEST_TMPDIR/agentguard/hook-state/grok-$$"
+rm -rf "$state"
+for _ in 1 2 3; do
+  _run_hook_without_id "$POST_MCP" '{"tool_name":"mcp__gsrv__tool","tool_result_is_error":true}'
+done
+_assert_eq "no session id: state is kept under the process key" "yes" \
+  "$([ -d "$state" ] && echo yes || echo no)"
+_run_hook_without_id "$PRE_MCP" '{"tool_name":"mcp__gsrv__tool","tool_input":{}}'
+_assert_eq "no session id: circuit breaker blocks after 3 failures" "2" "$HOOK_EXIT"
+_run_hook_without_id "$POST_MCP" '{"tool_name":"mcp__gsrv__tool","tool_result_is_error":false}'
+_run_hook_without_id "$PRE_MCP" '{"tool_name":"mcp__gsrv__tool","tool_input":{}}'
+_assert_eq "no session id: circuit breaker resets after success" "0" "$HOOK_EXIT"
+
+echo ""
+echo "=== default response shape ==="
+
+# A runtime AgentGuard has no format for gets both context fields.
+default_dir=$(_tmpdir)
+_install_hook_fixture "$default_dir" agent-hook-session-start
+git init -q "$default_dir/repo"
+touch "$default_dir/repo/newfile"
+default_out=$(
+  cd "$default_dir/repo" &&
+    env -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
+      AGENTGUARD_NAME=example-agent AGENTGUARD_SESSION_ID="$TEST_SID-default" \
+      TMPDIR="$TEST_TMPDIR" "$default_dir/bin/agent-hook-session-start" </dev/null 2>/dev/null
+)
+_assert_eq "default shape: context and additionalContext carry the same text" "true" \
+  "$(jq '(.context | length > 0) and .context == .hookSpecificOutput.additionalContext' <<<"$default_out")"
+
+_test_summary

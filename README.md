@@ -176,7 +176,7 @@ if you use it.
   `5`, `10`, and `30`; a value that is not a positive whole number uses the
   default, and values above `999999` are capped there. Every session start,
   and context compaction where the runtime wires `agent-hook-compact`
-  (PreCompact: Claude Code, Codex, and Muse), clears the session's counts,
+  (PreCompact: Claude Code, Codex, Muse, and Pi), clears the session's counts,
   except in Hive Memory backend jobs, which share their parent's session.
   Older counter files from the lifetime-count format read as no recent edits
   and are rewritten on the next edit. Run
@@ -961,13 +961,13 @@ active project" rather than passing home as a project hint. Explicit file paths
 under `$HOME` still pass through, so one long-lived session can work across many
 projects without collapsing context onto the home directory itself.
 
-For Claude Code, Codex, and Muse, AgentGuard also turns on Hive Memory
+For Claude Code, Codex, Muse, and Pi, AgentGuard also turns on Hive Memory
 delivery tracking (`hm hook ... --delivery`). `hm` then skips memories the
 model can still see, for example when a session moves back to a project it
 already received context for. This is safe only because every way these hosts
 lose context is reported:
 
-- `agent-hook-compact` (PreCompact: Claude Code, Codex, and Muse) and
+- `agent-hook-compact` (PreCompact: Claude Code, Codex, Muse, and Pi) and
   SessionStart with `source` `compact`, `clear`, or `resume` start a new
   context epoch, and SessionStart re-injects. Muse compaction keeps
   session-start context and Muse prompt context never outlives its turn,
@@ -976,7 +976,7 @@ lose context is reported:
 - AgentGuard passes each host's context lifetime (Muse drops prompt context
   every turn) and size limit (Claude shows at most 10,000 characters of hook
   context; Codex previews context above 2,500 approximate tokens; Muse drops
-  hook output over 16 KB). Codex's default threshold uses UTF-8 bytes divided
+  hook output over 16 KB; Pi has no limit). Codex's default threshold uses UTF-8 bytes divided
   by four, rounded up. Its complete tracked context is budgeted below 9,500 bytes,
   leaving 500 bytes of headroom, including any context before Hive Memory.
   Codex still preserves oversized output in its full saved artifact; the
