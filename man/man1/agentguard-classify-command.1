@@ -12,6 +12,8 @@ agentguard-classify-command \- classify executable command words as JSON
 emits conservative command facts from Bash-like command text. It is the public
 API for consumers that need AgentGuard's command-word model without sourcing
 private hook helpers.
+A command with a trailing comment is listed a second time with that comment:
+text that only looks like a comment must not hide a command.
 .PP
 With command arguments, the arguments are joined with spaces and classified as
 one command text. With no command arguments, input is read from standard input.

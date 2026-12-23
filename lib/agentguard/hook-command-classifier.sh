@@ -1283,7 +1283,18 @@ _may_have_env_split_payloads() {
   [[ "$1" =~ $re ]]
 }
 
+# Print the payloads of heredoc body $1, which expands if $2 is 1, each once.
 _flush_active_heredoc_payloads() {
+  local payload
+  local -A seen=()
+  while IFS= read -r -d '' payload; do
+    [ -z "${seen["x$payload"]+x}" ] || continue
+    seen["x$payload"]=1
+    printf '%s\0' "$payload"
+  done < <(_read_active_heredoc_payloads "$@")
+}
+
+_read_active_heredoc_payloads() {
   local body="$1" active="${2:-0}"
   # Bash accepts a heredoc that reaches EOF before its delimiter, emits a
   # warning, and still expands the body. Hooks see the pre-execution command
@@ -1959,17 +1970,21 @@ _hook_cache_executable_fragments() {
 }
 
 # Run "$@" with the fragments of command text $1 as its last argument, for
-# bookkeeping that depends on their order. The code alone has them in the order
-# they run, so it goes first. Everything, where the ones that only the original
-# text shows come last, follows if "$@" finds nothing (fails).
+# bookkeeping that depends on their order: those of the code, then, if "$@"
+# finds nothing (fails), those of the original text. The merged list that the
+# guards read has all of them, but not in the order they run.
 _hook_scan_code_first() {
   local text="$1"
   shift
+  local original
   _hook_load_code_fragments "$text"
   "$@" "$_HOOK_CODE_FRAGMENTS" && return 0
-  _hook_load_all_fragments "$text"
-  [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE" != "$_HOOK_CODE_FRAGMENTS" ] || return 1
-  "$@" "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+  # Without either there is nothing to remove at any depth.
+  [[ "$text" == *'#'* || "$text" == *'<<'* ]] || return 1
+  # No depth matches -1, so no command counts as already covered by the code.
+  original="$(_HOOK_CODE_TEXT_OFF=1 _HOOK_ORIGINAL_DEPTH=-1 && _hook_scan_fragments "$text" 0)"
+  [ "$original" != "$_HOOK_CODE_FRAGMENTS" ] || return 1
+  "$@" "$original"
 }
 
 _hook_load_all_fragments() {
