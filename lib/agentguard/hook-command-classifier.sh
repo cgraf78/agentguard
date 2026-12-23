@@ -1120,7 +1120,8 @@ _logical_command_incomplete() {
 # embedded newlines inside quotes or command substitutions; newline-delimited
 # streams would turn inert prose into fake executable fragments.
 _hook_command_lines() {
-  local text="${1:-$AGENTGUARD_CMD_TRIMMED}"
+  # Empty text has no commands: only a missing argument means the whole command.
+  local text="${1-$AGENTGUARD_CMD_TRIMMED}"
   local line pending="" marker delim strip_tabs _active
   local -a heredoc_delims=() heredoc_strips=()
 
@@ -1891,7 +1892,7 @@ _hook_executable_fragments_uncached() {
   done <<<"$fragments"
   while IFS= read -r fragment; do
     if [[ "$fragment" =~ ^$'\1'([0-9]+)$ ]]; then
-      _hook_print_fragments "${blocks[BASH_REMATCH[1]]-}"
+      _hook_print_fragments "${blocks[10#${BASH_REMATCH[1]}]-}"
     elif [ "$fragment" != $'\1' ]; then
       _hook_print_fragments "$fragment"
     fi
