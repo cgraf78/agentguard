@@ -18,6 +18,24 @@ _assert_eq "git status -uall: blocked" "2" "$HOOK_EXIT"
 _assert_contains "git status -uall: explains protected bare-Git status" \
   "protected bare-Git status" "$HOOK_STDERR"
 
+# The guard knows the protected launcher by what `git` resolves to. The PATH
+# the registered commands build must not let a system Git hide it when the
+# agent's own PATH lacks ~/.local/bin.
+_protected_saved_path=$PATH
+_protected_tail="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+_protected_system=$(_tmpdir)
+printf '#!/bin/sh\nexit 0\n' >"$_protected_system/git"
+chmod +x "$_protected_system/git"
+_protected_tools=${PATH//"$HOME/.local/bin"/"$_protected_system"}
+for _protected_path in "$_protected_system:$_protected_tools:$_protected_tail" "$_protected_system:$_protected_tools"; do
+  for _protected_command in 'git status -uall' 'git add -A' 'git ls-files -o'; do
+    PATH=$_protected_path _run_hook "$PRE_BASH" \
+      "$(jq -nc --arg c "$_protected_command" '{tool_input:{command:$c}}')"
+    _assert_eq "$_protected_command with a system git first (${#_protected_path}): blocked" "2" "$HOOK_EXIT"
+  done
+done
+PATH=$_protected_saved_path
+
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"\"git\" status -uall"}}'
 _assert_eq "quoted git status -uall: blocked" "2" "$HOOK_EXIT"
 

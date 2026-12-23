@@ -212,6 +212,7 @@ cat >"$test_root/test.mjs" <<'TEST_SCRIPT'
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1260,11 +1261,21 @@ await check("treats a missing executable as advisory", async () => {
   const hookPath = path.join(home, ".local/bin/agent-hook-pre-bash");
   const savedConsoleError = console.error;
   const savedPath = process.env.PATH;
+  const savedAccess = fs.promises.access;
   const errors = [];
+  const probed = [];
   let hooks;
   fs.renameSync(hookPath, `${hookPath}.missing`);
   console.error = (...args) => errors.push(args.join(" "));
   process.env.PATH = path.join(root, "no-hooks-here");
+  // The lookup also covers system directories. Answer for those here, so a
+  // hook installed on the test machine is neither found nor run.
+  fs.promises.access = async (file, mode) => {
+    probed.push(file);
+    if (!file.startsWith(root)) throw new Error("not in this test");
+    return savedAccess(file, mode);
+  };
+  syncBuiltinESMExports();
   try {
     hooks = await plugin();
     await hooks["tool.execute.before"](
@@ -1275,7 +1286,21 @@ await check("treats a missing executable as advisory", async () => {
     assert.deepEqual(errors, [
       "[opencode-agentguard] agent-hook-pre-bash unavailable; skipping",
     ]);
+    assert.deepEqual(
+      probed.filter((file) => path.basename(file) === "agent-hook-pre-bash").map(path.dirname),
+      [
+        path.join(home, ".local/bin"),
+        path.join(root, "no-hooks-here"),
+        path.join(home, ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+      ],
+    );
   } finally {
+    fs.promises.access = savedAccess;
+    syncBuiltinESMExports();
     console.error = savedConsoleError;
     if (savedPath === undefined) {
       delete process.env.PATH;
@@ -1283,6 +1308,64 @@ await check("treats a missing executable as advisory", async () => {
       process.env.PATH = savedPath;
     }
     fs.renameSync(`${hookPath}.missing`, hookPath);
+    await hooks?.dispose();
+  }
+});
+
+await check("gives hooks the usual install directories on a minimal PATH", async () => {
+  const guard = path.join(home, ".local/bin/agent-hook-pre-bash");
+  const seen = path.join(root, "hook-path");
+  const recorder = path.join(home, ".local/bin/agent-hook-telemetry");
+  const savedPath = process.env.PATH;
+  const usual = [
+    path.join(home, ".local/bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ];
+  let hooks;
+  fs.renameSync(guard, `${guard}.saved`);
+  fs.writeFileSync(guard, `#!/bin/sh\nwhile read -r _; do :; done\nprintf '%s' "$PATH" >'${seen}'\nprintf '{}'\n`, {
+    mode: 0o755,
+  });
+  try {
+    hooks = await plugin();
+    // The caller's own entries stay first, and an unset or empty PATH adds no
+    // empty entry, which would mean the project directory.
+    for (const [caller, own] of [["/caller/bin", ["/caller/bin"]], ["", []], [undefined, []]]) {
+      if (caller === undefined) delete process.env.PATH;
+      else process.env.PATH = caller;
+      await hooks["tool.execute.before"](
+        { tool: "bash", sessionID: "minimal", callID: `minimal-${own.length}-${caller}` },
+        { args: { command: "safe" } },
+      );
+      assert.deepEqual(fs.readFileSync(seen, "utf8").split(":"), [...own, ...usual]);
+    }
+    // The recorder has its own launch path, and nothing waits for it.
+    fs.writeFileSync(
+      recorder,
+      `#!/bin/sh\nwhile read -r _; do :; done\nprintf '%s' "$PATH" >'${seen}.part'\n/bin/mv '${seen}.part' '${seen}.recorder'\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = "/caller/bin";
+    await hooks["tool.execute.before"](
+      { tool: "bash", sessionID: "minimal", callID: "minimal-recorder" },
+      { args: { command: "safe" } },
+    );
+    for (let wait = 0; wait < 200 && !fs.existsSync(`${seen}.recorder`); wait += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(fs.readFileSync(`${seen}.recorder`, "utf8").split(":"), [
+      "/caller/bin",
+      ...usual,
+    ]);
+  } finally {
+    process.env.PATH = savedPath;
+    fs.rmSync(recorder, { force: true });
+    fs.rmSync(`${seen}.recorder`, { force: true });
+    fs.renameSync(`${guard}.saved`, guard);
+    fs.rmSync(seen, { force: true });
     await hooks?.dispose();
   }
 });

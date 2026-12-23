@@ -40,7 +40,8 @@ corrupt or misresolved source could overwrite an unmanaged user plugin.
 ## Hook Execution Boundary
 
 The adapter resolves each `agent-hook-*` executable from `~/.local/bin` and then
-`PATH`, and invokes the resolved executable directly. It does not launch through
+`PATH`, and invokes the resolved executable directly, with the usual install
+directories appended to the `PATH` the hook sees. It does not launch through
 `bash -c`. Before launch it removes `BASH_ENV`, `ENV`, exported Bash functions,
 and inherited shell-option controls because Bash consumes those values before a
 hook's first line—too early for the hook launcher's own scrub. Direct invocation

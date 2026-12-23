@@ -94,9 +94,12 @@ jq -n --arg agent claude \
 ```
 
 Rerun the same commands after each update; reconciliation replaces the
-previous AgentGuard hooks and leaves yours alone. The fragment calls the hooks
-by bare name, so `~/.local/bin` (or your `BIN_DIR`) must be on the `PATH` that
-Claude Code starts with. Start a new session; when the agent tries
+previous AgentGuard hooks and leaves yours alone. The fragment looks for the
+hooks on Claude Code's own `PATH` first and then in `~/.local/bin`, so they also
+run when something else starts Claude Code with a minimal `PATH`. With another
+`BIN_DIR`, that directory must be on the `PATH` every session starts with: a
+hook that is not found does not block anything. Start a new session; when the
+agent tries
 `git push --force`, the hook refuses and tells it why:
 
 ```text
