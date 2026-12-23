@@ -571,7 +571,8 @@ _hook_hm_session_start() {
     # the room, skip the request: it would push that context out of view too.
     if ! _hook_hm_track --reset; then
       _hook_hm_size "$_HOOK_CTX" used
-      if [ "$((_HOOK_HM_LIMIT - used))" -lt "$_HOOK_HM_BUDGET_FLOOR" ]; then
+      # The budget also subtracts the response envelope and a separator.
+      if [ "$((_HOOK_HM_LIMIT - used))" -lt "$((_HOOK_HM_BUDGET_FLOOR + 128))" ]; then
         _hook_hm_mark_dirty
         return 0
       fi

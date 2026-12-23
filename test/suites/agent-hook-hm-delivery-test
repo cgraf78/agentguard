@@ -374,17 +374,18 @@ _assert_eq "an extension that finishes the hook itself still gets startup memory
 _assert_file_missing "finished early: nothing is left to re-send" "$(dirty_marker)"
 # Text that already took the room must not be pushed out of view by a memory
 # block of any size.
-for start_case in "claude 8500 10000" "codex 8500 9500" "muse 15000 16384"; do
+for start_case in "claude 8500 10000" "claude 7944 10000" "codex 8500 9500" "muse 15000 16384" "muse 14290 16384"; do
   read -r start_agent start_tail start_limit <<<"$start_case"
   _delivery_case
   _respond_with_context 6000
-  out=$(_run_hook agent-hook-session-start "$start_agent" "s-$start_agent" \
+  # Outside a repository: its status would change the sizes.
+  out=$(cd "$case_dir" && _run_hook agent-hook-session-start "$start_agent" "s-$start_agent" \
     "$(_start_payload "s-$start_agent" startup)" HM_RESPONSE="$case_dir/response.json" \
     TEST_TAIL_BYTES="$start_tail")
   ctx=$(_ctx "$out")
-  _assert_eq "$start_agent: extension text without room for memory stays whole" "1|0|1" \
+  _assert_eq "$start_agent: $start_tail bytes of extension text without room for memory stay whole" "1|0|1" \
     "$(printf '%s' "$ctx" | grep -c '^status ttt')|$(printf '%s' "$ctx" | grep -c 'mmmm')|$((${#ctx} < start_limit))"
-  _assert_file_exists "$start_agent: memory without room is left to re-send" \
+  _assert_file_exists "$start_agent: memory without room is left to re-send ($start_tail)" \
     "$(_state_dir "s-$start_agent")/hm-context-dirty"
 done
 _delivery_case
