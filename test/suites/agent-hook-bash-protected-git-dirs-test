@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# agent-hook-bash-protected-git-dirs-test: the protected bare-Git guard judges
+# a command that starts with a plain `cd` from the directory it changes into.
+#
+# Bash is the oracle. Each command really runs, with a stub `git` that records
+# where. Whenever that is the protected work tree, a command that starts there
+# must be blocked.
+
+# shellcheck disable=SC2016,SC2088 # the cases are command text, not expansions here.
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+_mock_protected_bare_git_home
+
+# The sandbox launcher; the one on PATH may map this machine's own home.
+_real_git="$HOME/.local/bin/git"
+_outside=$(_tmpdir)
+_stub_dir=$(_tmpdir)
+_ran_in="$_stub_dir/ran-in"
+mkdir -p "$HOME/repo/sub" "$HOME/repo2" "$HOME/plain" "$_outside/sub"
+for _repo in "$HOME/repo" "$HOME/repo2" "$_outside"; do
+  "$_real_git" init -q "$_repo"
+done
+cat >"$_stub_dir/git" <<STUB
+#!/bin/sh
+# Only the guarded command counts, not a \`git log\` next to it.
+case "\$1 \$2" in "add -A" | "status -uall" | "clean -fd") ;; *) exit 0 ;; esac
+if "$_real_git" rev-parse --show-toplevel >/dev/null 2>&1; then echo free; else echo protected; fi >>"$_ran_in"
+STUB
+chmod +x "$_stub_dir/git"
+
+# $1: `blocked` or `allowed`, $2: start directory, $3: command.
+_assert_dirs() {
+  local want="$1" start="$2" command="$3" name ran expected=allowed
+  name="from ${start/#"$HOME"/\~}: ${command//$'\n'/ / }"
+  name="${name//"$_outside"/OUTSIDE}"
+  : >"$_ran_in"
+  (cd "$start" && PATH="$_stub_dir:$PATH" bash --norc -c "$command"$'\nwait') >/dev/null 2>&1 </dev/null
+  ran=$(cat "$_ran_in")
+  [[ "$ran" != *protected* ]] || expected=blocked
+  [ -n "$ran" ] || expected="git never ran"
+  _assert_eq "$name: where Bash runs git" "$want" "$expected"
+  _assert_eq "$name: $want" "$want" "$(_verdict "$start" "$command")"
+}
+
+# The guard may be stricter than Bash where it does not follow the command.
+_assert_stricter() {
+  _assert_eq "$1: blocked, as the guard does not follow it" blocked "$(_verdict "$HOME" "$1")"
+}
+
+_verdict() {
+  cd "$1" || return 1
+  _run_hook "$PRE_BASH" "$(jq -cn --arg c "$2" '{tool_input: {command: $c}}')"
+  case "$HOOK_EXIT" in 0) echo allowed ;; 2) echo blocked ;; *) echo "exit $HOOK_EXIT" ;; esac
+}
+
+ln -s "$_outside" "$HOME/outlink"
+echo 'cd ..' >"$HOME/go-up.sh"
+
+echo "=== protected bare-Git directories: a leading cd out of the work tree ==="
+for _command in \
+  'cd ~/repo && git add -A' \
+  'cd repo && git add -A' \
+  'cd "$HOME/repo"; git add -A' \
+  'cd ${HOME}/repo && git add -A' \
+  $'cd ~/repo\ngit add -A' \
+  'cd ~/repo/sub && git add -A' \
+  'cd ~/repo && git add -A . && git log' \
+  'cd ~/repo && rm -f *.log x.gz && touch .gitignore && git add -A' \
+  "cd $_outside && git add -A" \
+  "cd \"$_outside\" && git add -A && git log 2>&1 | tail -3" \
+  'cd ~/repo && make >/dev/null 2>&1; git add -A' \
+  'cd ~/repo && bash -c "git add -A"' \
+  'cd ~/repo && x=$(git add -A)' \
+  $'cd ~/repo && cat >/dev/null <<\'E\'\nit\'s\nE\ngit add -A && git log'; do
+  _assert_dirs allowed "$HOME" "$_command"
+done
+
+echo "=== protected bare-Git directories: still in the work tree ==="
+for _command in \
+  'cd ~/missing; git add -A' \
+  'cd "~/repo"; git add -A' \
+  "cd '\$HOME/repo'; git add -A" \
+  'cd ~/repo extra; git add -A' \
+  'cd ~/repo <missing; git add -A' \
+  'cd ~/repo & git add -A' \
+  'cd ~/repo && true & git add -A' \
+  'cd ~/repo | git add -A' \
+  'cd ~/repo 2>&1 | cat; git add -A' \
+  'cd ~/repo &>/dev/null | cat; git add -A' \
+  'cd ~/plain && git add -A' \
+  'cd ~/repo/.. && git add -A' \
+  'cd ~/repo && cd .. && git add -A' \
+  'cd ~/repo && c""d .. && git add -A' \
+  'cd ~/repo && cd "$OLDPWD" && git add -A' \
+  'cd ~/repo && cd - && git add -A' \
+  'cd ~/repo && pushd ~ && git add -A' \
+  $'cd ~/repo && c\\\nd .. && git add -A' \
+  'cd ~/repo && . "$HOME/go-up.sh" && git add -A' \
+  'cd ~/repo; cd $UNSET_DIR; git add -A' \
+  'cd ~/repo; f() { cd ..; }; f; git add -A' \
+  'cd ~/repo && eval "cd .." && git add -A' \
+  'cd ~/repo && sh -c "cd ~ && git add -A"' \
+  $'cd ~/repo\nfor i in 1 2; do\ngit add -A\ncd ..\ndone' \
+  'cd ~/outlink && cd .. && git add -A' \
+  'false && cd ~/repo; git add -A' \
+  '(cd ~/repo && true); git add -A' \
+  'x=$(cd ~/repo && pwd); git add -A' \
+  'env cd ~/repo; git add -A' \
+  'time if false; then cd ~/repo; fi; git add -A'; do
+  _assert_dirs blocked "$HOME" "$_command"
+done
+for _command in 'git -C ~ add -A' 'git -C ~/plain add -A' 'x=$(git -C ~ status -uall)' 'bash -c "git -C ~ add -A"'; do
+  _assert_eq "cd ~/repo && $_command: blocked" blocked "$(_verdict "$HOME" "cd ~/repo && $_command")"
+done
+_assert_stricter 'cd ~/repo && mv .git x && git add -A'
+_assert_stricter 'cd ~/repo && rm -rf .g*; git add -A'
+_assert_stricter 'cd ~/repo && rm -rf .* *; git add -A'
+_assert_stricter 'cd ~/repo && chmod 000 .git; git add -A'
+_assert_stricter 'cd ~/repo && env -C ~ git add -A'
+_assert_stricter 'true && cd ~/repo && git add -A'
+_assert_stricter '(cd ~/repo && git add -A)'
+_assert_eq "a relative cd is not followed when CDPATH is set" blocked \
+  "$(
+    export CDPATH="$_outside"
+    _verdict "$HOME" 'cd repo && git add -A'
+  )"
+
+echo "=== protected bare-Git directories: a leading cd into the work tree ==="
+for _command in \
+  'cd ~ && git add -A' \
+  'cd && git add -A' \
+  'cd "$HOME"; git status -uall' \
+  $'cd ${HOME}\ngit clean -fd' \
+  'cd ~/plain && git add -A' \
+  'cd ~ && bash -c "git add -A"' \
+  'cd ~ && x=$(git add -A)'; do
+  _assert_dirs blocked "$_outside" "$_command"
+done
+_assert_dirs blocked "$HOME/repo" 'cd .. && git add -A'
+
+echo "=== protected bare-Git directories: other repositories stay free ==="
+for _command in \
+  'cd sub && git add -A' \
+  'cd ~/repo && git add -A' \
+  '(cd ~ && true); git add -A' \
+  'x=$(cd ~ && pwd); git add -A' \
+  "cd ~; true; cd $_outside && git add -A" \
+  'cd ~ && true && cd - && git add -A' \
+  "cd ~; for f in a b; do true; done; cd $_outside && git add -A"; do
+  _assert_dirs allowed "$_outside" "$_command"
+done
+_assert_eq "a repository made by the same command stays free" allowed \
+  "$(_verdict "$_outside" 'cd ~/plain && git init && git add -A')"
+_assert_eq "naming a file in the work tree stays allowed" allowed \
+  "$(_verdict "$_outside" 'cd ~ && git add -- .zshrc')"
+_assert_eq "a plain status in the work tree stays allowed" allowed \
+  "$(_verdict "$_outside" 'cd ~ && git status --short')"
+
+_test_summary
