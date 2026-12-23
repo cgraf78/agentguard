@@ -3168,21 +3168,22 @@ _hook_tool_stderr() {
 }
 
 # Succeeds when the shell tool call itself runs detached from the agent turn:
-# Claude Code's Bash tool sets tool_input.run_in_background, and Grok's shell
-# tool sets is_background. In a post-tool payload, a Muse result envelope
-# reports a shell it backgrounded as execution_state `background_running`
-# (terminal_status is accepted too, should a release report it there). Runners
-# without such a signal (Codex, OpenCode) background only through shell syntax, which the
-# command classifier sees. A payload without any of those names cannot carry
-# them, so a builtin match skips the jq fork for the common foreground call;
-# callers still ask only after a guard has already matched.
+# Claude Code's Bash tool sets tool_input.run_in_background, Grok's shell tool
+# sets is_background, and Grok's `monitor` tool always detaches. In a post-tool
+# payload, a Muse result envelope reports a shell it backgrounded as
+# execution_state `background_running` (terminal_status is accepted too, should a
+# release report it there). Runners without such a signal (Codex, OpenCode)
+# background only through shell syntax, which the command classifier sees. A
+# payload without any of those names cannot carry them, so a builtin match skips
+# the jq fork for the common foreground call; callers still ask only after a
+# guard has already matched.
 _hook_tool_runs_in_background() {
   _hook_read_input || return 1
   # No local C locale: restoring an uninstalled caller locale on return
   # makes bash print a setlocale warning, and this runs only after a match.
   local _background_agent _background_muse='empty'
   case "$_HOOK_INPUT" in
-    *run_in_background* | *is_background* | *background_running*) ;;
+    *run_in_background* | *is_background* | *background_running* | *'"monitor"'*) ;;
     *) return 1 ;;
   esac
   # The envelope is spliced in only for Muse, as the other adapters do.
@@ -3193,6 +3194,7 @@ _hook_tool_runs_in_background() {
   printf '%s' "$_HOOK_INPUT" | jq -e '
     [ ((.tool_input? // .toolInput?) | objects |
         .run_in_background == true or .is_background == true),
+      (.toolName? == "monitor"),
       '"$_background_muse"' ] | any
   ' >/dev/null 2>&1
 }
@@ -3200,7 +3202,8 @@ _hook_tool_runs_in_background() {
 # Parses edited file paths from hook JSON input. Edit/Write style tools pass a
 # single file_path; Codex API apply_patch passes a patch body (in Codex hook
 # payloads, as tool_input.command), so extract the file headers from that
-# structured patch format.
+# structured patch format. Grok's Cursor-style EditNotebook names its file in
+# target_notebook.
 _hook_parse_edit_files() {
   if ! _hook_read_input; then
     AGENTGUARD_EDIT_FILES=''
@@ -3221,6 +3224,7 @@ _hook_parse_edit_files() {
     [
       (tool_payload.file_path? // empty),
       (tool_payload.path? // empty),
+      (tool_payload.target_notebook? // empty),
       (patch_text | strings | split("\n")[] |
         select(test("^\\*\\*\\* (Update|Add|Delete) File: |^\\*\\*\\* Move to: ")) |
         sub("^\\*\\*\\* (Update|Add|Delete) File: "; "") |
@@ -3231,6 +3235,22 @@ _hook_parse_edit_files() {
   # the payload length.
   IFS= read -r AGENTGUARD_EDIT_FILE <<<"$AGENTGUARD_EDIT_FILES" || AGENTGUARD_EDIT_FILE=''
   _hook_export_if_fits AGENTGUARD_EDIT_FILES AGENTGUARD_EDIT_FILE
+}
+
+# Succeeds when the host shortened the text that names the edited files. Grok cuts
+# long strings in a large tool input and says so: a patch then loses its last
+# file names, and an absurdly long path its end.
+_hook_edit_paths_cut() {
+  case "${_HOOK_INPUT:-}" in
+    *toolInputTruncated*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$_HOOK_INPUT" | jq -e '
+    .toolInputTruncated == true and
+      (.toolInput | objects | has("patch") or has("input") or has("diff") or
+        ([.file_path?, .path?, .target_notebook?] |
+          any(strings | endswith(" [truncated]"))))
+  ' >/dev/null 2>&1
 }
 
 # Parses MCP tool info from hook JSON input. Sets _HOOK_INPUT (full JSON for

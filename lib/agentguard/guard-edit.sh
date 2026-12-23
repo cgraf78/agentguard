@@ -12,7 +12,10 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" ||
   _agentguard_cannot_start 'cannot load AgentGuard hook helpers'
 
 _hook_parse_edit_files
-[ -z "$AGENTGUARD_EDIT_FILES" ] && exit 0
+if _hook_edit_paths_cut; then
+  _hook_block "This edit is too large to check: the host cut its patch or path before the hook saw every file name. Use smaller patches or a shorter path."
+fi
+[ -z "$AGENTGUARD_EDIT_FILES" ] && [ -z "$_HOOK_BLOCKED" ] && exit 0
 
 _pre_edit_code_file() {
   local fp="$1" base

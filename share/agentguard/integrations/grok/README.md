@@ -10,8 +10,19 @@ This fragment owns Grok's lifecycle events, tool matchers, timeout budgets,
 hook commands, and session-identity wiring. Matchers include both Claude-style
 aliases (Grok maps `Bash` to `run_terminal_command` and `Edit`/`Write` to
 `search_replace`) and Grok-native names so a matcher still fires if alias
-expansion is disabled. MCP uses `mcp__|.+__` because Grok's real tool name is
-the qualified `server__tool` id, not Claude's `mcp__` prefix.
+expansion is disabled. The shell matcher also names `monitor`, which runs a
+command in the background, and the edit matcher names the tools of Grok's other
+model presets (`hashline_edit`, `apply_patch`, `Delete`). MCP uses `mcp__|.+__`
+because Grok's real tool name is the qualified `server__tool` id, not Claude's
+`mcp__` prefix. When Grok gains a tool that runs commands or changes files, add
+it here: a tool that no matcher selects runs unguarded. Grok shortens long
+strings in a large tool input, so the edit guard refuses a shortened patch, whose
+last file names it cannot see.
+
+Grok runs the call when a hook times out or is killed, so each guard sets
+`failClosed`, which refuses it instead. Grok also runs an event's hooks in turn
+and stops at the first refusal, so the `PreToolUse` recorder comes before the
+guards; otherwise a refused call would leave no event record.
 
 Grok reports failed tool calls on `PostToolUseFailure` rather than
 `PostToolUse`, so MCP circuit-breaker tracking is wired to that event as well

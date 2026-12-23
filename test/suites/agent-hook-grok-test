@@ -18,6 +18,32 @@ _run_hook_grok "$PRE_BASH" '{"toolName":"run_terminal_command","toolInput":{"com
 _assert_eq "grok: ls passes" "0" "$HOOK_EXIT"
 _assert_not_contains "grok: ls no warning" "WARNING" "$HOOK_STDERR"
 
+# Each edit tool of Grok's model presets names its file in a field of its own.
+for edit_call in \
+  '{"toolName":"write","toolInput":{"file_path":"/w/.env","content":"A=1"}}' \
+  '{"toolName":"Delete","toolInput":{"path":"/w/.env"}}' \
+  '{"toolName":"EditNotebook","toolInput":{"target_notebook":"/w/.env"}}' \
+  '{"toolName":"apply_patch","toolInput":{"patch":"*** Begin Patch\n*** Add File: /w/.env\n+A=1\n*** End Patch"}}'; do
+  _run_hook_grok "$PRE_EDIT" "$edit_call"
+  _assert_eq "grok: $(jq -r .toolName <<<"$edit_call") of .env blocked" "2" "$HOOK_EXIT"
+done
+_run_hook_grok "$PRE_EDIT" '{"toolName":"EditNotebook","toolInput":{"target_notebook":"/w/a.ipynb"}}'
+_assert_eq "grok: EditNotebook of a notebook passes" "0" "$HOOK_EXIT"
+
+# Grok shortens long strings in a large input. A patch then hides its last file
+# names, while a write still has its path.
+_run_hook_grok "$PRE_EDIT" '{"toolName":"apply_patch","toolInputTruncated":true,"toolInput":{"patch":"*** Begin Patch\n*** Add File: /w/big.txt\n+a [truncated]"}}'
+_assert_eq "grok: a shortened patch is refused" "2" "$HOOK_EXIT"
+_assert_contains "grok: a shortened patch says why" "smaller patches" "$HOOK_STDERR"
+_run_hook_grok "$PRE_EDIT" '{"toolName":"apply_patch","toolInputTruncated":true,"toolInput":{"patch":"+a [truncated]"}}'
+_assert_eq "grok: a shortened patch without any file name is refused" "2" "$HOOK_EXIT"
+_run_hook_grok "$PRE_EDIT" '{"toolName":"apply_patch","toolInputTruncated":false,"toolInput":{"patch":"*** Begin Patch\n*** Add File: /w/a.txt\n+a\n*** End Patch"}}'
+_assert_eq "grok: a whole patch passes" "0" "$HOOK_EXIT"
+_run_hook_grok "$PRE_EDIT" '{"toolName":"write","toolInputTruncated":true,"toolInput":{"file_path":"/w/big.txt","content":"a [truncated]"}}'
+_assert_eq "grok: a shortened write passes" "0" "$HOOK_EXIT"
+_run_hook_grok "$PRE_EDIT" '{"toolName":"Delete","toolInputTruncated":true,"toolInput":{"path":"/w/./././ 1a2b [truncated]"}}'
+_assert_eq "grok: a shortened path is refused" "2" "$HOOK_EXIT"
+
 # session-start emits Claude-compatible dual context under Grok
 MOCK_GROK_GIT=$(_tmpdir)
 _install_hook_fixture "$MOCK_GROK_GIT" agent-hook-session-start

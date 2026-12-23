@@ -23,6 +23,9 @@ import tomllib
 root = Path(sys.argv[1])
 assets = root / "share" / "agentguard" / "integrations"
 
+GROK_SHELL = "Bash|run_terminal_command|monitor"
+GROK_EDIT = "Edit|Write|search_replace|hashline_edit|apply_patch|Delete"
+
 expected = {
     "claude": {
         "Notification": [("", "agent-hook-notification", None)],
@@ -91,13 +94,13 @@ expected = {
             ("mcp__|.+__", "agent-hook-post-mcp", 10),
         ],
         "PostToolUse": [
-            ("Edit|Write|search_replace", "agent-hook-post-edit", 60),
-            ("Bash|run_terminal_command", "agent-hook-post-bash", 120),
+            (GROK_EDIT, "agent-hook-post-edit", 60),
+            (GROK_SHELL, "agent-hook-post-bash", 120),
             ("mcp__|.+__", "agent-hook-post-mcp", 10),
         ],
         "PreToolUse": [
-            ("Bash|run_terminal_command", "agent-hook-pre-bash", 600),
-            ("Edit|Write|search_replace", "agent-hook-pre-edit", 10),
+            (GROK_SHELL, "agent-hook-pre-bash", 600),
+            (GROK_EDIT, "agent-hook-pre-edit", 10),
             ("mcp__|.+__", "agent-hook-pre-mcp", 10),
         ],
         "SessionEnd": [(None, "agent-hook-session-end", 30)],
@@ -162,7 +165,10 @@ for runtime, events in expected.items():
             timeout = 3
         else:
             timeout = 10
-        groups.append((matcher, TELEMETRY, timeout))
+        # Grok runs an event's hooks in turn and stops at the first refusal, so
+        # only a recorder that comes first sees a refused call.
+        first = runtime == "grok" and event == "PreToolUse"
+        groups.insert(0 if first else len(groups), (matcher, TELEMETRY, timeout))
 
 # An agent started by a service or an editor may not have the hooks' directory
 # on PATH. A hook that cannot be found is only a non-blocking error to the
@@ -233,6 +239,10 @@ for runtime, path in paths.items():
             if set(plain) - (set() if runtime == "grok" else {"$PPID", "${PPID}"}):
                 raise AssertionError(f"{runtime} {event} uses plain variables: {plain}")
             guard = executable.startswith("agent-hook-pre-")
+            # Grok runs the call when a hook times out or is killed, unless the
+            # hook says otherwise. Any other event ignores the field.
+            if command.get("failClosed", False) != (runtime == "grok" and guard):
+                raise AssertionError(f"{runtime} {event} {executable}: wrong failClosed")
             if command["command"] != identity_prefixes[runtime] + (
                 'AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID="${PPID:-}" ' + executable + refusal if guard else executable
             ):
@@ -253,21 +263,27 @@ for runtime, path in paths.items():
 # not just compare equal to a literal: Claude, Codex, and Muse treat a matcher
 # made only of letters, digits, `_`, and `|` as exact tool names (Claude also
 # accepts `,`, `-`, and spaces as exact-list characters on tool events), so a
-# bare `mcp__` prefix silently matched nothing there. Grok matchers are
-# unanchored regexes.
+# bare `mcp__` prefix silently matched nothing there. Grok reads such a list the
+# way Claude does.
 exact_grammar = {
     "claude": r"[A-Za-z0-9_|, -]+",
     "codex": r"[A-Za-z0-9_|]+",
     "muse": r"[A-Za-z0-9_|]+",
+    "grok": r"[A-Za-z0-9_|, -]+",
 }
-# Representative tool names each guard family must select, per runtime.
+# Tool names each guard family must select, per runtime. Grok's `monitor` runs a
+# shell command in the background; its edit tools depend on the model's preset.
 guarded_tools = {
-    "claude": {"-mcp": "mcp__github__create_issue", "-bash": "Bash", "-edit": "Edit"},
+    "claude": {"-mcp": ["mcp__github__create_issue"], "-bash": ["Bash"], "-edit": ["Edit"]},
     # Codex reports unified exec as `Bash`; Muse's apply-patch profile edits
     # through `apply_patch`.
-    "codex": {"-mcp": "mcp__github__create_issue", "-bash": "Bash", "-edit": "apply_patch"},
-    "muse": {"-mcp": "mcp__github__create_issue", "-bash": "Bash", "-edit": "apply_patch"},
-    "grok": {"-mcp": "github__create_issue", "-bash": "run_terminal_command", "-edit": "search_replace"},
+    "codex": {"-mcp": ["mcp__github__create_issue"], "-bash": ["Bash"], "-edit": ["apply_patch"]},
+    "muse": {"-mcp": ["mcp__github__create_issue"], "-bash": ["Bash"], "-edit": ["apply_patch"]},
+    "grok": {
+        "-mcp": ["github__create_issue"],
+        "-bash": ["run_terminal_command", "monitor"],
+        "-edit": ["search_replace", "hashline_edit", "apply_patch", "Delete"],
+    },
 }
 
 
@@ -283,11 +299,12 @@ def selects(runtime, matcher, tool):
 for runtime, events in expected.items():
     for event, groups in events.items():
         for matcher, executable, _ in groups:
-            for suffix, tool in guarded_tools[runtime].items():
-                if executable.endswith(suffix) and not selects(runtime, matcher, tool):
-                    raise AssertionError(
-                        f"{runtime} {event} matcher {matcher!r} does not select {tool!r}"
-                    )
+            for suffix, tools in guarded_tools[runtime].items():
+                for tool in tools:
+                    if executable.endswith(suffix) and not selects(runtime, matcher, tool):
+                        raise AssertionError(
+                            f"{runtime} {event} matcher {matcher!r} does not select {tool!r}"
+                        )
             # And the other way: an MCP guard must not fire for shell, edit,
             # or read tools (it would count their results against a server).
             if executable.endswith("-mcp"):
