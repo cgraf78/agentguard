@@ -73,6 +73,31 @@ _assert_eq "settings file: CRLF and a missing last newline are fine" "2" \
   "$(_run_bare_env 'git add -A')"
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"git add -A"}}'
 _assert_eq "settings file: the environment still protects its own repository" "2" "$HOOK_EXIT"
+
+# The file is read before the guard's own deadline exists. Whatever is in it,
+# the guard must answer long before the host gives up on the hook and runs the
+# command. The bound is generous for a loaded machine; without the limits
+# these take minutes.
+_assert_odd_settings() {
+  local label="$1" started=$SECONDS status
+  status=$(_run_bare_env 'git push --force')
+  _assert_eq "settings file: $label: other guards still answer in time" "2|1" \
+    "$status|$((SECONDS - started < 20))"
+}
+head -c 3000000 /dev/zero | tr '\0' x >"$_settings_file"
+_assert_odd_settings "one 3 MB line"
+{
+  printf 'AGENTGUARD_PROTECTED_BARE_GIT_DIR='
+  head -c 3000000 /dev/zero | tr '\0' x
+} >"$_settings_file"
+_assert_odd_settings "a 3 MB value"
+dd if=/dev/zero of="$_settings_file" bs=1 count=1 seek=100000000000 2>/dev/null ||
+  : >"$_settings_file"
+_assert_odd_settings "a 100 GB sparse file"
+printf 'AGENTGUARD_PROTECTED_BARE_GIT_DIR=~/.protected-bare-git\nAGENTGUARD_PROTECTED_BARE_GIT_ALIASES=/proc/*/*/* /usr/*/*/*\n' >"$_settings_file"
+_assert_odd_settings "a pattern as an alias"
+_assert_eq "settings file: a pattern as an alias keeps the other settings" "2" \
+  "$(_run_bare_env "git --git-dir=$HOME/.protected-bare-git add -A")"
 rm -r "${_settings_file%/*}"
 
 # The guard knows the protected launcher by what `git` resolves to. The PATH

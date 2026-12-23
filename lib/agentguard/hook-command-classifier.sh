@@ -1827,10 +1827,12 @@ _fragment_tokens_scan() {
 # The settings are one unit: an environment that sets the Git dir, even to an
 # empty value, wins as a whole. The file can only turn this protection on. No
 # other AGENTGUARD_* setting is read from it, because an agent can write files
-# and must not be able to relax its own guards with one.
+# and must not be able to relax its own guards with one. For the same reason
+# reading it is bounded: this runs before the classification deadline is set,
+# and a hook that outlives the host's timeout lets the command through.
 _protected_bare_git_load_settings() {
   [ -z "${AGENTGUARD_PROTECTED_BARE_GIT_DIR+x}" ] || return 0
-  local base line name value
+  local base content='' line name value
   case "${XDG_CONFIG_HOME:-}" in
     /*) base="${XDG_CONFIG_HOME%/}" ;;
     *)
@@ -1840,6 +1842,8 @@ _protected_bare_git_load_settings() {
   esac
   [ -f "$base/agentguard/protected-git.conf" ] &&
     [ -r "$base/agentguard/protected-git.conf" ] || return 0
+  # Up to the first NUL or 16384 characters, whatever the size of the file.
+  IFS= read -r -d '' -n 16384 content <"$base/agentguard/protected-git.conf" || :
   while IFS= read -r line || [ -n "$line" ]; do
     name="${line%%=*}"
     value="${line#*=}"
@@ -1857,10 +1861,15 @@ _protected_bare_git_load_settings() {
       '~') value="${HOME:-}" ;;
       '~/'*) value="${HOME:-}/${value#??}" ;;
     esac
+    # The alias list is split into words where it is used, which would also
+    # expand a file name pattern. Only plain names are aliases.
+    case "$name:$value" in
+      *_ALIASES:*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\ ]*) continue ;;
+    esac
     printf -v "$name" '%s' "$value"
     # shellcheck disable=SC2163 # Export the variable that $name names.
     export "$name"
-  done <"$base/agentguard/protected-git.conf"
+  done <<<"$content"
   # A shared file may name a repository this machine does not have.
   if [ ! -d "${AGENTGUARD_PROTECTED_BARE_GIT_DIR:-}" ]; then
     unset AGENTGUARD_PROTECTED_BARE_GIT_DIR
