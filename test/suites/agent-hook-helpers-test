@@ -2488,6 +2488,37 @@ timeout_prefix_normal_rc=$(
 )
 _assert_eq "hook timeout prefix: portable fallback preserves command status" \
   "7" "$timeout_prefix_normal_rc"
+
+# The fallback silences Bash's own launch messages, never the command's. FD 9
+# carries the real stderr across the launch and must not reach the command.
+# shellcheck disable=SC2016 # expanded by the inner shells.
+timeout_prefix_stderr=$(
+  PATH="$NO_TIMEOUT_BIN" bash -c '
+    source "$1"
+    _hook_timeout_prefix 5
+    "${_HOOK_TIMEOUT_PREFIX[@]}" bash -c '\''
+      printf "from the command\n" >&2
+      { : >&9; } 2>/dev/null && printf "FD 9 is open\n" >&2
+      exit 3
+    '\''
+    printf "status %s\n" "$?" >&2
+    "${_HOOK_TIMEOUT_PREFIX[@]}" bash -c "exit 4" 2>&-
+    printf "closed stderr %s\n" "$?" >&2
+  ' _ "$HELPERS" 2>&1
+)
+_assert_eq "hook timeout prefix: portable fallback passes on only the command's stderr" \
+  $'from the command\nstatus 3\nclosed stderr 4' "$timeout_prefix_stderr"
+# shellcheck disable=SC2016 # expanded by the inner shell.
+timeout_prefix_closed_rc=$(
+  PATH="$NO_TIMEOUT_BIN" bash -c '
+    source "$1"
+    _hook_timeout_prefix 5
+    BASH_ENV="$2" "${_HOOK_TIMEOUT_PREFIX[@]}" bash -c "exit 6" 2>&-
+    printf "%s" "$?"
+  ' _ "$HELPERS" "$timeout_errexit_env"
+)
+_assert_eq "hook timeout prefix: inherited errexit and a closed stderr still run the command" \
+  6 "$timeout_prefix_closed_rc"
 timeout_watchdog_pid=$(cat "$timeout_watchdog_pid_file")
 if ! kill -0 "$timeout_watchdog_pid" 2>/dev/null; then
   _pass "hook timeout prefix: normal completion reaps the watchdog timer"
