@@ -27,7 +27,6 @@ runtime_shell_files=(
   "$root/bin/agent-hook-session-end"
   "$root/bin/agent-hook-session-end-claude"
   "$root/bin/agent-hook-session-start"
-  "$root/bin/agent-hook-session-start-claude"
   "$root/bin/agent-hook-stop"
   "$root/bin/agent-hook-telemetry"
   "$root/bin/agentguard-churn-bypass"

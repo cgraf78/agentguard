@@ -195,13 +195,94 @@ _scan_skip_quoted_inert() {
   esac
 }
 
+# Parse the heredoc operator `<<` at index $2 of line $1. Sets the delimiter
+# after quote removal, whether `<<-` strips tabs, whether the body expands (an
+# unquoted delimiter), and the index just past the delimiter.
+_heredoc_operator() {
+  local line="$1" ch j delim active strip_tabs marker_quote
+  j=$(($2 + 2))
+  strip_tabs=0
+  if [ "${line:j:1}" = "-" ]; then
+    strip_tabs=1
+    ((j++))
+  fi
+  while [ "$j" -lt "${#line}" ] && [[ "${line:j:1}" == [[:space:]] ]]; do
+    ((j++))
+  done
+
+  delim=""
+  active=1
+  marker_quote=""
+  while [ "$j" -lt "${#line}" ]; do
+    ch="${line:j:1}"
+    if [ -n "$marker_quote" ]; then
+      if [ "$marker_quote" = "ansi" ]; then
+        if [ "$ch" = "'" ]; then
+          marker_quote=""
+        elif [ "$ch" = "\\" ]; then
+          ((j++))
+          [ "$j" -lt "${#line}" ] && delim+="${line:j:1}"
+        else
+          delim+="$ch"
+        fi
+      elif [ "$ch" = "$marker_quote" ]; then
+        marker_quote=""
+      elif [ "$ch" = "\\" ] && [ "$marker_quote" = '"' ]; then
+        ((j++))
+        [ "$j" -lt "${#line}" ] && delim+="${line:j:1}"
+      else
+        delim+="$ch"
+      fi
+      ((j++))
+      continue
+    fi
+
+    case "$ch" in
+      [[:space:]] | ';' | '|' | '&' | '<' | '>' | '(' | ')')
+        break
+        ;;
+      "'" | '"')
+        active=0
+        marker_quote="$ch"
+        ;;
+      "$")
+        # Bash treats `$'EOF'` as a quoted heredoc delimiter after quote
+        # removal. If we keep the literal `$`, the scanner waits for `$EOF`
+        # forever and incorrectly hides commands after the real `EOF`.
+        if [ "${line:j+1:1}" = "'" ]; then
+          active=0
+          marker_quote="ansi"
+          ((j++))
+        else
+          delim+="$ch"
+        fi
+        ;;
+      "\\")
+        active=0
+        ((j++))
+        [ "$j" -lt "${#line}" ] && delim+="${line:j:1}"
+        ;;
+      *)
+        delim+="$ch"
+        ;;
+    esac
+    ((j++))
+  done
+
+  _HD_DELIM="$delim"
+  _HD_STRIP="$strip_tabs"
+  _HD_ACTIVE="$active"
+  _HD_END="$j"
+}
+
 # Heredoc delimiters decide whether the body is executable input or inert prose.
 # Keep that parsing centralized so the line splitter, generic command guards,
 # and protected bare-Git scan blocker agree on multiple heredocs, quoted delimiters, and
 # `<<-` tab stripping.
 _heredoc_specs() {
-  local line="$1" quote="" ch next next2 delim active strip_tabs marker_quote="" escaped=0 in_arith=0 arith_depth=0
-  local i j
+  local line="$1" quote="" ch next next2 escaped=0 in_arith=0 arith_depth=0
+  local i
+  local _HD_DELIM _HD_STRIP _HD_ACTIVE _HD_END
 
   local _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
@@ -272,80 +353,506 @@ _heredoc_specs() {
 
     [ "$ch" = "<" ] || continue
     [ "$next" = "<" ] || continue
-    [ "$next2" = "<" ] && continue
-
-    j=$((i + 2))
-    strip_tabs=0
-    if [ "${line:j:1}" = "-" ]; then
-      strip_tabs=1
-      ((j++))
+    # `<<<` is a here-string. Step over all of it, or its last two characters
+    # read as a heredoc whose end never comes, hiding every later line.
+    if [ "$next2" = "<" ]; then
+      i=$((i + 2))
+      continue
     fi
-    while [ "$j" -lt "${#line}" ] && [[ "${line:j:1}" == [[:space:]] ]]; do
-      ((j++))
-    done
 
-    delim=""
-    active=1
-    marker_quote=""
-    while [ "$j" -lt "${#line}" ]; do
-      ch="${line:j:1}"
-      if [ -n "$marker_quote" ]; then
-        if [ "$marker_quote" = "ansi" ]; then
-          if [ "$ch" = "'" ]; then
-            marker_quote=""
-          elif [ "$ch" = "\\" ]; then
-            ((j++))
-            [ "$j" -lt "${#line}" ] && delim+="${line:j:1}"
-          else
-            delim+="$ch"
-          fi
-        elif [ "$ch" = "$marker_quote" ]; then
-          marker_quote=""
-        elif [ "$ch" = "\\" ] && [ "$marker_quote" = '"' ]; then
-          ((j++))
-          [ "$j" -lt "${#line}" ] && delim+="${line:j:1}"
-        else
-          delim+="$ch"
+    _heredoc_operator "$line" "$i"
+    [ -n "$_HD_DELIM" ] && printf '%s\t%s\t%s\n' "$_HD_DELIM" "$_HD_STRIP" "$_HD_ACTIVE"
+    i=$((_HD_END - 1))
+  done
+}
+
+# Text that Bash never runs as written but whose quotes and parentheses confuse
+# the scanners below: comments, and heredoc bodies inside a substitution. Each
+# scanner tracks quotes on its own, so an apostrophe in `# don't` or in a
+# `$(cat <<'EOF' ... EOF)` message opened a quote that swallowed the following
+# lines, and every guard skipped them. This pass removes that text once, so
+# the scanners only see code. It keeps everything else byte for byte.
+#
+# - A comment goes, up to its newline (or the backtick that ends it).
+# - A heredoc inside `$(`, `<(`, `>(`, or backticks goes, operator and body. If
+#   its body expands, the substitutions in it stay behind as `$(...)` words,
+#   because Bash runs them.
+# - A top-level heredoc stays: the line loops skip its body themselves.
+#
+# This is not a full shell parser, so it can be wrong about what never runs.
+# Every scan of command text, nested or not, therefore covers the original
+# text too (see _scan_original_text): a mistake here can miss a hidden
+# command, but never hides a visible one. When the nesting is unclear the
+# whole text stays as it was. That covers constructs still open at the end, a
+# heredoc in backticks or without an end, a `case` in a substitution, and
+# quotes or braces inside `${...}`.
+#
+# The result is in _HOOK_CODE_TEXT (a global, so callers need no `$(...)`
+# fork). $2 is the nesting depth of heredoc bodies, and $3 is `heredoc` if the
+# text is itself a body, where only substitutions
+# are code.
+_HOOK_CODE_TEXT=''
+_HOOK_CODE_TEXT_SOURCE=''
+# Set while scanning the original text: nothing is removed then.
+_HOOK_CODE_TEXT_OFF=''
+# Set for a caller that wants the code alone (see _hook_load_code_fragments).
+_HOOK_CODE_ONLY=''
+_HOOK_CODE_TEXT_RESULT=''
+
+_hook_code_text() {
+  local text="$1" depth="${2:-0}" outer=top
+  [ "${3:-}" = heredoc ] && outer=body
+
+  # Nothing to remove in most commands.
+  if [ -n "$_HOOK_CODE_TEXT_OFF" ] || { [[ "$text" != *'#'* ]] &&
+    ! { [[ "$text" == *'<<'* ]] && _may_have_expansion_payloads "$text"; }; }; then
+    _HOOK_CODE_TEXT="$text"
+    return 0
+  fi
+  # Several guards ask about the same text, and a result is its own result.
+  if [ -n "$_HOOK_CODE_TEXT_SOURCE" ]; then
+    [ "$text" = "$_HOOK_CODE_TEXT" ] && return 0
+    if [ "$text" = "$_HOOK_CODE_TEXT_SOURCE" ]; then
+      _HOOK_CODE_TEXT="$_HOOK_CODE_TEXT_RESULT"
+      return 0
+    fi
+  fi
+
+  local line out="" kept separator="" ch next next2 i keep end run marker payload body=""
+  # Open constructs, innermost last: `top` or `body` (a heredoc body), then
+  # `sub` ($(, <(, >(), `tick`, `group` (a plain parenthesis), `arith`, `dq`,
+  # `param` (${), and three in which a `#` is an ordinary character: `test`
+  # ([[ ]]), `index` (a subscript or bracket pattern), and `glob` (a
+  # parenthesis inside a word).
+  local -a frames=("$outer") arith_depths=(0)
+  local top=0 frame nested=0
+  # A quote that nothing nests in: `'` or `ansi`.
+  local quote="" escaped=0
+  # Whether a `#` here starts a comment: 1 yes, 0 no (inside a word), 2 only
+  # if it cannot be a Zsh glob flag such as `(#i)`.
+  local word_start=1
+  # Set when the nesting is unclear; ends the pass.
+  local unclear=0
+  # Heredocs whose body has not started, and the frame that opened each.
+  local -a hd_delims=() hd_strips=() hd_actives=() hd_frames=() hd_nested=()
+  local in_body=0
+  local _HD_DELIM _HD_STRIP _HD_ACTIVE _HD_END
+  local _sc_text _sc_start _sc_chunk _sc_len _sc_run
+
+  while [ "$unclear" -eq 0 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+    _agentguard_deadline_ok || break
+
+    if [ "$in_body" -eq 1 ]; then
+      marker="$line"
+      if [ "${hd_strips[0]}" -eq 1 ]; then
+        while [[ "$marker" == $'\t'* ]]; do
+          marker="${marker#$'\t'}"
+        done
+      fi
+      end="${#hd_delims[0]}"
+      if [ "$marker" != "${hd_delims[0]}" ] &&
+        ! { [ "${hd_nested[0]}" -eq 1 ] && [ "${marker:0:end+1}" = "${hd_delims[0]})" ]; }; then
+        if [ "${hd_nested[0]}" -eq 0 ]; then
+          out+="$separator$line"
+          separator=$'\n'
+        elif [ "${hd_actives[0]}" -eq 1 ]; then
+          body+="$line"$'\n'
         fi
-        ((j++))
         continue
       fi
 
-      case "$ch" in
-        [[:space:]] | ';' | '|' | '&' | '<' | '>')
-          break
-          ;;
-        "'" | '"')
-          active=0
-          marker_quote="$ch"
-          ;;
-        "$")
-          # Bash treats `$'EOF'` as a quoted heredoc delimiter after quote
-          # removal. If we keep the literal `$`, the scanner waits for `$EOF`
-          # forever and incorrectly hides commands after the real `EOF`.
-          if [ "${line:j+1:1}" = "'" ]; then
-            active=0
-            marker_quote="ansi"
-            ((j++))
-          else
-            delim+="$ch"
+      # The body ends here.
+      run="${hd_nested[0]}"
+      if [ "$run" -eq 1 ]; then
+        [ "${hd_actives[0]}" -eq 1 ] && _keep_heredoc_expansions
+        body=""
+      fi
+      hd_delims=("${hd_delims[@]:1}")
+      hd_strips=("${hd_strips[@]:1}")
+      hd_actives=("${hd_actives[@]:1}")
+      hd_frames=("${hd_frames[@]:1}")
+      hd_nested=("${hd_nested[@]:1}")
+      _next_heredoc_body || in_body=0
+      if [ "$run" -eq 0 ]; then
+        out+="$separator$line"
+        separator=$'\n'
+        continue
+      fi
+      # Bash also ends a nested body at `EOF)`; what follows is code again.
+      line="${marker:end}"
+      [ -n "$line" ] || continue
+      # Unless another body was due: where that one starts is unclear.
+      [ "$in_body" -eq 0 ] || unclear=1
+    fi
+
+    kept=""
+    keep=0
+    _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_len=${#line}
+    for ((i = 0; i < _sc_len && unclear == 0; i++)); do
+      _scan_char_at "$i"
+      if [ "$escaped" -eq 1 ]; then
+        escaped=0
+        word_start=0
+        continue
+      fi
+      if [ -n "$quote" ]; then
+        _scan_skip_quoted_inert && continue
+        if [ "$ch" = "'" ]; then
+          quote=""
+          word_start=0
+        elif [ "$ch" = "\\" ] && [ "$quote" = ansi ]; then
+          escaped=1
+        fi
+        continue
+      fi
+      if [ "$ch" = "\\" ]; then
+        escaped=1
+        continue
+      fi
+
+      frame="${frames[top]}"
+      case "$frame" in
+        dq | body) _scan_skip_inert "\\\"\$\`" && continue ;;
+        param) _scan_skip_inert "\\\"'\$\`{}" && continue ;;
+        arith) _scan_skip_inert "\\\"'\$\`()" && continue ;;
+        *)
+          # `[` and `]` come first and last: they are bracket syntax here.
+          if _scan_skip_inert "][\\\"'\$\`()<>;&|# "$'\t'; then
+            if [ "$word_start" -ne 0 ] && [ "$nested" -gt 0 ] && [ "$_sc_run" = case ]; then
+              # The `)` of its arms would close the substitution.
+              unclear=1
+            fi
+            word_start=0
+            continue
           fi
           ;;
-        "\\")
-          active=0
-          ((j++))
-          [ "$j" -lt "${#line}" ] && delim+="${line:j:1}"
+      esac
+
+      # Substitutions open the same way in every frame.
+      case "$ch" in
+        "\`")
+          # A backtick ends the innermost open one, whatever is still open
+          # inside it, because Bash finds the end before it parses the
+          # contents. Anything still open means this pass lost track.
+          run=$top
+          while [ "$run" -gt 0 ] && [ "${frames[run]}" != tick ]; do
+            run=$((run - 1))
+          done
+          if [ "$run" -gt 0 ]; then
+            [ "$run" -eq "$top" ] || unclear=1
+            _pop_code_frame
+            word_start=0
+          else
+            _push_code_frame tick
+            word_start=1
+          fi
+          continue
           ;;
-        *)
-          delim+="$ch"
+        "\$")
+          word_start=0
+          if [ "$next" = "(" ] && [ "$next2" = "(" ]; then
+            _push_code_frame arith
+            i=$((i + 2))
+          elif [ "$next" = "(" ]; then
+            _push_code_frame sub
+            word_start=1
+            i=$((i + 1))
+          elif [ "$next" = "{" ]; then
+            _push_code_frame param
+            i=$((i + 1))
+          elif [ "$next" = "[" ]; then
+            _push_code_frame index
+            i=$((i + 1))
+          elif [ "$next" = "'" ]; then
+            case "$frame" in
+              dq | body) ;;
+              *)
+                quote=ansi
+                i=$((i + 1))
+                ;;
+            esac
+          fi
+          continue
+          ;;
+        '"')
+          case "$frame" in
+            dq) _pop_code_frame ;;
+            body) ;;
+            param) unclear=1 ;;
+            *) _push_code_frame dq ;;
+          esac
+          word_start=0
+          continue
           ;;
       esac
-      ((j++))
-    done
 
-    [ -n "$delim" ] && printf '%s\t%s\t%s\n' "$delim" "$strip_tabs" "$active"
-    i=$((j - 1))
-  done
+      case "$frame" in
+        dq | body) continue ;;
+        param)
+          # The shells disagree about quotes and braces in here.
+          case "$ch" in
+            "}") _pop_code_frame ;;
+            "'" | "{") unclear=1 ;;
+          esac
+          word_start=0
+          continue
+          ;;
+        index)
+          case "$ch" in
+            "]") _pop_code_frame ;;
+            "[") _push_code_frame index ;;
+            "'") quote="'" ;;
+          esac
+          word_start=0
+          continue
+          ;;
+        glob)
+          case "$ch" in
+            ")") _pop_code_frame ;;
+            "(") _push_code_frame glob ;;
+            "'") quote="'" ;;
+          esac
+          word_start=0
+          continue
+          ;;
+        test)
+          case "$ch" in
+            "'") quote="'" ;;
+            "]")
+              # Only the word `]]` ends it: `[[:digit:]]` does not.
+              if [ "$word_start" -eq 1 ] && [ "$next" = "]" ] && [[ "$next2" == ["; "$'\t'"&|)"] || -z "$next2" ]]; then
+                _pop_code_frame
+                i=$((i + 1))
+              fi
+              ;;
+          esac
+          word_start=0
+          [[ "$ch" == [[:blank:]] ]] && word_start=1
+          continue
+          ;;
+        arith)
+          case "$ch" in
+            "'") quote="'" ;;
+            "(") arith_depths[top]=$((arith_depths[top] + 1)) ;;
+            ")")
+              if [ "${arith_depths[top]}" -gt 0 ]; then
+                arith_depths[top]=$((arith_depths[top] - 1))
+              elif [ "$next" = ")" ]; then
+                _pop_code_frame
+                i=$((i + 1))
+              fi
+              ;;
+          esac
+          word_start=0
+          continue
+          ;;
+      esac
+
+      # Code: top, sub, tick, or group.
+      case "$ch" in
+        " " | $'\t' | ";" | "&") word_start=1 ;;
+        # After `|`, `#` can be part of a pattern: `(a|#b)`.
+        "|") word_start=0 ;;
+        "'") quote="'" ;;
+        "[")
+          if [ "$word_start" -ne 0 ] && [ "$next" = "[" ] && [[ "$next2" == [[:blank:]] || -z "$next2" ]]; then
+            _push_code_frame test
+            i=$((i + 1))
+          elif [ "$word_start" -eq 0 ] || [[ "$next" != [[:blank:]] && -n "$next" ]]; then
+            _push_code_frame index
+          fi
+          word_start=0
+          ;;
+        "(")
+          if [ "$next" = "(" ]; then
+            _push_code_frame arith
+            i=$((i + 1))
+          elif [ "$word_start" -eq 0 ] && [[ "${line:0:i}" != *= ]]; then
+            _push_code_frame glob
+          else
+            _push_code_frame group
+            word_start=2
+          fi
+          ;;
+        ")")
+          case "$frame" in
+            sub)
+              _pop_code_frame
+              word_start=0
+              ;;
+            group)
+              _pop_code_frame
+              word_start=0
+              ;;
+            # A case arm, or a stray parenthesis. A `#` right after it can
+            # belong to a Zsh pattern.
+            *) word_start=0 ;;
+          esac
+          ;;
+        "<" | ">")
+          word_start=0
+          if [ "$next" = "(" ]; then
+            _push_code_frame sub
+            word_start=1
+            i=$((i + 1))
+          elif [ "$ch$next$next2" = "<<<" ]; then
+            i=$((i + 2))
+          elif [ "$ch$next" = "<<" ]; then
+            _heredoc_operator "$line" "$i"
+            # Which line ends a heredoc in backticks depends on the shell.
+            for frame in "${frames[@]:0:top+1}"; do
+              [ "$frame" != tick ] || unclear=1
+            done
+            if [ -n "$_HD_DELIM" ]; then
+              hd_delims+=("$_HD_DELIM")
+              hd_strips+=("$_HD_STRIP")
+              hd_actives+=("$_HD_ACTIVE")
+              hd_frames+=("$top")
+              if [ "$nested" -gt 0 ]; then
+                hd_nested+=(1)
+                kept+="${line:keep:i-keep}"
+                keep="$_HD_END"
+              else
+                hd_nested+=(0)
+              fi
+            fi
+            i=$((_HD_END - 1))
+          fi
+          ;;
+        "#")
+          if [ "$word_start" -eq 0 ] ||
+            { [ "$word_start" -eq 2 ] && [[ "$next" == [![:blank:]\#\!] ]]; }; then
+            word_start=0
+            continue
+          fi
+          kept+="${line:keep:i-keep}"
+          keep=$_sc_len
+          # Inside backticks, however deep, the comment ends with them.
+          for run in "${frames[@]:0:top+1}"; do
+            [ "$run" = tick ] || continue
+            run="${line:i}"
+            [[ "$run" =~ ^[^\`]* ]] && keep=$((i + ${#BASH_REMATCH[0]}))
+            break
+          done
+          i=$((keep - 1))
+          ;;
+        *) word_start=0 ;;
+      esac
+    done
+    out+="$separator$kept${line:keep}"
+    separator=$'\n'
+
+    if [ "$escaped" -eq 1 ]; then
+      # A line continuation: the next line carries on this one, word included.
+      escaped=0
+      continue
+    fi
+    # An unclosed bracket or word pattern was not one after all.
+    while [ "${frames[top]}" = index ] || [ "${frames[top]}" = glob ]; do
+      _pop_code_frame
+    done
+    [ "${frames[top]}" != test ] || word_start=1
+    case "${frames[top]}" in
+      top | sub | tick | group)
+        [ -n "$quote" ] || {
+          word_start=1
+          _next_heredoc_body && in_body=1
+        }
+        ;;
+    esac
+  done <<<"$text"
+
+  # A top-level heredoc may end with the text; a removed one may not.
+  if [ "$top" -ne 0 ] || [ -n "$quote" ] ||
+    { [ "$in_body" -eq 1 ] && [ "${hd_nested[0]}" -eq 1 ]; }; then
+    unclear=1
+  fi
+  [ "$unclear" -eq 0 ] || out="$text"
+
+  _HOOK_CODE_TEXT_SOURCE="$text"
+  _HOOK_CODE_TEXT_RESULT="$out"
+  _HOOK_CODE_TEXT="$out"
+}
+
+# Run "$@", a scan of command text $1 at nesting depth $2, on the original text.
+# Call it after the same scan of the code, if _hook_code_text removed anything.
+# Whatever this scan finds in nested text is what it would find without the
+# cleaning pass, so the two scans together cover at least that.
+_scan_original_text() {
+  local text="$1" _HOOK_ORIGINAL_DEPTH="$2" command
+  local -A _HOOK_CODE_COMMANDS=()
+  shift 2
+  while IFS= read -r -d '' command; do
+    _HOOK_CODE_COMMANDS["x$command"]=1
+  done < <(_hook_command_lines "$text")
+  local _HOOK_CODE_TEXT_OFF=1
+  "$@"
+}
+
+# Whether command $1 at depth $2 reads the same in the original text as in the
+# code. The scan of the code then covered it, nested text included. Only for
+# scans that judge each command on its own.
+_original_command_is_code() {
+  [ -n "$_HOOK_CODE_TEXT_OFF" ] && [ "$2" -eq "$_HOOK_ORIGINAL_DEPTH" ] &&
+    [ -n "${_HOOK_CODE_COMMANDS["x$1"]+x}" ]
+}
+
+# Whether text $1 needs a second scan because its code $2 differs.
+_has_original_text() {
+  [ "$1" != "$2" ] && [ -z "$_HOOK_CODE_ONLY" ]
+}
+
+# The helpers below share _hook_code_text's variables.
+
+_push_code_frame() {
+  top=$((top + 1))
+  frames[top]="$1"
+  arith_depths[top]=0
+  case "$1" in
+    sub | tick) nested=$((nested + 1)) ;;
+  esac
+}
+
+_pop_code_frame() {
+  local last
+  case "${frames[top]}" in
+    sub | tick)
+      nested=$((nested - 1))
+      # A substitution that closes on the operator's own line leaves its
+      # heredoc without a body, so the next lines are code.
+      while [ "${#hd_frames[@]}" -gt 0 ] && [ "${hd_frames[${#hd_frames[@]} - 1]}" -ge "$top" ]; do
+        last=$((${#hd_frames[@]} - 1))
+        unset "hd_delims[$last]" "hd_strips[$last]" "hd_actives[$last]" "hd_frames[$last]" "hd_nested[$last]"
+      done
+      ;;
+  esac
+  top=$((top - 1))
+}
+
+# Whether a newline in the current frame starts a waiting heredoc body.
+_next_heredoc_body() {
+  [ "${#hd_delims[@]}" -gt 0 ] && [ "$top" -le "${hd_frames[0]}" ]
+}
+
+# Append the substitutions in a removed heredoc body to the line before it.
+_keep_heredoc_expansions() {
+  _may_have_expansion_payloads "$body" || return 0
+  while IFS= read -r -d '' payload; do
+    out+=" \$($payload)"
+  done < <(_heredoc_body_payloads "$body" $((depth + 1)))
+}
+
+# Print the substitutions that run in expanding heredoc body $1, each followed
+# by a NUL. $2 is its nesting depth. Past three levels the body is scanned as
+# it is, which bounds the work.
+_heredoc_body_payloads() {
+  local payloads_text="$1" depth="${2:-1}"
+  local _HOOK_CODE_TEXT='' _HOOK_CODE_TEXT_SOURCE='' _HOOK_CODE_TEXT_RESULT=''
+  if [ "$depth" -le 3 ]; then
+    _hook_code_text "$payloads_text" "$depth" heredoc
+    payloads_text="$_HOOK_CODE_TEXT"
+  fi
+  _executable_expansion_payloads "$payloads_text" heredoc
 }
 
 # Logical-command scanner. Command lines arrive one physical line at a time,
@@ -607,6 +1114,9 @@ _hook_command_lines() {
   local line pending="" marker delim strip_tabs _active
   local -a heredoc_delims=() heredoc_strips=()
 
+  _hook_code_text "$text"
+  text="$_HOOK_CODE_TEXT"
+
   # One physical line is one logical command whether or not it is complete,
   # and a heredoc it opens has no body lines to skip. Most agent commands are
   # single-line, so skip the scan entirely.
@@ -773,13 +1283,32 @@ _may_have_env_split_payloads() {
   [[ "$1" =~ $re ]]
 }
 
+# Print the payloads of heredoc body $1, which expands if $2 is 1, each once.
 _flush_active_heredoc_payloads() {
+  local payload
+  local -A seen=()
+  while IFS= read -r -d '' payload; do
+    [ -z "${seen["x$payload"]+x}" ] || continue
+    seen["x$payload"]=1
+    printf '%s\0' "$payload"
+  done < <(_read_active_heredoc_payloads "$@")
+}
+
+_read_active_heredoc_payloads() {
   local body="$1" active="${2:-0}"
   # Bash accepts a heredoc that reaches EOF before its delimiter, emits a
   # warning, and still expands the body. Hooks see the pre-execution command
   # text, so EOF must be treated as a delimiter for classification purposes.
   [ "$active" -eq 1 ] || return 0
-  _executable_expansion_payloads "$body"
+  _heredoc_body_payloads "$body"
+  [ -z "$_HOOK_CODE_ONLY" ] || return 0
+  # Quotes in a body are ordinary text, yet reading them as quotes can reach a
+  # deeper heredoc that the reading above stops at. Keep what either finds.
+  [[ "$body" != *[\'\"]* ]] || _executable_expansion_payloads "$body"
+  [ -z "$_HOOK_CODE_TEXT_OFF" ] || return 0
+  # The body was cleaned as well, so look at the original too.
+  _hook_code_text "$body" 1 heredoc
+  [ "$_HOOK_CODE_TEXT" = "$body" ] || _executable_expansion_payloads "$body" heredoc
 }
 
 # `$'...'` is data, not an executable expansion context. It still needs a
@@ -1002,7 +1531,14 @@ _structural_shell_payloads() {
 # expansion bodies for recursive classification.
 _executable_expansion_payloads() {
   local fragment="$1" ch next next2 quote="" paren_outer_quote="" payload="" arith_payload="" escaped=0 depth=0 arith_depth=0 in_paren=0 in_backtick=0 in_arith=0
-  local i
+  local i in_heredoc=0
+
+  # A heredoc body ($2 is `heredoc`) expands like double-quoted text in which
+  # quotes are ordinary characters: `Don't $(cmd)` runs cmd.
+  if [ "${2:-}" = heredoc ]; then
+    in_heredoc=1
+    quote='"'
+  fi
 
   local _sc_text="$fragment" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
@@ -1171,7 +1707,7 @@ _executable_expansion_payloads() {
     if [ "$quote" = '"' ]; then
       case "$ch" in
         '"')
-          quote=""
+          [ "$in_heredoc" -eq 1 ] || quote=""
           ;;
         "\`")
           in_backtick=1
@@ -1263,6 +1799,8 @@ _active_heredoc_payloads() {
 
   # No `<<` means no heredoc, so there is no body to expand.
   [[ "$text" == *"<<"* ]] || return 0
+  _hook_code_text "$text"
+  text="$_HOOK_CODE_TEXT"
   local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs
   _pending_reset
 
@@ -1314,10 +1852,33 @@ _active_heredoc_payloads() {
     _flush_active_heredoc_payloads "$body" "${heredoc_actives[0]}"
 }
 
+# Print the executable fragments of command text $1: those of its code, then any
+# that only the original text shows.
 _hook_executable_fragments_uncached() {
+  local text="$1" depth="${2:-0}" code fragments fragment
+  local -A seen=()
+  _hook_code_text "$text"
+  code="$_HOOK_CODE_TEXT"
+  if ! _has_original_text "$text" "$code"; then
+    # Most commands: no second scan, and no process to capture the first.
+    _hook_scan_fragments "$code" "$depth"
+    return 0
+  fi
+  fragments="$(_hook_scan_fragments "$code" "$depth")"
+  [ -z "$fragments" ] || printf '%s\n' "$fragments"
+  while IFS= read -r fragment; do
+    seen["x$fragment"]=1
+  done <<<"$fragments"
+  while IFS= read -r fragment; do
+    [ -n "${seen["x$fragment"]+x}" ] || printf '%s\n' "$fragment"
+  done < <(_scan_original_text "$text" "$depth" _hook_scan_fragments "$text" "$depth")
+}
+
+_hook_scan_fragments() {
   local text="$1" depth="${2:-0}" command fragment payload
 
   while IFS= read -r -d '' command; do
+    ! _original_command_is_code "$command" "$depth" || continue
     # Split a normalized parent fragment for command-word classifiers, but scan
     # executable expansions from the original command so nested heredocs keep
     # their newlines and can be classified accurately.
@@ -1392,11 +1953,13 @@ _hook_executable_fragments() {
     return 0
   fi
 
-  fragments="$(_hook_executable_fragments_uncached "$text" "$depth")"
-  if [ "$depth" -eq 0 ]; then
-    _HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT="$text"
-    _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$fragments"
+  if [ "$depth" -gt 0 ]; then
+    _hook_executable_fragments_uncached "$text" "$depth"
+    return 0
   fi
+  fragments="$(_hook_executable_fragments_uncached "$text" 0)"
+  _HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT="$text"
+  _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$fragments"
   [ -n "$fragments" ] && printf '%s\n' "$fragments"
 }
 
@@ -1404,6 +1967,49 @@ _hook_cache_executable_fragments() {
   local text="$1"
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT="$text"
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$(_hook_executable_fragments_uncached "$text" 0)"
+}
+
+# Run "$@" with the fragments of command text $1 as its last argument, for
+# bookkeeping that depends on their order: those of the code, then, if "$@"
+# finds nothing (fails), those of the original text. The merged list that the
+# guards read has all of them, but not in the order they run.
+_hook_scan_code_first() {
+  local text="$1"
+  shift
+  local original
+  _hook_load_code_fragments "$text"
+  "$@" "$_HOOK_CODE_FRAGMENTS" && return 0
+  # Without either there is nothing to remove at any depth.
+  [[ "$text" == *'#'* || "$text" == *'<<'* ]] || return 1
+  # No depth matches -1, so no command counts as already covered by the code.
+  original="$(_HOOK_CODE_TEXT_OFF=1 _HOOK_ORIGINAL_DEPTH=-1 && _hook_scan_fragments "$text" 0)"
+  [ "$original" != "$_HOOK_CODE_FRAGMENTS" ] || return 1
+  "$@" "$original"
+}
+
+_hook_load_all_fragments() {
+  if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
+    [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$1" ]; then
+    _hook_cache_executable_fragments "$1"
+  fi
+}
+
+# Put the fragments of the code of command text $1 in _HOOK_CODE_FRAGMENTS.
+_HOOK_CODE_FRAGMENTS=''
+unset _HOOK_CODE_FRAGMENTS_TEXT
+
+_hook_load_code_fragments() {
+  local text="$1"
+  if [[ "$text" == *'#'* || "$text" == *'<<'* ]]; then
+    [ "${_HOOK_CODE_FRAGMENTS_TEXT-}" != "$text" ] || return 0
+    local _HOOK_CODE_ONLY=1
+    _HOOK_CODE_FRAGMENTS="$(_hook_executable_fragments_uncached "$text" 0)"
+  else
+    # Nothing to remove at any depth, so both are the same.
+    _hook_load_all_fragments "$text"
+    _HOOK_CODE_FRAGMENTS="$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+  fi
+  _HOOK_CODE_FRAGMENTS_TEXT="$text"
 }
 
 _agentguard_command_fact_is_executable() {
@@ -1541,7 +2147,7 @@ _agentguard_direct_simple_fragment_command_word() {
   _word_after_last "$word" / base
   case "$base" in
     "!" | if | then | elif | while | until | do | else | coproc | \
-      command | builtin | exec | time | noglob | \
+      command | builtin | exec | time | noglob | nocorrect | \
       env | sudo | doas | nohup | nice | timeout | xargs | \
       bash | sh | zsh | fish | eval | wait-until)
       return 1
@@ -1572,7 +2178,8 @@ _agentguard_plain_fragment_command_word() {
         ;;
     esac
     case "$base" in
-      "" | "!" | if | then | elif | while | until | do | else | coproc | command | builtin | exec | time | noglob)
+      "" | "!" | if | then | elif | while | until | do | else | coproc | command | builtin | exec | time | \
+        noglob | nocorrect)
         ((i++))
         continue
         ;;
@@ -2355,7 +2962,8 @@ _word_is_command_prefix() {
   local word
   _clean_command_word "$1" word
   case "$word" in
-    "" | "(" | "{" | "!" | if | then | elif | while | until | do | else | coproc | builtin | noglob)
+    "" | "(" | "{" | "!" | if | then | elif | while | until | do | else | coproc | builtin | \
+      noglob | nocorrect)
       return 0
       ;;
   esac
@@ -2367,6 +2975,19 @@ _word_is_git_executable() {
   _clean_command_word "$1" word
   case "$word" in
     git | */git)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Whether global git option $1 takes its value from the next word. Every parser
+# that looks for the subcommand must step over that word, or it reads the value
+# as the subcommand and no git guard matches.
+_git_option_takes_word() {
+  case "$1" in
+    -C | -c | --git-dir | --work-tree | --namespace | --exec-path | --config-env | \
+      --attr-source | --shallow-file)
       return 0
       ;;
   esac
@@ -3040,15 +3661,16 @@ _protected_bare_git_context() {
         explicit_context=1
         ((i++))
         ;;
-      --work-tree | --bare)
+      --work-tree)
+        explicit_context=1
+        i=$((i + 2))
+        continue
+        ;;
+      --bare)
         explicit_context=1
         ;;
       --work-tree=*)
         explicit_context=1
-        ;;
-      -c | --config-env | --namespace | --exec-path)
-        i=$((i + 2))
-        continue
         ;;
       --config-env=* | --namespace=* | --exec-path=*)
         ;;
@@ -3058,6 +3680,9 @@ _protected_bare_git_context() {
         break
         ;;
       -*)
+        if _git_option_takes_word "$word"; then
+          ((i++))
+        fi
         ;;
       *)
         break
@@ -3722,19 +4347,11 @@ _git_subcommand_resolve_uncached() {
 
   while [ "$i" -lt "${#words[@]}" ]; do
     _clean_command_word "${words[$i]}" word
+    if _git_option_takes_word "$word"; then
+      i=$((i + 2))
+      continue
+    fi
     case "$word" in
-      -C | -c | --git-dir | --work-tree | --namespace | --exec-path)
-        i=$((i + 2))
-        ;;
-      -C?*)
-        ((i++))
-        ;;
-      --git-dir=* | --work-tree=* | --namespace=* | --exec-path=*)
-        ((i++))
-        ;;
-      --bare | --literal-pathspecs | --glob-pathspecs | --noglob-pathspecs | --icase-pathspecs | --no-optional-locks | --no-pager | --paginate)
-        ((i++))
-        ;;
       --)
         return 1
         ;;
@@ -4809,9 +5426,10 @@ _git_add_stages_everything() {
 # shell would give them, then restored afterward. `bash -c` sees only exported
 # variables; command substitutions run in a subshell copy that sees shell-local
 # variables too, but neither payload may leak assignments back to the outer
-# command sequence.
+# command sequence. $4 is the scan to run, by default the full one.
 _block_isolated_protected_bare_git_untracked_scans() {
-  local text="$1" depth="$2" inheritance="$3" name saved_paths saved_case_active saved_case_word saved_case_matched
+  local text="$1" depth="$2" inheritance="$3" scan="${4:-_block_protected_bare_git_untracked_scans}"
+  local name saved_paths saved_case_active saved_case_word saved_case_matched
   local -A saved_assignments=() saved_exports=() saved_readonly=() saved_functions=()
 
   saved_paths="$_PROTECTED_BARE_GIT_PATH_VARS"
@@ -4852,7 +5470,7 @@ _block_isolated_protected_bare_git_untracked_scans() {
     done
   fi
 
-  _block_protected_bare_git_untracked_scans "$text" "$depth"
+  "$scan" "$text" "$depth"
 
   _HOOK_ASSIGNMENTS=()
   _HOOK_EXPORTED_ASSIGNMENTS=()
@@ -5047,7 +5665,21 @@ _block_protected_bare_git_line() {
 # command stream: assignments before the heredoc are visible, while assignments
 # after it cannot leak backward into the heredoc's command substitutions.
 _block_protected_bare_git_untracked_scans() {
-  local text="${1:-$AGENTGUARD_CMD_TRIMMED}" depth="${2:-0}" line pending="" marker body="" payload delim strip_tabs active
+  local text="${1:-$AGENTGUARD_CMD_TRIMMED}" depth="${2:-0}" code
+  _hook_code_text "$text"
+  code="$_HOOK_CODE_TEXT"
+  if ! _has_original_text "$text" "$code"; then
+    _scan_protected_bare_git_text "$code" "$depth"
+    return 0
+  fi
+  # Isolated, so that both scans start with the same variables and functions.
+  _block_isolated_protected_bare_git_untracked_scans "$code" "$depth" subshell _scan_protected_bare_git_text
+  [ -n "$_HOOK_BLOCKED" ] ||
+    _scan_original_text "$text" "$depth" _scan_protected_bare_git_text "$text" "$depth"
+}
+
+_scan_protected_bare_git_text() {
+  local text="$1" depth="$2" line pending="" marker body="" payload delim strip_tabs active
   local -a heredoc_delims=() heredoc_strips=() heredoc_actives=()
 
   # A single physical line has no heredoc body to expand (see

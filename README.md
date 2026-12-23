@@ -398,9 +398,7 @@ reminder judge), whose tool events name a session other than
 `MUSE_SESSION_ID` with no `SubagentStart` before them. The
 pane terminal's foreground agent owns the mark, so launched agents cannot
 clear it independently (both commands come from
-[tmux-tools](https://github.com/cgraf78/tmux-tools)); and
-`claude-templates` enables a Claude-specific maintenance hook when that
-command is installed.
+[tmux-tools](https://github.com/cgraf78/tmux-tools)).
 
 Hive Memory's backend CLI jobs set `HIVE_MEMORY_HOOK_ACTIVE=1`. For every
 agent type, these jobs neither ring nor change terminal attention, even when
@@ -963,8 +961,7 @@ runs get their own), other runtimes, and `AGENTGUARD_HIVE_MEMORY_DELIVERY=0`
 stay untracked. So does an
 `hm` that predates the flags; AgentGuard falls back automatically.
 
-Claude-specific extensions auto-name untitled sessions and run the daily
-`claude-templates update` refresh in the background.
+A Claude-specific extension auto-names untitled sessions.
 
 ## Script Notes
 

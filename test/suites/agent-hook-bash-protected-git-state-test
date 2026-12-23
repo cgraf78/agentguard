@@ -182,6 +182,12 @@ _assert_eq "readonly repo then raw git-dir status -uall: blocked" "2" "$HOOK_EXI
 _run_hook "$PRE_BASH" "$(jq -nc --arg c 'readonly repo=$HOME/.protected-bare-git; unset repo; git --git-dir=$repo --work-tree=$HOME status -uall' '{"tool_input":{"command":$c}}')"
 _assert_eq "readonly repo survives unset attempt: blocked" "2" "$HOOK_EXIT"
 
+# The first scan of this command sees only the last line, the second one sees
+# all of it. What the first learned must not leak into the second.
+_run_hook "$PRE_BASH" "$(jq -nc --arg c 'repo=$HOME/.protected-bare-git; [[ "x ]] # y" =~ (x ]] # y) ]]; git --git-dir=$repo --work-tree=$HOME status -uall
+readonly repo=/tmp/x' '{"tool_input":{"command":$c}}')"
+_assert_eq "a later readonly in a command scanned twice: blocked" "2" "$HOOK_EXIT"
+
 _run_hook "$PRE_BASH" "$(jq -nc --arg c 'declare repo=$HOME/.protected-bare-git; git --git-dir=$repo --work-tree=$HOME status -uall' '{"tool_input":{"command":$c}}')"
 _assert_eq "declared repo then raw git-dir status -uall: blocked" "2" "$HOOK_EXIT"
 
