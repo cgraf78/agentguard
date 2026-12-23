@@ -15,7 +15,6 @@ program	bin/agent-hook-prompt-submit
 program	bin/agent-hook-session-end
 program	bin/agent-hook-session-end-claude
 program	bin/agent-hook-session-start
-program	bin/agent-hook-session-start-claude
 program	bin/agent-hook-stop
 program	bin/agent-hook-telemetry
 program	bin/agentguard-churn-bypass
