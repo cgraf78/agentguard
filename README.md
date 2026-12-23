@@ -558,6 +558,10 @@ re-execs a modern Bash). Run `support/sync-hook-bootstrap` after editing the
 templates; the test entrypoint runs `--check` against the authoritative launcher
 manifest to prevent missing or stale copies.
 
+The JavaScript adapters are installed as one file each, so the code that starts
+a hook and judges its answer is generated into them the same way, from
+`share/agentguard/integrations/_shared/hook-process.js`.
+
 The split between `_HOOK_SELF` and `_HOOK_BIN_DIR` is intentional: `_HOOK_SELF`
 keeps extension discovery adjacent to the invoked symlink in `~/.local/bin`,
 while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries
