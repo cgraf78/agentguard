@@ -234,7 +234,7 @@ _event_name_with() {
   local self="$1"
   env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u AGENT \
     AGENTGUARD_PROCESS_DETECT=0 _HOOK_SELF="$self" \
-    bash -c 'source "$1"; _hook_event_name' _ "$HELPERS"
+    bash -c 'source "$1"; _HOOK_INPUT="{}"; _hook_event_name' _ "$HELPERS"
 }
 
 _assert_eq "event: pre-bash" "PreToolUse" "$(_event_name_with /x/bin/agent-hook-pre-bash)"

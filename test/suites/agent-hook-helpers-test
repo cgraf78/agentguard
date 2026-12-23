@@ -1530,7 +1530,7 @@ _assert_eq "hook input: first-byte timeout drains later chunks" \
   "$chunked_stdin_out"
 
 _assert_hook_open_empty_stdin() {
-  local label="$1" hook="$2"
+  local label="$1" hook="$2" expected="${3:-0}"
   local open_stdin_dir open_stdin_fifo open_stdin_writer open_stdin_start
   local open_stdin_rc open_stdin_elapsed open_stdin_fast
   open_stdin_dir=$(_tmpdir)
@@ -1552,7 +1552,7 @@ _assert_hook_open_empty_stdin() {
   open_stdin_elapsed=$(($(date +%s) - open_stdin_start))
   kill "$open_stdin_writer" 2>/dev/null || true
   wait "$open_stdin_writer" 2>/dev/null || true
-  _assert_eq "$label: open empty stdin exits successfully" "0" "$open_stdin_rc"
+  _assert_eq "$label: open empty stdin ends with $expected" "$expected" "$open_stdin_rc"
   if [ "$open_stdin_elapsed" -lt 2 ]; then
     open_stdin_fast=0
   else
@@ -1561,9 +1561,10 @@ _assert_hook_open_empty_stdin() {
   _assert_eq "$label: open empty stdin does not wait for EOF" "0" "$open_stdin_fast"
 }
 
-_assert_hook_open_empty_stdin "pre-bash" "$PRE_BASH"
-_assert_hook_open_empty_stdin "pre-edit" "$PRE_EDIT"
-_assert_hook_open_empty_stdin "pre-mcp" "$PRE_MCP"
+# Without a payload a guard refuses the call; other hooks have nothing to do.
+_assert_hook_open_empty_stdin "pre-bash" "$PRE_BASH" 2
+_assert_hook_open_empty_stdin "pre-edit" "$PRE_EDIT" 2
+_assert_hook_open_empty_stdin "pre-mcp" "$PRE_MCP" 2
 _assert_hook_open_empty_stdin "post-mcp" "$POST_MCP"
 _assert_hook_open_empty_stdin "session-end" "$BIN_DIR/agent-hook-session-end"
 

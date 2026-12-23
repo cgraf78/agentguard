@@ -431,7 +431,7 @@ case "$-" in
     esac
     unset _agentguard_live _agentguard_copy
     # The guard ends this process itself. It is never started a second time: it may
-    # have read its input already, and a guard allows an empty payload.
+    # have read its input already.
     # shellcheck disable=SC1090,SC1091 # Chosen above.
     source "$_HOOK_BIN_DIR/../lib/agentguard/guard-bash.sh"
     _agentguard_cannot_start 'cannot run guard-bash.sh'

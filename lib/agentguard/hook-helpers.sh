@@ -47,6 +47,8 @@ _HOOK_COMMAND_CWD_VALID=1
 _HOOK_INPUT_ATTEMPTED=''
 # Reason the most recent stdin read yielded no payload, for telemetry.
 _HOOK_INPUT_STATUS=''
+# Set when a parser found that the payload is not JSON it can read.
+_HOOK_INPUT_INVALID=''
 _HOOK_PROMPT_SUBMITTED=''
 # Cached _hook_stop_is_foreground answer (1 or 0); a Stop hook asks twice.
 _HOOK_STOP_FOREGROUND=''
@@ -269,6 +271,27 @@ _hook_release_stderr() {
   return "$found"
 }
 
+# Succeed when this guard has read a payload that it could parse. Otherwise
+# store the reason in the variable named by $1.
+_hook_input_usable() {
+  if [[ "${_HOOK_INPUT-}" != *[![:space:]]* ]]; then
+    case "$_HOOK_INPUT_STATUS" in
+      timeout) printf -v "$1" '%s' 'its input did not arrive in time' ;;
+      error) printf -v "$1" '%s' 'its input could not be read' ;;
+      *) printf -v "$1" '%s' 'it came without input' ;;
+    esac
+  elif [ -z "$_HOOK_INPUT_INVALID" ]; then
+    return 0
+  else
+    if command -v jq >/dev/null 2>&1; then
+      printf -v "$1" '%s' 'jq cannot read its input, which may have been cut short'
+    else
+      printf -v "$1" '%s' 'jq is not on PATH'
+    fi
+  fi
+  return 1
+}
+
 # EXIT trap for every agent-hook-* entry point. The fail-closed verdict comes
 # first and touches nothing that can fail fatally; telemetry then runs in a
 # subshell because a fatal error inside an EXIT trap replaces the exit status,
@@ -284,6 +307,14 @@ _hook_exit() {
       0 | 2) ;;
       *) internal="${internal:+$internal and }exit status $status" ;;
     esac
+    # A guard finds nothing to refuse in a payload that it never saw, and that
+    # is no permission.
+    if [ "$status" = 0 ] && [ -z "$internal" ] && ! _hook_input_usable internal; then
+      status=2
+      _hook_block "AgentGuard cannot tell what this call does: $internal. So it was refused; try again."
+      internal=''
+      [ -n "$_HOOK_EMITTED" ] || printf '{}\n'
+    fi
     if [ -n "$internal" ]; then
       status=2
       _HOOK_BLOCKED=1
@@ -2652,6 +2683,9 @@ _hook_read_input() {
     return 0
   fi
   [ ! -t 0 ] || return 1
+  # Several parts of one hook ask for the payload. A host that let the wait run
+  # out does not get another one.
+  [ "$_HOOK_INPUT_STATUS" != timeout ] || return 1
   _HOOK_INPUT_ATTEMPTED=1
   _HOOK_INPUT_STATUS=''
   # Its own phase: the read waits on the host's pipe, bounded only by the
@@ -2663,17 +2697,27 @@ _hook_read_input() {
 # or fail when none arrives promptly.
 _hook_read_stdin() {
   local input stdin_timeout stdin_drain_timeout stdin_total_timeout stdin_drain_timeout_int
-  local chunk read_rc drain_deadline hook="${_HOOK_SELF:-$0}"
-  # Hosts can launch tool hooks and the recorder before scheduling their
-  # writers. Allow a short delay there while keeping the shorter probe for
-  # lifecycle hooks and callers that may have no payload at all.
+  local chunk read_rc drain_deadline started=$SECONDS hook="${_HOOK_SELF:-$0}"
+  # A host starts its hooks before it writes to them, and on a loaded machine
+  # it can stall for seconds in between. Without its payload a guard refuses
+  # the call and any other hook does nothing, so wait long, but well inside the
+  # timeouts that the integrations register: 600 seconds for pre-bash, 60 and
+  # more for post-bash and post-edit, 10 for other tool hooks, and as little
+  # as 3 for the rest. A host that kills a guard at its timeout may run the
+  # call. The total includes the first wait. Input that is there, a closed pipe, and a terminal never wait.
+  stdin_total_timeout=30
   case "${hook##*/}" in
-    agent-hook-pre-* | agent-hook-post-* | agent-hook-telemetry) stdin_timeout=0.25 ;;
-    *) stdin_timeout=0.05 ;;
+    agent-hook-pre-bash*) stdin_timeout=10 ;;
+    agent-hook-pre-*)
+      stdin_timeout=4
+      stdin_total_timeout=7
+      ;;
+    agent-hook-post-*) stdin_timeout=4 ;;
+    *) stdin_timeout=2 ;;
   esac
   stdin_timeout="${AGENTGUARD_HOOK_STDIN_TIMEOUT:-$stdin_timeout}"
   stdin_drain_timeout="${AGENTGUARD_HOOK_STDIN_DRAIN_TIMEOUT:-1}"
-  stdin_total_timeout="${AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT:-30}"
+  stdin_total_timeout="${AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT:-$stdin_total_timeout}"
   case "$stdin_total_timeout" in
     # More than 15 digits would overflow the $((10#...)) conversion below.
     '' | *[!0-9]* | ????????????????*) stdin_total_timeout=30 ;;
@@ -2704,8 +2748,9 @@ _hook_read_stdin() {
   # stalled by the scheduler loses nothing and a dead one still cannot
   # hang the hook. (A stall outlasting the total bound still truncates:
   # the wait is bounded, not infinite.)
-  if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [[ "$stdin_timeout" == *.* ]] &&
-    command -v perl >/dev/null 2>&1; then
+  if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && command -v perl >/dev/null 2>&1; then
+    # Bash 3 reports a timeout like the end of the input, and takes no
+    # fractions, so a pause would cut the payload there.
     input=$(
       perl -e '
         use strict;
@@ -2716,6 +2761,7 @@ _hook_read_stdin() {
         my $drain_timeout = shift @ARGV;
         my $total_timeout = shift @ARGV;
         $total_timeout = 30 unless defined($total_timeout) && $total_timeout =~ /^\d+$/;
+        my $deadline = time + $total_timeout;
         my $select = IO::Select->new(*STDIN);
         my $input = "";
         if ($select->can_read($timeout)) {
@@ -2723,7 +2769,7 @@ _hook_read_stdin() {
           # an idle drain window is not EOF: the producer may be descheduled
           # on a loaded host, so keep waiting up to a bounded total instead
           # of truncating the payload at the first quiet window.
-          my $deadline = time + $total_timeout;
+          $deadline = time + 1 if $deadline <= time;
           while (1) {
             if ($select->can_read($drain_timeout)) {
               my $chunk = "";
@@ -2754,7 +2800,8 @@ _hook_read_stdin() {
       _HOOK_INPUT_STATUS='timeout'
       return 1
     }
-    drain_deadline=$((SECONDS + stdin_total_timeout))
+    drain_deadline=$((started + stdin_total_timeout))
+    [ "$drain_deadline" -gt "$SECONDS" ] || drain_deadline=$((SECONDS + 1))
     while :; do
       chunk=''
       IFS= read -r -t "$stdin_drain_timeout_int" -d '' chunk
@@ -2804,7 +2851,8 @@ _hook_read_stdin() {
       fi
       return 1
     }
-    drain_deadline=$((SECONDS + stdin_total_timeout))
+    drain_deadline=$((started + stdin_total_timeout))
+    [ "$drain_deadline" -gt "$SECONDS" ] || drain_deadline=$((SECONDS + 1))
     while :; do
       chunk=''
       IFS= read -r -t "$stdin_drain_timeout_int" -d '' -n 4096 chunk
@@ -3162,7 +3210,7 @@ _hook_parse_edit_files() {
         sub("^\\*\\*\\* (Update|Add|Delete) File: "; "") |
         sub("^\\*\\*\\* Move to: "; ""))
     ] | map(select(. != "")) | first_seen[]
-  ' 2>/dev/null)
+  ' 2>/dev/null) || _HOOK_INPUT_INVALID=1
   # First path; `read` stays linear where `${FILES%%$'\n'*}` is quadratic in
   # the payload length.
   IFS= read -r AGENTGUARD_EDIT_FILE <<<"$AGENTGUARD_EDIT_FILES" || AGENTGUARD_EDIT_FILE=''
@@ -3187,7 +3235,7 @@ _hook_parse_mcp() {
   # terminator, so a non-string value dropped by `strings` leaves an empty
   # field rather than shifting the rest.
   {
-    IFS= read -r -d '' tool_name || true
+    IFS= read -r -d '' tool_name || _HOOK_INPUT_INVALID=1
     IFS= read -r -d '' context_server || true
     IFS= read -r -d '' context_tool || true
   } < <(printf '%s' "$_HOOK_INPUT" | jq -j '

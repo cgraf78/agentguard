@@ -5,6 +5,8 @@
 # from (_HOOK_BIN_DIR) and defined _agentguard_cannot_start. The file ends the
 # process itself: returning to the launcher refuses the call.
 
+# The library caches the payload here; an inherited value is not this call's.
+unset _HOOK_INPUT
 # shellcheck source=hook-helpers.sh
 source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" ||
   _agentguard_cannot_start 'cannot load AgentGuard hook helpers'

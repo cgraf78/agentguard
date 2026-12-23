@@ -61,8 +61,8 @@ itself, with exit 2, unless the guard reached a verdict. It sets
 instead of 0, because Bash ends an empty or cut-short script with 0. This covers
 a missing program, a broken link, a file that is not executable, a missing
 interpreter, an incomplete file, a killed guard, and any other exit status. The
-guard runs once and is never tried again: it may have read its input already,
-and a guard allows an empty payload. No other hook command does this. Telemetry,
+guard runs once and is never tried again: it may have read its input already.
+No other hook command does this. Telemetry,
 notification, permission, prompt, post-tool, session, and Stop hooks never
 block because they cannot start.
 

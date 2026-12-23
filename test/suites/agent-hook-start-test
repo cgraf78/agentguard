@@ -353,4 +353,145 @@ _assert_not_contains "an unusable process id is ignored" "host 1 " "$HOOK_STDERR
 _assert_not_contains "an unusable process id is never evaluated" "; x" "$HOOK_STDERR"
 _assert_contains "without one, a guard names its own parent" "child unset" "$HOOK_STDERR"
 
+echo ""
+echo "=== a guard needs a payload it can read ==="
+
+rm -rf "$_start_root"
+_install_hook_fixture "$_start_root" "${_start_guards[@]}"
+_start_payload='{"tool_name":"Write","tool_input":{"command":"git reset --hard","file_path":"/x/.env"}}'
+_start_nothing='{"tool_name":"mcp__srv__tool","tool_input":{}}'
+
+# Run fixture guard $1 on this function's input, with settings $2...
+_start_pipe() {
+  local hook="$1"
+  shift
+  env AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=claude HOME="$TEST_TMPDIR/start-home" \
+    TMPDIR="$TEST_TMPDIR" "$@" "$_start_root/bin/$hook" >/dev/null 2>"$TEST_TMPDIR/start-error"
+}
+
+# Assert that the last guard ended with $2 and that its one line says $3.
+_start_refused() {
+  _assert_eq "$1: refused" 2 "$2"
+  _assert_eq "$1: says why in one line" "BLOCKED: $3" "$(cat "$TEST_TMPDIR/start-error")"
+}
+
+_start_unknown="AgentGuard cannot tell what this call does:"
+_start_retry="So it was refused; try again."
+for _start_hook in "${_start_guards[@]}"; do
+  _start_unreadable='jq cannot read its input'
+  [ "$_start_hook" != agent-hook-pre-bash ] || _start_unreadable='not valid JSON'
+  # The registered commands ask for a confirmed answer; earlier ones do not.
+  for _start_confirm in '' 1; do
+    _start_label="$_start_hook${_start_confirm:+, confirming}"
+    for _start_case in empty blank; do
+      _start_text=''
+      [ "$_start_case" = empty ] || _start_text=$' \n'
+      printf '%s' "$_start_text" | _start_pipe "$_start_hook" AGENTGUARD_CONFIRM_ALLOW="$_start_confirm"
+      _start_refused "$_start_label, $_start_case payload" "$?" "$_start_unknown it came without input. $_start_retry"
+    done
+    for _start_text in "${_start_nothing%??}" tool; do
+      printf '%s' "$_start_text" | _start_pipe "$_start_hook" AGENTGUARD_CONFIRM_ALLOW="$_start_confirm"
+      _assert_exit "$_start_label, unreadable payload '$_start_text': refused" 2 "$?"
+      _assert_contains "$_start_label, unreadable payload '$_start_text': says why" \
+        "$_start_unreadable" "$(cat "$TEST_TMPDIR/start-error")"
+    done
+    printf '%s' "$_start_nothing" | _start_pipe "$_start_hook" AGENTGUARD_CONFIRM_ALLOW="$_start_confirm"
+    _assert_exit "$_start_label, payload with nothing to judge: allowed" "${_start_confirm:+1}0" "$?"
+  done
+
+  # The pipe stays open without a byte, or without the rest of the payload,
+  # until the guard has ended.
+  mkfifo "$TEST_TMPDIR/start-silent"
+  exec 7<>"$TEST_TMPDIR/start-silent"
+  _start_pipe "$_start_hook" AGENTGUARD_HOOK_STDIN_TIMEOUT=0.1 <&7
+  _start_refused "$_start_hook, no payload in time" "$?" \
+    "$_start_unknown its input did not arrive in time. $_start_retry"
+  printf '%s' "${_start_payload%???}" >&7
+  _start_pipe "$_start_hook" AGENTGUARD_HOOK_STDIN_DRAIN_TIMEOUT=0.1 AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT=1 <&7
+  _assert_exit "$_start_hook, the rest never comes: refused" 2 "$?"
+  exec 7<&-
+  rm "$TEST_TMPDIR/start-silent"
+done
+
+# A payload that jq cannot take, such as one nested too deeply for jq 1.6, is
+# refused like the edit in it.
+_start_deep=$(printf '[%.0s' {1..300})$(printf ']%.0s' {1..300})
+printf '%s' "${_start_payload%\}},\"a\":$_start_deep}}" | _start_pipe agent-hook-pre-edit
+_assert_exit "agent-hook-pre-edit, deeply nested payload: refused" 2 "$?"
+printf '%s' "$_start_payload" | _start_pipe agent-hook-pre-edit _HOOK_INPUT='{}'
+_assert_exit "agent-hook-pre-edit, inherited payload variable: judged by its input" 2 "$?"
+
+# The guards' own waits, with no setting: a payload may come late or in parts.
+for _start_hook in agent-hook-pre-bash agent-hook-pre-edit; do
+  { sleep 1.5 && printf '%s' "$_start_payload"; } | _start_pipe "$_start_hook"
+  _assert_exit "$_start_hook, late payload: judged" 2 "$?"
+  _assert_not_contains "$_start_hook, late payload: refused for its content" \
+    'cannot tell' "$(cat "$TEST_TMPDIR/start-error")"
+  { printf '%s' "${_start_payload%????????}" && sleep 1.5 && printf '%s' "${_start_payload: -8}"; } |
+    _start_pipe "$_start_hook"
+  _assert_exit "$_start_hook, late second half: judged" 2 "$?"
+  _assert_not_contains "$_start_hook, late second half: refused for its content" \
+    'cannot tell' "$(cat "$TEST_TMPDIR/start-error")"
+done
+
+# Bash 3.2 cannot tell a pause from the end of the input by itself.
+# shellcheck disable=SC2016 # That Bash expands it.
+if [ "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" = 3 ] && [ -x /usr/bin/jq ]; then
+  { printf '%s' "${_start_payload%????????}" && sleep 1.5 && printf '%s' "${_start_payload: -8}"; } |
+    _start_pipe agent-hook-pre-edit PATH=/usr/bin:/bin
+  _assert_exit "Bash 3.2, late second half: judged" 2 "$?"
+  _assert_not_contains "Bash 3.2, late second half: refused for its content" \
+    'cannot tell' "$(cat "$TEST_TMPDIR/start-error")"
+fi
+
+# The record says that there was no payload, so such calls can be counted.
+if command -v jq >/dev/null 2>&1; then
+  _start_pipe agent-hook-pre-edit AGENTGUARD_TELEMETRY=1 \
+    AGENTGUARD_TELEMETRY_DIR="$TEST_TMPDIR/start-telemetry" </dev/null
+  # Hooks that cannot refuse lose their work without a word, so they wait too.
+  _start_others=(
+    agent-hook-post-bash agent-hook-post-edit agent-hook-post-mcp agent-hook-telemetry
+    agent-hook-prompt-submit agent-hook-stop agent-hook-session-start agent-hook-session-end
+    agent-hook-compact agent-hook-notification
+  )
+  _install_hook_fixture "$_start_root" "${_start_others[@]}"
+  _start_late() {
+    { sleep 0.8 && printf '{"session_id":"late","tool_name":"late-tool","hook_event_name":"Late"}'; } |
+      _start_pipe "$1" AGENTGUARD_TELEMETRY=1 AGENTGUARD_HIVE_MEMORY_HOOKS=0 AGENTGUARD_SESSION_ID=late \
+        AGENTGUARD_TELEMETRY_DIR="$TEST_TMPDIR/start-late/$1"
+  }
+  for _start_hook in "${_start_others[@]}"; do
+    _start_late "$_start_hook" &
+  done
+  wait
+  for _start_hook in "${_start_others[@]}"; do
+    _assert_eq "$_start_hook, late payload: read" 'late-tool null' \
+      "$(find "$TEST_TMPDIR/start-late/$_start_hook" -name '*.json' -exec jq -r '"\(.tool_name) \(.input_status)"' {} + | sort -u)"
+  done
+
+  # A silent host costs one wait, however often a hook asks for its payload:
+  # it must end before the runtime's timeout for it.
+  mkfifo "$TEST_TMPDIR/start-silent"
+  exec 7<>"$TEST_TMPDIR/start-silent"
+  _start_silent() {
+    local started=$SECONDS
+    _start_pipe "$1" AGENTGUARD_HOOK_STDIN_TIMEOUT=4 AGENTGUARD_HIVE_MEMORY_HOOKS=1 \
+      AGENTGUARD_TELEMETRY=1 AGENTGUARD_TELEMETRY_DIR="$TEST_TMPDIR/start-silent-records" <&7
+    echo "$((SECONDS - started))" >"$TEST_TMPDIR/start-silent-$1"
+  }
+  for _start_hook in "${_start_guards[@]}" "${_start_others[@]}"; do
+    _start_silent "$_start_hook" &
+  done
+  wait
+  exec 7<&-
+  for _start_hook in "${_start_guards[@]}" "${_start_others[@]}"; do
+    _start_took=$(cat "$TEST_TMPDIR/start-silent-$_start_hook")
+    _assert_eq "$_start_hook, silent host: waits once" yes \
+      "$([ "$_start_took" -lt 8 ] && echo yes || echo "$_start_took seconds")"
+  done
+
+  _assert_eq "a refusal without a payload is recorded" 'eof 2' \
+    "$(find "$TEST_TMPDIR/start-telemetry" -name '*pre-edit.json' -exec jq -r '"\(.input_status) \(.exit_status)"' {} +)"
+fi
+
 _test_summary
