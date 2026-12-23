@@ -29,7 +29,6 @@ commands=(
   agent-hook-session-end
   agent-hook-session-end-claude
   agent-hook-session-start
-  agent-hook-session-start-claude
   agent-hook-stop
   agent-hook-telemetry
   agentguard-churn-bypass
