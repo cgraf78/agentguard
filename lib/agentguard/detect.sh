@@ -17,6 +17,10 @@
 # direct `hm` invocation) fails the env check and falls through to the weaker
 # process-tree heuristic below.
 #
+# Pi exports AI_AGENT=pi to its children, and its bash tool adds PI_SESSION_ID.
+# It removes nothing, so a Pi started from another agent's shell still carries
+# that agent's ids: Pi's own marker must be tested before them (_agent_is_pi).
+#
 # Codex has had runtime builds that launch hooks without a Codex-specific env
 # var. Keep a small process-tree fallback so already-running sessions still
 # produce Codex-shaped hook JSON even before regenerated config can inject
@@ -325,10 +329,56 @@ _agent_name_from_process_tree() {
   return 1
 }
 
+# _agent_chain_find matcher: the agents that can run inside Pi, or Pi in them.
+_agent_is_pi_or_rival() {
+  case "$1" in
+    pi | claude | codex | gemini | grok | muse | muse.real | muse-bin-*) return 0 ;;
+  esac
+  return 1
+}
+
+# Succeed when the agent driving this process is Pi. Sets _AGENT_CHAIN_* when
+# it looks at the ancestry, which forks only where that needs `ps`.
+#
+# Pi marks its children with AI_AGENT=pi. The marker is generic, so only that
+# exact value counts, and a process named `pi` is never evidence on its own: the
+# name is too short to belong to one program.
+#
+# The marker alone does not settle it, because an agent started from Pi inherits
+# it: few agents replace it (Claude Code does in its tool shells, but not in its
+# hooks), and several can run without any variable of their own. So the nearest
+# agent process decides. If that is another agent, Pi is still the answer unless
+# the other one shows a variable of its own or a `pi` process further up shows
+# that it runs inside Pi. Pi's process can have another name (`node` on macOS),
+# and then only the marker tells that Pi is there.
+#
+# Known limits: such a renamed Pi, started from an agent whose variables it
+# inherits, reads as that agent. An agent whose own process has an unlisted name
+# (Grok started as `agent`) reads as Pi when it was started from Pi.
+_agent_is_pi() {
+  case "${AGENTGUARD_NAME:-}" in
+    '') ;;
+    pi) return 0 ;;
+    *) return 1 ;;
+  esac
+  [ "${AI_AGENT:-}" = pi ] || return 1
+  [ "${AGENTGUARD_PROCESS_DETECT:-1}" != "0" ] || return 0
+  _agent_process_snapshot || return 0
+  _agent_chain_find _agent_is_pi_or_rival || return 0
+  [ "$_AGENT_CHAIN_NAME" != pi ] || return 0
+  [ -z "${CODEX_THREAD_ID:-}${GROK_SESSION_ID:-}${MUSE_SESSION_ID:-}" ] || return 1
+  [ "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" != codex ] || return 1
+  case "${AGENT:-}" in
+    [Cc][Oo][Dd][Ee][Xx] | [Gg][Rr][Oo][Kk] | [Mm][Uu][Ss][Ee]) return 1 ;;
+  esac
+  ! _agent_chain_find _agent_chain_is pi
+}
+
 # Returns 0 when an AI agent session is detected, 1 otherwise.
 _is_agent_session() {
   [ -n "${AGENTGUARD_NAME:-}" ] ||
     [ -n "${AGENTGUARD_SESSION_ID:-}" ] ||
+    [ "${AI_AGENT:-}" = pi ] ||
     [ -n "${CODEX_THREAD_ID:-}" ] ||
     [ "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" = "codex" ] ||
     [ -n "${GROK_SESSION_ID:-}" ] ||
@@ -367,6 +417,9 @@ _agent_name() {
   local process_name
   if [ -n "${AGENTGUARD_NAME:-}" ]; then
     echo "$AGENTGUARD_NAME"
+  elif _agent_is_pi; then
+    # Before every other runtime: Pi inherits their variables, see above.
+    echo "pi"
   elif [ -n "${CODEX_THREAD_ID:-}" ] || [ "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" = "codex" ]; then
     echo "codex"
   elif [ -n "${GEMINI_PROJECT_DIR:-}" ]; then
@@ -403,7 +456,7 @@ _agent_name() {
 # An optional caller namespace applies only to the generic parent fallback. It
 # lets an adapter retain its own public identity without duplicating this
 # precedence matrix. Native ids and runtime-specific fallbacks deliberately
-# ignore it so relabeling a Codex, Claude, Gemini, or Grok call cannot split
+# ignore it so relabeling a Codex, Claude, Gemini, Grok, or Pi call cannot split
 # one runtime session into unrelated identities. Return 1 without output for
 # an ordinary human shell when the caller supplies no namespace.
 _agent_session_id() {
@@ -438,6 +491,11 @@ _agent_session_id() {
       ;;
     grok)
       printf '%s\n' "${GROK_SESSION_ID:-grok-$PPID}"
+      ;;
+    pi)
+      # Only Pi's bash tool exports the id. A program that an extension starts
+      # has none, or that of an outer Pi.
+      printf '%s\n' "${PI_SESSION_ID:-pi-$PPID}"
       ;;
     *)
       # Compatible runtimes can opt in with AGENTGUARD_NAME even before they

@@ -135,7 +135,7 @@ The three functions deliberately separate detection from policy:
   best runtime session id. Runtimes without a native id use a namespaced
   parent-process fallback. The optional namespace lets a caller label only a
   generic fallback without reimplementing runtime precedence; native ids and
-  Codex, Claude, Gemini, Grok, or Muse fallbacks remain runtime-owned. With neither a
+  Codex, Claude, Gemini, Grok, Muse, or Pi fallbacks remain runtime-owned. With neither a
   detected runtime nor a caller namespace, an ordinary human shell returns
   status 1 without output.
 
@@ -411,6 +411,18 @@ its nearest `gemini` ancestor key or `gemini-$PPID`. Any remaining hook uses
 the pid of its nearest `muse` ancestor when that is the closest agent
 process (covering id-less Muse), and otherwise falls back to `$$` (for
 example id-less Claude or OpenCode).
+
+Pi marks its children with `AI_AGENT=pi`, and its bash tool adds
+`PI_SESSION_ID`, but it also passes on the ids of the agent it was started
+from, and an agent started from Pi inherits the marker. So the marker makes a
+process Pi's unless the nearest agent process is another agent that shows a
+variable of its own or runs below a `pi` process. A process named `pi` without
+the marker is never taken for Pi. A Pi hook uses the JSON `session_id` (an
+unmanaged one only after `AGENTGUARD_SESSION_ID`), then `PI_SESSION_ID`, then
+`pi-$PPID`, and never another agent's id. Known limits: where Pi's process has
+another name (`node` on macOS), a Pi started from Codex, Grok, or Muse can be
+attributed to that agent, and Grok started as `agent` from Pi is attributed to
+Pi.
 
 The state root itself is per-user, never a shared, predictable `/tmp`
 directory: an absolute `$XDG_RUNTIME_DIR/agentguard/hook-state` when available

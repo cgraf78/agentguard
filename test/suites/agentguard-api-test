@@ -30,6 +30,8 @@ _session_probe() {
     -u GEMINI_PROJECT_DIR \
     -u GROK_SESSION_ID \
     -u AGENT \
+    -u AI_AGENT \
+    -u PI_SESSION_ID \
     -u AGENTGUARD_TEST_SESSION_NAMESPACE \
     AGENTGUARD_PROCESS_DETECT=0 \
     "$@" \

@@ -136,6 +136,7 @@ _churn_bypass_has_unsafe_identity() {
     "${MUSE_SESSION_ID:-}" \
     "${CODEX_THREAD_ID:-}" \
     "${GROK_SESSION_ID:-}" \
+    "${PI_SESSION_ID:-}" \
     "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" \
     "${CLAUDE_CODE_SESSION_ID:-}"; do
     [ -n "$id" ] || continue
