@@ -6,10 +6,9 @@
 #
 # Detection relies primarily on environment variables each agent runtime exports
 # into child processes. The check order matters: Codex can coexist with
-# Claude-compatible vars, Gemini sets CLAUDE_PROJECT_DIR (but not the
-# session ID), and Grok injects CLAUDE_PROJECT_DIR on hook processes as a
-# compatibility alias for GROK_WORKSPACE_ROOT, so the most-specific check must
-# come first.
+# Claude-compatible vars, and Grok injects CLAUDE_PROJECT_DIR on hook processes
+# as a compatibility alias for GROK_WORKSPACE_ROOT, so the most-specific check
+# must come first.
 #
 # Claude Code exports CLAUDE_CODE_SESSION_ID into every tool subprocess, but
 # only the hook runtime sees the CLAUDE_CODE_CURRENT_SESSION_ID variant. We must
@@ -330,6 +329,7 @@ _agent_name_from_process_tree() {
 }
 
 # _agent_chain_find matcher: the agents that can run inside Pi, or Pi in them.
+# The Gemini CLI has no other support here, but one started from Pi is not Pi.
 _agent_is_pi_or_rival() {
   case "$1" in
     pi | claude | codex | gemini | grok | muse | muse.real | muse-bin-*) return 0 ;;
@@ -384,7 +384,6 @@ _is_agent_session() {
     [ -n "${GROK_SESSION_ID:-}" ] ||
     [ -n "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" ] ||
     [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] ||
-    [ -n "${GEMINI_PROJECT_DIR:-}" ] ||
     _agent_name_from_generic_env >/dev/null 2>&1 ||
     [ -n "$(_agent_name_from_process_tree)" ]
 }
@@ -403,7 +402,6 @@ _agent_name_from_generic_env() {
   case "${AGENT:-}" in
     [Cc][Ll][Aa][Uu][Dd][Ee]) echo "claude" ;;
     [Cc][Oo][Dd][Ee][Xx]) echo "codex" ;;
-    [Gg][Ee][Mm][Ii][Nn][Ii]) echo "gemini" ;;
     [Gg][Rr][Oo][Kk]) echo "grok" ;;
     [Mm][Uu][Ss][Ee]) echo "muse" ;;
     *) return 1 ;;
@@ -422,8 +420,6 @@ _agent_name() {
     echo "pi"
   elif [ -n "${CODEX_THREAD_ID:-}" ] || [ "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" = "codex" ]; then
     echo "codex"
-  elif [ -n "${GEMINI_PROJECT_DIR:-}" ]; then
-    echo "gemini"
   elif [ -n "${GROK_SESSION_ID:-}" ]; then
     # Grok hook subprocesses also export CLAUDE_PROJECT_DIR as an alias for
     # GROK_WORKSPACE_ROOT. Identify Grok by its own session id before Claude
@@ -456,7 +452,7 @@ _agent_name() {
 # An optional caller namespace applies only to the generic parent fallback. It
 # lets an adapter retain its own public identity without duplicating this
 # precedence matrix. Native ids and runtime-specific fallbacks deliberately
-# ignore it so relabeling a Codex, Claude, Gemini, Grok, or Pi call cannot split
+# ignore it so relabeling a Codex, Claude, Grok, or Pi call cannot split
 # one runtime session into unrelated identities. Return 1 without output for
 # an ordinary human shell when the caller supplies no namespace.
 _agent_session_id() {
@@ -482,12 +478,6 @@ _agent_session_id() {
     claude)
       printf '%s\n' \
         "${CLAUDE_CODE_CURRENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-claude-$PPID}}"
-      ;;
-    gemini)
-      # Gemini does not currently expose a durable session id to ordinary
-      # subprocesses. Its parent CLI remains stable for the direct-call
-      # lifetime, matching AgentGuard's hook fallback.
-      printf 'gemini-%s\n' "$PPID"
       ;;
     grok)
       printf '%s\n' "${GROK_SESSION_ID:-grok-$PPID}"

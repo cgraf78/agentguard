@@ -90,7 +90,6 @@ _ref_ancestor() {
         if (name == "muse.real" || name == "muse" || name ~ /^muse-bin-/) { print pid; exit 0 }
         if (name == "codex") { print "codex-" pid; exit 0 }
         if (name == "grok") { print "grok-" pid; exit 0 }
-        if (name == "gemini") { print "gemini-" pid; exit 0 }
         if (!(pid in parent)) exit 1
         next_pid = parent[pid]
         if (next_pid == pid) exit 1
@@ -271,7 +270,7 @@ _case() {
   # fast instead of hanging the suite.
   _probe() {
     _with_timeout 60 env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
-      -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+      -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
       -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT \
       AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
       XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
@@ -354,8 +353,8 @@ _case "muse.real" "$A" 1 muse.real 1 0 init
 _assert_eq "muse.real: bare pid key" "0:$A" "$(_field ancestor)"
 _case "versioned muse" "$A" 1 muse-bin-1.4.3- 1 0 init
 _assert_eq "versioned muse: bare pid key" "0:$A" "$(_field ancestor)"
-_case "gemini" "$A" "$B" node "$B" 1 gemini 1 0 init
-_assert_eq "gemini: namespaced key" "0:gemini-$B" "$(_field ancestor)"
+_case "wrapped codex" "$A" "$B" node "$B" 1 codex 1 0 init
+_assert_eq "wrapped codex: namespaced key" "0:codex-$B" "$(_field ancestor)"
 _case "grok" "$A" 1 grok 1 0 init
 _assert_eq "grok: namespaced key" "0:grok-$A" "$(_field ancestor)"
 _assert_eq "grok: tree name" "0:grok" "$(_field tree)"
@@ -474,7 +473,7 @@ printf '1 (init) S 0 1 1 0 -1\n' >"$_broken_root/1/stat"
 : >"$_broken_root.calls"
 _broken=$(
   env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
-    -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+    -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
     -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT \
     AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
     XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
@@ -504,7 +503,7 @@ printf '1 (init) S 0 1 1 0 -1\n' >"$_deep_root/1/stat"
 CASE_REPORT=$(
   _with_timeout 60 env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID \
     -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE -u CLAUDE_CODE_CURRENT_SESSION_ID \
-    -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR -u GROK_SESSION_ID \
+    -u CLAUDE_CODE_SESSION_ID -u GROK_SESSION_ID \
     -u MUSE_SESSION_ID -u AGENT AGENTGUARD_NAME=codex AGENTGUARD_PROCESS_DETECT=1 \
     XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
     PATH="$_mock_ps_dir:$PATH" MOCK_PS_CALLS="$_deep_root.calls" \
@@ -570,7 +569,7 @@ if [ -n "$_live_ok" ]; then
   chmod +x "$RENAME"
   _live=$(
     env -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
-      -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u GEMINI_PROJECT_DIR \
+      -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
       -u GROK_SESSION_ID -u MUSE_SESSION_ID -u AGENT -u AGENTGUARD_NAME \
       AGENTGUARD_PROCESS_DETECT=1 XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
       HELPERS="$HELPERS" NEW_REPORT="$NEW_REPORT" REF_LIB="$REF_LIB" \

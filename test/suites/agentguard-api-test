@@ -27,7 +27,6 @@ _session_probe() {
     -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE \
     -u CLAUDE_CODE_CURRENT_SESSION_ID \
     -u CLAUDE_CODE_SESSION_ID \
-    -u GEMINI_PROJECT_DIR \
     -u GROK_SESSION_ID \
     -u AGENT \
     -u AI_AGENT \
@@ -65,8 +64,7 @@ _probe_field() {
 probe=$(_session_probe \
   AGENTGUARD_SESSION_ID=neutral-session \
   CODEX_THREAD_ID=codex-session \
-  CLAUDE_CODE_CURRENT_SESSION_ID=claude-session \
-  GEMINI_PROJECT_DIR=/tmp/project)
+  CLAUDE_CODE_CURRENT_SESSION_ID=claude-session)
 _assert_eq "session id: neutral override wins" \
   "neutral-session" "$(_probe_field "$probe" session)"
 
@@ -89,11 +87,6 @@ probe=$(_session_probe CLAUDE_CODE_SESSION_ID=claude-fallback)
 _assert_eq "session id: Claude accepts its subprocess id" \
   "claude-fallback" "$(_probe_field "$probe" session)"
 
-probe=$(_session_probe GEMINI_PROJECT_DIR=/tmp/project)
-probe_ppid=$(_probe_field "$probe" ppid)
-_assert_eq "session id: Gemini uses its stable parent" \
-  "gemini-$probe_ppid" "$(_probe_field "$probe" session)"
-
 probe=$(_session_probe GROK_SESSION_ID=grok-session)
 _assert_eq "session id: Grok uses its session id" \
   "grok-session" "$(_probe_field "$probe" session)"
@@ -108,13 +101,6 @@ probe=$(_session_probe AGENTGUARD_NAME=grok)
 probe_ppid=$(_probe_field "$probe" ppid)
 _assert_eq "session id: managed Grok without a session uses its stable parent" \
   "grok-$probe_ppid" "$(_probe_field "$probe" session)"
-
-probe=$(_session_probe \
-  GEMINI_PROJECT_DIR=/tmp/project \
-  CLAUDE_CODE_CURRENT_SESSION_ID=claude-current)
-probe_ppid=$(_probe_field "$probe" ppid)
-_assert_eq "session id: Gemini identity wins over inherited Claude context" \
-  "gemini-$probe_ppid" "$(_probe_field "$probe" session)"
 
 probe=$(_session_probe \
   AGENTGUARD_NAME=example-agent \

@@ -114,7 +114,11 @@ _both_ways muse muse-bin-1.4.3- muse-parent AGENT=muse MUSE_SESSION_ID=m1
 # Without any variable of their own, their process still tells.
 _both_ways codex codex codex-parent
 _both_ways grok grok grok-parent
-_both_ways gemini gemini gemini-parent GEMINI_PROJECT_DIR=/tmp/project
+# The Gemini CLI has no name here, but Pi must not claim one that it started.
+_assert_eq "nested: Pi started from the Gemini CLI is Pi" "pi p1" \
+  "$(_identity "pi zsh gemini zsh" AI_AGENT=pi PI_SESSION_ID=p1)"
+_assert_eq "nested: the Gemini CLI started from Pi is not Pi" "unknown none" \
+  "$(_identity "gemini zsh pi zsh" AI_AGENT=pi PI_SESSION_ID=p1)"
 
 # Where the outer Pi has another process name, the variable alone settles it.
 for _case in "codex t1 CODEX_THREAD_ID=t1" "grok g1 GROK_SESSION_ID=g1" "grok grok-parent AGENT=grok" \
@@ -165,8 +169,6 @@ _assert_eq "hook key: an unmanaged hook in Pi uses Pi's session" "pi p1" \
   "$(_hook_key "zsh pi codex" "" AI_AGENT=pi PI_SESSION_ID=p1 CODEX_THREAD_ID=t1 CLAUDE_CODE_SESSION_ID=c1)"
 _assert_eq "hook key: an unmanaged hook in a nested Pi uses its payload" "pi inner" \
   "$(_hook_key "zsh pi zsh pi" '{"session_id":"inner"}' AI_AGENT=pi PI_SESSION_ID=outer)"
-_assert_eq "hook key: an unmanaged Gemini hook under Pi keeps Gemini's process" "gemini g1" \
-  "$(_hook_key "gemini zsh pi" '{"session_id":"g1"}' AI_AGENT=pi PI_SESSION_ID=p1 GEMINI_PROJECT_DIR=/tmp/project)"
 _assert_eq "hook key: an unmanaged Claude hook under Pi keeps Claude's session" "claude c1" \
   "$(_hook_key "zsh claude zsh pi" '{"session_id":"c1"}' AI_AGENT=pi PI_SESSION_ID=p1 CLAUDE_CODE_SESSION_ID=c1)"
 _assert_eq "hook key: without any id it is Pi's process, not the outer Codex" "pi pi-parent" \
@@ -195,7 +197,7 @@ _assert_eq "shell keys: Pi lists only its own session" "p1 " \
     MUSE_SESSION_ID=m1 CODEX_THREAD_ID=t1 CLAUDE_CODE_SESSION_ID=c1)"
 _assert_eq "shell keys: an explicit id comes before Pi's" "x1 p1 " \
   "$(_in_chain "zsh pi" "$_shell_keys" AI_AGENT=pi AGENTGUARD_SESSION_ID=x1 PI_SESSION_ID=p1)"
-for _inner in "codex codex-9100002" "grok grok-9100002" "gemini gemini-9100002" "muse 9100002"; do
+for _inner in "codex codex-9100002" "grok grok-9100002" "muse 9100002"; do
   _assert_eq "shell keys: ${_inner% *} without variables, started from Pi, keeps its own" "${_inner#* } " \
     "$(_in_chain "zsh ${_inner% *} zsh pi" "$_shell_keys" AI_AGENT=pi PI_SESSION_ID=p1)"
 done

@@ -65,24 +65,6 @@ expected = {
         "PermissionRequest": [(None, "agent-hook-notification", None)],
         "UserPromptSubmit": [(None, "agent-hook-prompt-submit", 10)],
     },
-    "gemini": {
-        # Gemini hook timeouts are milliseconds.
-        "SessionStart": [(None, "agent-hook-session-start", 10000)],
-        "SessionEnd": [(None, "agent-hook-session-end", 30000)],
-        "BeforeAgent": [("", "agent-hook-prompt-submit", 10000)],
-        "AfterAgent": [("", "agent-hook-stop", None)],
-        "BeforeTool": [
-            ("run_shell_command", "agent-hook-pre-bash", 600000),
-            ("replace|write_file", "agent-hook-pre-edit", 10000),
-            ("^mcp_", "agent-hook-pre-mcp", 10000),
-        ],
-        "AfterTool": [
-            ("replace|write_file", "agent-hook-post-edit", 60000),
-            ("run_shell_command", "agent-hook-post-bash", 120000),
-            ("^mcp_", "agent-hook-post-mcp", 10000),
-        ],
-        "Notification": [("", "agent-hook-notification", None)],
-    },
     "muse": {
         "PostToolUse": [
             ("Edit|Write|apply_patch", "agent-hook-post-edit", 60),
@@ -135,8 +117,7 @@ expected = {
 TELEMETRY = "agent-hook-telemetry"
 # Events wired only for the recorder, per runtime: every audit-relevant event
 # the runtime exposes beyond the ones its guards already use. Per-call model
-# events (Gemini BeforeModel/AfterModel, Muse PreLLMCall/PostLLMCall) are left
-# out everywhere for volume.
+# events (Muse PreLLMCall/PostLLMCall) are left out everywhere for volume.
 telemetry_only_events = {
     "claude": [
         "PermissionDenied",
@@ -151,7 +132,6 @@ telemetry_only_events = {
         "PostCompact",
         "Interrupt",
     ],
-    "gemini": ["PreCompress"],
     "muse": [
         "PermissionRequest",
         "SubagentStart",
@@ -164,7 +144,7 @@ telemetry_only_events = {
 }
 tool_events = {
     "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest",
-    "PermissionDenied", "BeforeTool", "AfterTool",
+    "PermissionDenied",
 }
 for runtime, events in expected.items():
     for event in telemetry_only_events.get(runtime, []):
@@ -176,12 +156,9 @@ for runtime, events in expected.items():
             matcher = ""
         else:
             matcher = None
-        # Gemini hook timeouts are milliseconds; every other runtime uses
-        # seconds. Both budgets are ten seconds, except that Codex caps
-        # SessionEnd and Interrupt hooks at 3 s.
-        if runtime == "gemini":
-            timeout = 10000
-        elif runtime == "codex" and event in ("SessionEnd", "Interrupt"):
+        # Ten seconds, except that Codex caps SessionEnd and Interrupt hooks
+        # at 3 s.
+        if runtime == "codex" and event in ("SessionEnd", "Interrupt"):
             timeout = 3
         else:
             timeout = 10
@@ -207,7 +184,6 @@ refusal = (
 identity_prefixes = {
     "claude": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=claude AGENTGUARD_SESSION_ID="${CLAUDE_CODE_CURRENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}" ',
     "codex": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=codex AGENTGUARD_SESSION_ID="${CODEX_THREAD_ID:-}" ',
-    "gemini": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=gemini AGENTGUARD_SESSION_ID="gemini-${PPID}" ',
     "muse": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=muse AGENTGUARD_SESSION_ID="${MUSE_SESSION_ID:-$PPID}" ',
     "grok": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="${GROK_SESSION_ID:-}" ',
 }
@@ -215,7 +191,6 @@ identity_prefixes = {
 paths = {
     "claude": assets / "claude" / "hooks.json",
     "codex": assets / "codex" / "hooks.toml",
-    "gemini": assets / "gemini" / "hooks.json",
     "muse": assets / "muse" / "hooks.json",
     "grok": assets / "grok" / "hooks.json",
 }
@@ -278,8 +253,8 @@ for runtime, path in paths.items():
 # not just compare equal to a literal: Claude, Codex, and Muse treat a matcher
 # made only of letters, digits, `_`, and `|` as exact tool names (Claude also
 # accepts `,`, `-`, and spaces as exact-list characters on tool events), so a
-# bare `mcp__` prefix silently matched nothing there. Gemini and Grok
-# matchers are unanchored regexes.
+# bare `mcp__` prefix silently matched nothing there. Grok matchers are
+# unanchored regexes.
 exact_grammar = {
     "claude": r"[A-Za-z0-9_|, -]+",
     "codex": r"[A-Za-z0-9_|]+",
@@ -292,7 +267,6 @@ guarded_tools = {
     # through `apply_patch`.
     "codex": {"-mcp": "mcp__github__create_issue", "-bash": "Bash", "-edit": "apply_patch"},
     "muse": {"-mcp": "mcp__github__create_issue", "-bash": "Bash", "-edit": "apply_patch"},
-    "gemini": {"-mcp": "mcp_github_create_issue", "-bash": "run_shell_command", "-edit": "write_file"},
     "grok": {"-mcp": "github__create_issue", "-bash": "run_terminal_command", "-edit": "search_replace"},
 }
 
@@ -317,7 +291,7 @@ for runtime, events in expected.items():
             # And the other way: an MCP guard must not fire for shell, edit,
             # or read tools (it would count their results against a server).
             if executable.endswith("-mcp"):
-                for tool in ("Bash", "Edit", "Write", "Read", "apply_patch", "run_shell_command"):
+                for tool in ("Bash", "Edit", "Write", "Read", "apply_patch"):
                     if selects(runtime, matcher, tool):
                         raise AssertionError(
                             f"{runtime} {event} MCP matcher {matcher!r} selects {tool!r}"
@@ -370,7 +344,7 @@ with tempfile.TemporaryDirectory() as scratch:
     shells = [["/bin/sh"]] + [
         [found] for name in ("bash", "dash", "zsh") if (found := shutil.which(name))
     ]
-    for runtime in ("claude", "codex", "gemini", "muse", "grok"):
+    for runtime in ("claude", "codex", "muse", "grok"):
         source = next((assets / runtime).glob("hooks.*"))
         data = tomllib.loads(source.read_text()) if source.suffix == ".toml" else json.loads(source.read_text())
         commands = sorted({
@@ -411,7 +385,7 @@ path_home=$(_tmpdir)
 mkdir -p "$path_home/.local/bin"
 ln -s "$root/bin/agent-hook-pre-bash" "$path_home/.local/bin/agent-hook-pre-bash"
 if [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] || [ -x /usr/local/bin/jq ] || [ -x /bin/jq ]; then
-  for path_runtime in claude gemini muse grok; do
+  for path_runtime in claude muse grok; do
     path_command=$(jq -r '[.. | .command? | strings | select(contains(" agent-hook-pre-bash "))][0]' \
       "$root/share/agentguard/integrations/$path_runtime/hooks.json")
     printf '%s' '{"session_id":"minimal-path","tool_name":"Bash","tool_input":{"command":"git push --force"}}' |

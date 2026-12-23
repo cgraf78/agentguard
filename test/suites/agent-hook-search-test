@@ -111,8 +111,6 @@ _run_hook_named_agent "codex" "$PRE_SEARCH" '{"tool_name":"Search","tool_input":
 _assert_eq "codex: exit 0" "0" "$HOOK_EXIT"
 _run_hook_named_agent "claude" "$PRE_SEARCH" '{"tool_name":"Search","tool_input":{"pattern":"x"}}'
 _assert_eq "claude: exit 0" "0" "$HOOK_EXIT"
-_run_hook_gemini "$PRE_SEARCH" '{"tool_name":"Search","tool_input":{"pattern":"x"}}'
-_assert_eq "gemini: exit 0" "0" "$HOOK_EXIT"
 _run_hook_grok "$PRE_SEARCH" '{"tool_name":"Search","tool_input":{"pattern":"x"}}'
 _assert_eq "grok: exit 0" "0" "$HOOK_EXIT"
 

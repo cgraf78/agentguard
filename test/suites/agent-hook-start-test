@@ -88,7 +88,7 @@ def check(what, good):
         print(what)
 
 
-for runtime in ("claude", "codex", "gemini", "grok", "muse"):
+for runtime in ("claude", "codex", "grok", "muse"):
     source = next((assets / runtime).glob("hooks.*"))
     load = tomllib.loads if source.suffix == ".toml" else json.loads
     commands = {

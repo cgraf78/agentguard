@@ -12,7 +12,7 @@ ${XDG_STATE_HOME:-~/.local/state}/agentguard/telemetry/
 └── sessions/
     ├── .maintain.due               epoch second the next automatic maintenance pass is due
     ├── .maintain.lock/             present while a maintenance pass runs
-    └── <agent>/                    claude, codex, gemini, grok, muse, opencode, pi, agent
+    └── <agent>/                    claude, codex, grok, muse, opencode, pi, agent
         └── <session-key>/          the runtime's own session id (see below)
             ├── <epoch-us>-<pid>-telemetry.json   full event payload
             ├── <epoch-us>-<pid>-pre-bash.json    guard decision
@@ -38,19 +38,19 @@ one timeline and can be matched to the runtime's own transcript:
 | --- | --- | --- |
 | Claude Code | Session UUID | `~/.claude/projects/<project>/<session-id>.jsonl`; also `payload.transcript_path` |
 | Codex | `session_id` from the payload (the root thread's id; subagent events stay under it) | `payload.transcript_path` (the rollout file) |
-| Gemini CLI | `session_id` from the payload (`GEMINI_SESSION_ID`) | `payload.transcript_path` |
 | Grok | `GROK_SESSION_ID`, which Grok exports to hooks; subagent events stay under the parent session | the runtime's session store |
 | Muse | `MUSE_SESSION_ID` (the top-level chat id), else the payload's `session_id` | the runtime's session store |
 | OpenCode | The plugin's top-level `sessionID`; subagent sessions stay under it with `agent_id` | the runtime's session store |
 | Pi | Pi's session id, which `/new`, `/fork`, and `/clone` change | `~/.pi/agent/sessions/<project>/<time>_<session-id>.jsonl` |
 
-AgentGuard's guard state is keyed per live process instead (Gemini by its CLI
-pid, Grok subagents by a per-child key), which is right for state wiped at
+AgentGuard's guard state is keyed per live process instead (Muse without an id
+by its pid, Grok subagents by a per-child key), which is right for state wiped at
 logout but would merge or split sessions over a 90-day retention window. Where
 the two differ, each record carries the guard key as `state_key`, and a
 launcher id that differs from both (a Codex subagent's thread id) as
 `launcher_key`. A record only falls back to the guard key when the runtime
-supplies no id at all (for example a Gemini hook that received no payload).
+supplies no id at all (for example a Muse hook without
+`MUSE_SESSION_ID` that received no payload).
 Session ids are untrusted input, so characters outside `[A-Za-z0-9._:-]` (and
 a leading dot) become `_` in directory names, which are capped at 128
 characters; the record's `session_id` field keeps the original.
@@ -71,13 +71,13 @@ agentguard-telemetry du                     # disk use per agent, against the si
 ```
 
 (*) `current` collects the session ids visible to the calling shell, the same
-way AgentGuard's tool-shell helpers do (`GEMINI_SESSION_ID` where present,
-then `AGENTGUARD_SESSION_ID`, Muse, Codex, Grok, and Claude ids, then the
+way AgentGuard's tool-shell helpers do (`AGENTGUARD_SESSION_ID`, then Muse,
+Codex, Grok, and Claude ids, then the
 nearest agent process for runtimes that export none; a Pi shell stops after
 `AGENTGUARD_SESSION_ID` and `PI_SESSION_ID`). It picks the most
 recently active session whose key, or whose newest record's `state_key` or
 `launcher_key`, matches any of them. Recency is what keeps a stale directory
-from a recycled pid from winning, and what makes a nested agent (Gemini run
+from a recycled pid from winning, and what makes a nested agent (Codex run
 from Claude) resolve to itself: its hook recorded the very tool call running
 the command. A Grok tool shell that does not see `GROK_SESSION_ID` has no id
 that any record carries; use `latest` or a key from `sessions` there.
@@ -91,7 +91,6 @@ their values and the `payload` stay native to each runtime:
 | --- | --- | --- | --- | --- |
 | Claude Code, Muse | `PreToolUse` / `PostToolUse` | snake_case | `Bash` | `Edit`, `Write`, ... |
 | Codex | `PreToolUse` / `PostToolUse` | snake_case | `Bash` | `apply_patch` (patch in `tool_input.command`) |
-| Gemini CLI | `BeforeTool` / `AfterTool` | snake_case | `run_shell_command` | `replace`, `write_file` |
 | Grok | `pre_tool_use` / `post_tool_use` | camelCase (`toolInput`) | `Bash`, `run_terminal_command` | `Edit`, `Write`, `search_replace` |
 | OpenCode | `PreToolUse` / `PostToolUse` | snake_case (adapter envelope) | `Bash` | `Edit`, `Write`, `MultiEdit` (tools no guard inspects keep OpenCode's native names and arguments) |
 | Pi | `PreToolUse` / `PostToolUse` | snake_case (adapter envelope) | `Bash` | `Edit`, `Write` (other tools keep Pi's names and arguments); a call made by a script has `parent_tool_use_id` |
@@ -154,8 +153,8 @@ Two hook entry points write records, and both share one schema.
   carry that hook's decision: exit status, outcome, block/warning/reminder
   messages, the context it injected into the model, and the command or edit
   files it parsed. They omit the payload because the matching `event` record
-  already holds it; join the two on `tool_use_id`. Gemini tool payloads carry
-  no call id, and lifecycle events have none anywhere; there, use order: both
+  already holds it; join the two on `tool_use_id`. Lifecycle events have no
+  call id; there, use order: both
   records for an event sit next to each other in the timeline, though
   parallel hooks finish in either order.
 
@@ -172,10 +171,10 @@ normal finish path.
 | `ts` | all | RFC 3339 UTC time the hook finished, microsecond precision. |
 | `agent` | all | Runtime identity (`AGENTGUARD_NAME` or detection). |
 | `session_key` | all | The durable session key; the directory name. |
-| `state_key` | all | AgentGuard's guard-state key, only when it differs from `session_key` (Gemini, Grok subagents). |
+| `state_key` | all | AgentGuard's guard-state key, only when it differs from `session_key` (Muse without an id, Grok subagents). |
 | `launcher_key` | all | The launcher-provided id (`AGENTGUARD_SESSION_ID`), only when it differs from both keys (a Codex subagent's own thread id, or the outer session's id a nested `claude -p` inherited). |
 | `session_id` | all | The payload's own session id (a string) when it has one; never a launcher fallback. |
-| `event` | all | The payload's native event name (`PreToolUse`, `BeforeTool`, ...); for a hook that received no payload, AgentGuard's canonical name for that hook. |
+| `event` | all | The payload's native event name (`PreToolUse`, `pre_tool_use`, ...); for a hook that received no payload, AgentGuard's canonical name for that hook. |
 | `hook` | all | Executable that wrote the record. |
 | `tool_name`, `tool_use_id` | all | From the payload when present (`tool_use_id` also reads `toolUseId`, `tool_call_id`, `toolCallId`, `call_id`, and `callId`). |
 | `cwd` | all | Payload `cwd`, else the hook's working directory. |
@@ -376,9 +375,8 @@ always launches the background job, which checks the due file itself, and
 turn ends start nothing.) Every pass that finishes, automatic or manual,
 writes the next due time an hour ahead; a killed pass writes none, so the
 next trigger retries. A due time more than two hours ahead counts as due,
-so a clock stepped back cannot stall maintenance. Gemini ends a turn with
-`AfterAgent`, which does not trigger a pass; its session starts do. No hook
-ever walks the store on its own time. A lock directory,
+so a clock stepped back cannot stall maintenance. No hook ever
+walks the store on its own time. A lock directory,
 `sessions/.maintain.lock`, keeps two passes from running at once; a lock
 whose holder has exited, or that is more than an hour old or dated in the
 future, is taken over. The due file and lock are only used when the root
@@ -428,7 +426,6 @@ nested agent can disable recording for it.
 | --- | --- | --- |
 | Claude Code | All tools; prompts, permission requests/denials, tool failures, subagents, compaction, notifications, stop, stop failures, session start/end | yes |
 | Codex | All tools; prompts, permission requests, subagents, compaction, interrupts, stop, session start/end | yes |
-| Gemini CLI | All tools; agent turns (prompt and response), compression, notifications, session start/end | yes |
 | Grok | All tools; prompts, tool failures, subagents, notifications, stop, session start/end | yes |
 | Muse | All tools; prompts, permission requests, tool failures, subagents, compaction, notifications, interrupts, stop, stop failures, session start/end | yes |
 | OpenCode | All tools; prompts, permission requests, tool failures, subagents, compaction, interrupts, turn failures (`StopFailure`), stop, session start/end | yes |
@@ -440,9 +437,8 @@ requests, subagents, compaction, notifications, stop and stop failures,
 interrupts, and session start/end. Events outside that set are not wired:
 
 - Per-model-call events, which fire on every request or streamed chunk and
-  carry the full conversation each time: Gemini `BeforeModel`, `AfterModel`,
-  and `BeforeToolSelection`; Muse `PreLLMCall` and `PostLLMCall`. Use the
-  runtime's own transcript for model traffic.
+  carry the full conversation each time: Muse `PreLLMCall` and `PostLLMCall`.
+  Use the runtime's own transcript for model traffic.
 - Events with no equivalent elsewhere, or that describe configuration rather
   than agent actions: Claude `Setup`, `UserPromptExpansion`, `PostToolBatch`,
   `MessageDisplay`, `Elicitation`, `ElicitationResult` (an answered

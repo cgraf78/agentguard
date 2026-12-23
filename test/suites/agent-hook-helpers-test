@@ -1014,34 +1014,10 @@ _assert_eq "state_dir: ~/.local/state fallback" "0" "$?"
 ) | _stdin_contains PASS
 _assert_eq "state_dir: uid-scoped tmp last resort" "0" "$?"
 
-# _HOOK_STATE_DIR uses gemini-$PPID when GEMINI_PROJECT_DIR is set
-# shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
-(
-  unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
-  GEMINI_PROJECT_DIR="/tmp/project"
-  XDG_RUNTIME_DIR="$TEST_TMPDIR/gemtest"
-  source "$HELPERS"
-  [[ "$_HOOK_STATE_DIR" == "$TEST_TMPDIR/gemtest/agentguard/hook-state/gemini-"* ]] && echo "PASS" || echo "FAIL: $_HOOK_STATE_DIR"
-) | _stdin_contains PASS
-_assert_eq "state_dir: gemini uses PPID-based key" "0" "$?"
-
-# Claude session ID wins over Gemini for state dir.
-# shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
-(
-  unset CODEX_THREAD_ID 2>/dev/null
-  CLAUDE_CODE_CURRENT_SESSION_ID="test123"
-  XDG_RUNTIME_DIR="$TEST_TMPDIR/test"
-  GEMINI_PROJECT_DIR="/tmp/project"
-  source "$HELPERS"
-  [ "$_HOOK_STATE_DIR" = "$TEST_TMPDIR/test/agentguard/hook-state/test123" ] && echo "PASS" || echo "FAIL: $_HOOK_STATE_DIR"
-) | _stdin_contains PASS
-_assert_eq "state_dir: claude session ID wins over gemini" "0" "$?"
-
 # _HOOK_STATE_DIR can be refreshed from hook JSON session_id when no agent env
 # vars provide a stable session key.
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   XDG_RUNTIME_DIR="$TEST_TMPDIR/json-session-test"
   source "$HELPERS"
   _HOOK_INPUT='{"session_id":"json-session-123"}'
@@ -1051,7 +1027,7 @@ _assert_eq "state_dir: claude session ID wins over gemini" "0" "$?"
 _assert_eq "state_dir: refresh uses input session_id" "0" "$?"
 
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR GROK_SESSION_ID 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GROK_SESSION_ID 2>/dev/null
   XDG_RUNTIME_DIR="$TEST_TMPDIR/json-sessionid-test"
   source "$HELPERS"
   _HOOK_INPUT='{"sessionId":"json-sessionid-123"}'
@@ -1157,7 +1133,7 @@ _assert_eq "state_dir: unnamed runtime: claude env wins over input session_id" "
 # session IDs.
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   XDG_RUNTIME_DIR="$TEST_TMPDIR/parse-session-test"
   source "$HELPERS"
   _HOOK_INPUT='{"session_id":"parse-session-123","tool_input":{"command":"echo ok"}}'
@@ -1172,7 +1148,7 @@ _assert_eq "state_dir: parse_command refreshes input session_id" "0" "$?"
 # without changing the session identity.
 # shellcheck disable=SC2034 # XDG_RUNTIME_DIR is consumed by the sourced helper.
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   XDG_RUNTIME_DIR="$TEST_TMPDIR/cached-input-session-test"
   source "$HELPERS"
   eval "$(declare -f _hook_refresh_state_dir | sed '1s/_hook_refresh_state_dir/_original_hook_refresh_state_dir/')"
@@ -1197,7 +1173,7 @@ _assert_eq "state_dir: cached input refreshes session identity once" "0" "$?"
 
 # Codex API exec_command payloads use tool_input.cmd instead of command.
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   source "$HELPERS"
   _HOOK_INPUT='{"tool_input":{"cmd":"echo ok"}}'
   _hook_parse_command 2>/dev/null </dev/null
@@ -1206,7 +1182,7 @@ _assert_eq "state_dir: cached input refreshes session identity once" "0" "$?"
 _assert_eq "parse_command: accepts cmd fallback" "0" "$?"
 
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   source "$HELPERS"
   _HOOK_INPUT="$_apply_patch_json"
   _hook_parse_edit_files 2>/dev/null </dev/null
@@ -1226,7 +1202,7 @@ _apply_patch_object_json=$(jq -n --arg patch \
     "*** End Patch")" \
   '{"tool_input":{"patch":$patch}}')
 (
-  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   source "$HELPERS"
   _HOOK_INPUT="$_apply_patch_object_json"
   _hook_parse_edit_files 2>/dev/null </dev/null
@@ -2750,7 +2726,7 @@ esac
 SCRIPT
 chmod +x "$MOCK_PS_DIR/ps"
 (
-  unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+  unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
   bash -c '
@@ -2786,7 +2762,7 @@ SCRIPT
 chmod +x "$MOCK_PS_SNAPSHOT_DIR/ps"
 snapshot_agent=$(
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT MOCK_PS_SNAPSHOT_CALLS
@@ -2805,7 +2781,7 @@ _assert_eq "agent_name: source plus agent-name share one ps snapshot" "1" \
 : >"$MOCK_PS_SNAPSHOT_CALLS"
 snapshot_agent=$(
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   MOCK_SNAPSHOT_UNRELATED=1
@@ -2859,7 +2835,7 @@ SCRIPT
 chmod +x "$MOCK_PS_INCOMPLETE_DIR/ps"
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
@@ -2874,7 +2850,7 @@ _assert_eq "agent_name: incomplete snapshot uses process fallback" "0" "$?"
 
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   MOCK_SNAPSHOT_MODE=partial-chain
@@ -2921,7 +2897,7 @@ SCRIPT
 chmod +x "$MOCK_PS_ARGS_DIR/ps"
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
@@ -2965,7 +2941,7 @@ SCRIPT
 chmod +x "$MOCK_PS_COMM_DIR/ps"
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR \
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_SESSION_ID 2>/dev/null
   AGENTGUARD_PROCESS_DETECT=1
   export AGENTGUARD_PROCESS_DETECT
@@ -2995,7 +2971,7 @@ _assert_eq "agent_name: claude when no codex override" "0" "$?"
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR AGENTGUARD_SESSION_ID 2>/dev/null
+    CLAUDE_CODE_CURRENT_SESSION_ID AGENTGUARD_SESSION_ID 2>/dev/null
   CLAUDE_CODE_SESSION_ID="sess-xyz"
   AGENTGUARD_PROCESS_DETECT=0
   source "$HELPERS"
@@ -3007,7 +2983,6 @@ _assert_eq "agent_name: claude from CLAUDE_CODE_SESSION_ID alone" "0" "$?"
 # Process detection is disabled so the env signal is what is under test.
 env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID \
   -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE -u CLAUDE_CODE_CURRENT_SESSION_ID \
-  -u GEMINI_PROJECT_DIR \
   AGENTGUARD_PROCESS_DETECT=0 CLAUDE_CODE_SESSION_ID="sess-xyz" \
   bash -c 'source "$1"; _is_agent_session' _ "$HELPERS"
 _assert_exit "is_session: detects Claude via CLAUDE_CODE_SESSION_ID" 0 "$?"
@@ -3024,7 +2999,7 @@ _assert_eq "agent_name: fallback to agent" "0" "$?"
 # set. Launchers should still set AGENTGUARD_NAME when they know the real agent.
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+    CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
   export AGENTGUARD_SESSION_ID="neutral-session"
   source "$HELPERS"
   [ "$(_hook_agent_name)" = "agent" ] && echo "PASS" || echo "FAIL"
@@ -3042,37 +3017,27 @@ _assert_eq "agent_name: neutral session id implies generic agent" "0" "$?"
 ) | _stdin_contains PASS
 _assert_eq "agent_name: non-codex override falls through to claude" "0" "$?"
 
-# _hook_agent_name returns "gemini" when GEMINI_PROJECT_DIR is set
-# shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
-(
-  unset CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
-  GEMINI_PROJECT_DIR="/tmp/project"
-  source "$HELPERS"
-  [ "$(_hook_agent_name)" = "gemini" ] && echo "PASS" || echo "FAIL"
-) | _stdin_contains PASS
-_assert_eq "agent_name: gemini when GEMINI_PROJECT_DIR set" "0" "$?"
-
-# _hook_agent_name prefers codex over gemini when both env vars present
+# _hook_agent_name prefers codex over grok when both env vars present
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
 (
   CODEX_INTERNAL_ORIGINATOR_OVERRIDE="codex"
   unset CODEX_THREAD_ID 2>/dev/null
-  GEMINI_PROJECT_DIR="/tmp/project"
+  GROK_SESSION_ID="grok-1"
   source "$HELPERS"
   [ "$(_hook_agent_name)" = "codex" ] && echo "PASS" || echo "FAIL"
 ) | _stdin_contains PASS
-_assert_eq "agent_name: codex wins over gemini" "0" "$?"
+_assert_eq "agent_name: codex wins over grok" "0" "$?"
 
-# _hook_agent_name prefers gemini over claude when both env vars present
+# _hook_agent_name prefers grok over claude when both env vars present
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
 (
   unset CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID 2>/dev/null
-  GEMINI_PROJECT_DIR="/tmp/project"
+  GROK_SESSION_ID="grok-1"
   CLAUDE_CODE_CURRENT_SESSION_ID="test123"
   source "$HELPERS"
-  [ "$(_hook_agent_name)" = "gemini" ] && echo "PASS" || echo "FAIL"
+  [ "$(_hook_agent_name)" = "grok" ] && echo "PASS" || echo "FAIL"
 ) | _stdin_contains PASS
-_assert_eq "agent_name: gemini wins over claude" "0" "$?"
+_assert_eq "agent_name: grok wins over claude" "0" "$?"
 
 # _hook_agent_name returns AGENTGUARD_NAME before built-in agent env detection.
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
@@ -3080,23 +3045,23 @@ _assert_eq "agent_name: gemini wins over claude" "0" "$?"
   AGENTGUARD_NAME="example-agent"
   CODEX_THREAD_ID="thread123"
   CODEX_INTERNAL_ORIGINATOR_OVERRIDE="codex"
-  GEMINI_PROJECT_DIR="/tmp/project"
+  GROK_SESSION_ID="grok-1"
   CLAUDE_CODE_CURRENT_SESSION_ID="test123"
   source "$HELPERS"
   [ "$(_hook_agent_name)" = "example-agent" ] && echo "PASS" || echo "FAIL"
 ) | _stdin_contains PASS
 _assert_eq "agent_name: AGENTGUARD_NAME wins" "0" "$?"
 
-# _hook_agent_name treats empty GEMINI_PROJECT_DIR as unset
+# _hook_agent_name treats empty GROK_SESSION_ID as unset
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
 (
   unset CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID 2>/dev/null
-  GEMINI_PROJECT_DIR=""
+  GROK_SESSION_ID=""
   CLAUDE_CODE_CURRENT_SESSION_ID="test123"
   source "$HELPERS"
   [ "$(_hook_agent_name)" = "claude" ] && echo "PASS" || echo "FAIL"
 ) | _stdin_contains PASS
-_assert_eq "agent_name: empty GEMINI_PROJECT_DIR falls through to claude" "0" "$?"
+_assert_eq "agent_name: empty GROK_SESSION_ID falls through to claude" "0" "$?"
 
 # _hook_source_agent sources a -codex file when Codex is detected
 MOCK_AGENT_DIR=$(_tmpdir)
@@ -3128,21 +3093,6 @@ SCRIPT
 ) | _stdin_contains PASS
 _assert_eq "source_agent: sources -claude file when claude detected" "0" "$?"
 
-# _hook_source_agent sources a -gemini file when Gemini is detected
-cat >"$MOCK_AGENT_DIR/hook-gemini" <<'SCRIPT'
-_AGENT_EXTENSION_SOURCED="gemini"
-SCRIPT
-# shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
-(
-  unset CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID CLAUDE_CODE_CURRENT_SESSION_ID 2>/dev/null
-  GEMINI_PROJECT_DIR="/tmp/project"
-  source "$HELPERS"
-  _HOOK_SELF="$MOCK_AGENT_DIR/hook"
-  _hook_source_agent
-  [ "${_AGENT_EXTENSION_SOURCED:-}" = "gemini" ] && echo "PASS" || echo "FAIL"
-) | _stdin_contains PASS
-_assert_eq "source_agent: sources -gemini file when gemini detected" "0" "$?"
-
 # _hook_source_agent sources the file of an agent found by its variable alone
 cat >"$MOCK_AGENT_DIR/hook-grok" <<'SCRIPT'
 _AGENT_EXTENSION_SOURCED="grok"
@@ -3150,7 +3100,7 @@ SCRIPT
 # shellcheck disable=SC2034  # env vars consumed by sourced helpers, not direct use
 (
   unset AGENTGUARD_NAME CODEX_INTERNAL_ORIGINATOR_OVERRIDE CODEX_THREAD_ID \
-    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID GEMINI_PROJECT_DIR 2>/dev/null
+    CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID 2>/dev/null
   GROK_SESSION_ID="grok-1"
   source "$HELPERS"
   _HOOK_SELF="$MOCK_AGENT_DIR/hook"
@@ -3182,9 +3132,9 @@ ctx_json=$(
 echo "$ctx_json" | jq -e '.context == "hello world"' >/dev/null 2>&1
 _assert_eq "hook_finish: emits context JSON" "0" "$?"
 
-# _hook_finish also emits Gemini-compatible additionalContext
+# _hook_finish also emits additionalContext, which the OpenCode adapter reads
 echo "$ctx_json" | jq -e '.hookSpecificOutput.additionalContext == "hello world"' >/dev/null 2>&1
-_assert_eq "hook_finish: emits Gemini additionalContext" "0" "$?"
+_assert_eq "hook_finish: emits additionalContext" "0" "$?"
 
 # _hook_finish emits strict Codex UserPromptSubmit JSON when running under Codex
 codex_ctx_json=$(
@@ -3501,7 +3451,7 @@ blocked_ctx_exit=$?
 echo "$blocked_ctx_json" | jq -e '.context == "some context"' >/dev/null 2>&1
 _assert_eq "hook_finish: emits context when blocked" "0" "$?"
 echo "$blocked_ctx_json" | jq -e '.hookSpecificOutput.additionalContext == "some context"' >/dev/null 2>&1
-_assert_eq "hook_finish: blocked context includes Gemini format" "0" "$?"
+_assert_eq "hook_finish: blocked context includes additionalContext" "0" "$?"
 _assert_eq "hook_finish: exits 2 when blocked with context" "2" "$blocked_ctx_exit"
 
 # Blocked Codex hooks must stay visible even though successful context-injection
@@ -3532,7 +3482,7 @@ multiline_json=$(
 echo "$multiline_json" | jq -e '.context | test("line one\nline two")' >/dev/null 2>&1
 _assert_eq "hook_finish: multi-line context preserved" "0" "$?"
 echo "$multiline_json" | jq -e '.hookSpecificOutput.additionalContext | test("line one\nline two")' >/dev/null 2>&1
-_assert_eq "hook_finish: multi-line Gemini additionalContext preserved" "0" "$?"
+_assert_eq "hook_finish: multi-line additionalContext preserved" "0" "$?"
 
 # _hook_finish exits 2 when blocked
 (
@@ -3721,7 +3671,7 @@ _assert_eq "agent name: stored equals printed" "claude=claude" \
 _assert_eq "agent name: unknown maps to agent" "agent=agent" \
   "$(_fixed_case '
     unset AGENTGUARD_NAME AGENT AGENTGUARD_SESSION_ID CODEX_THREAD_ID \
-      CODEX_INTERNAL_ORIGINATOR_OVERRIDE GROK_SESSION_ID GEMINI_PROJECT_DIR \
+      CODEX_INTERNAL_ORIGINATOR_OVERRIDE GROK_SESSION_ID \
       CLAUDE_CODE_CURRENT_SESSION_ID CLAUDE_CODE_SESSION_ID
     _hook_agent_name a; printf "%s=%s" "$a" "$(_hook_agent_name)"' '')"
 _assert_eq "agent name: values that would join to the same key stay distinct" "a| a" \

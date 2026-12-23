@@ -84,7 +84,6 @@ program	test/suites/agent-hook-cmdline-test
 program	test/suites/agent-hook-edit-test
 program	test/suites/agent-hook-fail-closed-test
 program	test/suites/agent-hook-fuzz-test
-program	test/suites/agent-hook-gemini-test
 program	test/suites/agent-hook-grok-test
 program	test/suites/agent-hook-helpers-test
 program	test/suites/agent-hook-hm-delivery-test

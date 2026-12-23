@@ -57,23 +57,19 @@ _hook_parse_mcp
 #   - a failure event (Claude/Muse PostToolUseFailure, Grok
 #     post_tool_use_failure) is itself the signal;
 #   - a top-level flag (OpenCode adapter, Grok `isError`);
-#   - the MCP CallToolResult's own `isError` in tool_response (Codex);
-#   - Gemini's ToolResult `error` object in tool_response. Only Gemini's
-#     response shape is AgentGuard-owned there; elsewhere tool_response is the
-#     server's arbitrary JSON, so an `error` key in it is not a signal.
+#   - the MCP CallToolResult's own `isError` in tool_response (Codex). The rest
+#     of tool_response is the server's arbitrary JSON, so an `error` key in it
+#     is not a signal.
 # A user interrupt (Claude `is_interrupt`) says nothing about the server, so
 # it neither counts nor resets. Output is `interrupt`, `true`, or `false`; a
 # jq failure leaves the counter untouched rather than resetting it.
-agent="${AGENTGUARD_NAME:-}"
-[ -n "$agent" ] || _hook_agent_name agent
-if verdict=$(printf '%s' "$_HOOK_INPUT" | jq -r --arg agent "$agent" '
+if verdict=$(printf '%s' "$_HOOK_INPUT" | jq -r '
   def flag: . == true or . == "true";
   (.tool_response // .toolResponse) as $r
   | if (.is_interrupt // .isInterrupt) == true then "interrupt"
     elif ((.hook_event_name // .hookEventName // "") | tostring | test("^(PostToolUseFailure|post_tool_use_failure)$"))
       or ((.tool_result_is_error // .isError) | flag)
-      or (($r | type) == "object" and (($r.isError | flag)
-        or ($agent == "gemini" and (($r.error | type) == "object" or (($r.error | type) == "string" and $r.error != "")))))
+      or (($r | type) == "object" and ($r.isError | flag))
     then "true" else "false" end
 ' 2>/dev/null); then
   case "$verdict" in

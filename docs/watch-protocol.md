@@ -263,7 +263,7 @@ missed one, and the producer's push-race guard covers an early check).
     Code PostToolUse that marks the call neither interrupted nor as a
     non-zero exit read as success (`returnCodeInterpretation`); Claude Code
     sends failed shell commands to PostToolUseFailure, which post-bash does
-    not handle. A host that reports no status (Codex, Gemini, Grok, a Muse
+    not handle. A host that reports no status (Codex, Grok, a Muse
     call cancelled before its envelope) never forgets;
   - a status that is every command's: commands joined only by `&&`, with no
     pipe, `;`, `||`, `&`, newline, parentheses, backquote, or command

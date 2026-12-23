@@ -3,9 +3,9 @@
 ## About
 
 `agentguard` owns shared helpers and PATH-visible `agent-hook-*`
-entry points. Hooks are agent-agnostic (Claude Code, Codex, Gemini
-CLI, Grok, Muse, OpenCode, Pi, or another host that follows the same
-protocol). AgentGuard never mutates an agent's configuration.
+entry points. Hooks are agent-agnostic (Claude Code, Codex, Grok,
+Muse, OpenCode, Pi, or another host that follows the same protocol).
+AgentGuard never mutates an agent's configuration.
 
 ## Layout
 

@@ -80,7 +80,7 @@ fi
 echo ""
 echo "=== memory backends: observation and safety stay enabled ==="
 
-for agent in codex claude gemini grok muse opencode unknown; do
+for agent in codex claude grok muse opencode unknown; do
   _fresh_root
   _RUN_HOOK_ENV=(AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR"
     AGENTGUARD_NAME="$agent" HIVE_MEMORY_HOOK_ACTIVE=1)
@@ -1188,7 +1188,7 @@ _run_hook_as() {
   # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
   local _RUN_HOOK_ENV=(
     -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u GROK_SESSION_ID
-    -u MUSE_SESSION_ID -u GEMINI_SESSION_ID -u GEMINI_PROJECT_DIR
+    -u MUSE_SESSION_ID
     -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID
     AGENTGUARD_PROCESS_DETECT=0
     TMPDIR="$TEST_TMPDIR"
@@ -1324,39 +1324,6 @@ for codex_other_agent in claude muse agent; do
     "more than 2048 words" "$HOOK_STDERR"
 done
 
-# Gemini: the state key is the CLI pid, but records file under the payload's
-# real session id so pid reuse and `/clear` cannot merge sessions.
-_fresh_root
-gemini_tool='{"session_id":"g-sess-1","hook_event_name":"BeforeTool","cwd":"/work","tool_name":"read_file","tool_input":{"absolute_path":"/etc/hosts"}}'
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" "$gemini_tool"
-gemini_dir="$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-1"
-rec=$(_dir_records "$gemini_dir")
-_assert_eq "gemini: keyed by payload session id" "g-sess-1" "$(jq -r .session_key <<<"$rec")"
-_assert_eq "gemini: pid state key kept as a field" "gemini-4242" "$(jq -r .state_key <<<"$rec")"
-_assert_eq "gemini: native event name" "BeforeTool" "$(jq -r .event <<<"$rec")"
-_assert_eq "gemini: tool name" "read_file" "$(jq -r .tool_name <<<"$rec")"
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$PRE_BASH" \
-  '{"session_id":"g-sess-1","hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"ls"}}'
-_assert_eq "gemini: decision record joins the same session" "2" \
-  "$(_dir_records "$gemini_dir" | wc -l | tr -d ' ')"
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  '{"session_id":"g-sess-2","hook_event_name":"SessionStart","source":"clear"}'
-_assert_eq "gemini: /clear in the same process starts a new session" "true" \
-  "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-2" ] && echo true || echo false)"
-_fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" ''
-_assert_eq "gemini: payload-less record falls back to the state key" "true" \
-  "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/gemini-4242" ] && echo true || echo false)"
-_fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242 GEMINI_SESSION_ID=g-env" "$TELEMETRY_HOOK" ''
-_assert_eq "gemini: GEMINI_SESSION_ID keys payload-less records" "true" \
-  "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-env" ] && echo true || echo false)"
-_fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" \
-  '{"session_id":"../escape","hook_event_name":"BeforeTool"}'
-_assert_eq "gemini: unsafe payload id is reduced to one safe component" "_._escape" \
-  "$(_entries "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini")"
-
 # Grok: camelCase envelope with snake_case event values; subagent events file
 # under the parent session (as Claude's do), with the child state key kept.
 _fresh_root
@@ -1378,11 +1345,6 @@ _assert_eq "grok: parent and child share one session directory" "1" \
 # records (and circuit breakers) never see the server.
 PRE_MCP="$BIN_DIR/agent-hook-pre-mcp"
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$PRE_MCP" \
-  '{"session_id":"g-mcp","hook_event_name":"BeforeTool","tool_name":"mcp_github_create_issue","tool_input":{}}'
-_assert_eq "gemini mcp: server parsed from mcp_<server>_<tool>" "github" \
-  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-mcp" | jq -r .mcp_server)"
-_fresh_root
 _run_hook_as claude "AGENTGUARD_SESSION_ID=c-mcp" "$PRE_MCP" \
   '{"session_id":"c-mcp","hook_event_name":"PreToolUse","tool_name":"mcp__github__create_issue","tool_input":{}}'
 _assert_eq "claude mcp: server parsed from mcp__<server>__<tool>" "github" \
@@ -1390,7 +1352,7 @@ _assert_eq "claude mcp: server parsed from mcp__<server>__<tool>" "github" \
 _fresh_root
 _run_hook_as grok "GROK_SESSION_ID=k-mcp AGENTGUARD_SESSION_ID=k-mcp" "$PRE_MCP" \
   '{"sessionId":"k-mcp","hookEventName":"pre_tool_use","toolName":"mcp_x__create_issue","toolInput":{}}'
-_assert_eq "grok mcp: gemini spelling is not special outside gemini" "mcp_x" \
+_assert_eq "grok mcp: a server name may start with mcp_" "mcp_x" \
   "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/grok/k-mcp" | jq -r .mcp_server)"
 
 # Muse and OpenCode: the launcher-provided id is already durable.
@@ -1416,7 +1378,7 @@ _run_cli_as() {
   CLI_EXIT=0
   CLI_OUT=$(env -u XDG_STATE_HOME \
     -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u GROK_SESSION_ID \
-    -u MUSE_SESSION_ID -u GEMINI_SESSION_ID \
+    -u MUSE_SESSION_ID \
     -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_PROCESS_DETECT=0 HOME="$CLI_HOME" "${extra[@]}" \
     "$TELEMETRY_CLI" "$@" 2>"$TEST_TMPDIR/cli.err") || CLI_EXIT=$?
@@ -1424,15 +1386,8 @@ _run_cli_as() {
 }
 
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$TELEMETRY_HOOK" "$gemini_tool"
 _run_hook_as grok "GROK_SESSION_ID=grok-parent AGENTGUARD_SESSION_ID=grok-parent" "$TELEMETRY_HOOK" "$grok_child"
 _run_hook_as codex "" "$TELEMETRY_HOOK" "$codex_pre"
-_run_cli_as "GEMINI_SESSION_ID=g-sess-1" path current
-_assert_eq "current: gemini via GEMINI_SESSION_ID" "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-1" "$CLI_OUT"
-# A Gemini tool shell may only know the pid-based state key (the agent
-# ancestor); records carry it as state_key.
-_run_cli_as "AGENTGUARD_SESSION_ID=gemini-4242" path current
-_assert_eq "current: gemini via its state key" "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-sess-1" "$CLI_OUT"
 _run_cli_as "GROK_SESSION_ID=grok-parent" path current
 _assert_eq "current: grok parent session" "$AGENTGUARD_TELEMETRY_DIR/sessions/grok/grok-parent" "$CLI_OUT"
 _run_cli_as "CODEX_THREAD_ID=thread-B" path current
@@ -1479,14 +1434,8 @@ _assert_eq "session_id: non-string payload id is not a key" "true" \
 _assert_eq "session_id: non-string payload id is not recorded" "null" \
   "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/4242" | jq -r .session_id)"
 
-# Keying follows the detected agent, so a hand-wired Gemini (no identity
-# prefix) inside a Claude session still files under its own session id.
-_fresh_root
-_run_hook_as "" "GEMINI_PROJECT_DIR=$TEST_TMPDIR CLAUDE_CODE_SESSION_ID=claude-outer" "$TELEMETRY_HOOK" \
-  '{"session_id":"g-hand","hook_event_name":"BeforeTool"}'
-_assert_eq "hand-wired gemini: keyed by its own session id" "true" \
-  "$([ -d "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-hand" ] && echo true || echo false)"
-# The same for a hand-wired Grok, whose subagent records join the parent's.
+# Keying follows the detected agent, so a hand-wired Grok (no identity prefix)
+# files its subagent records under the parent session too.
 _fresh_root
 _run_hook_as "" "GROK_SESSION_ID=grok-hand" "$TELEMETRY_HOOK" \
   '{"sessionId":"grok-hand","hookEventName":"pre_tool_use","subagentType":"explore","promptId":"p9"}'
@@ -1592,13 +1541,13 @@ _run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
 _assert_eq "current: state key found behind many newer sessions" \
   "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" "$CLI_OUT"
 
-# Gemini's structured MCP identity wins over splitting the qualified name,
-# which cannot recover a server name containing `_`.
+# The structured MCP identity wins over splitting the qualified name, which
+# takes part of a tool name containing `__` for the server.
 _fresh_root
-_run_hook_as gemini "AGENTGUARD_SESSION_ID=gemini-4242" "$PRE_MCP" \
-  '{"session_id":"g-ctx","hook_event_name":"BeforeTool","tool_name":"mcp_google_drive_list","mcp_context":{"server_name":"google_drive","tool_name":"list"},"tool_input":{}}'
-_assert_eq "gemini mcp: mcp_context server name kept whole" "google_drive" \
-  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/gemini/g-ctx" | jq -r .mcp_server)"
+_run_hook_as pi "AGENTGUARD_SESSION_ID=pi-ctx" "$PRE_MCP" \
+  '{"session_id":"pi-ctx","hook_event_name":"PreToolUse","tool_name":"mcp__drive__list__all","mcp_context":{"server_name":"drive","tool_name":"list__all"},"tool_input":{}}'
+_assert_eq "pi mcp: mcp_context tells server and tool apart" "drive" \
+  "$(_dir_records "$AGENTGUARD_TELEMETRY_DIR/sessions/pi/pi-ctx" | jq -r .mcp_server)"
 # A `/` in a user-controlled server name must not reach the state path. Only a
 # failed call writes there, and five levels up lead out of the state tree.
 _fresh_root
@@ -1700,11 +1649,8 @@ _breaker_case "grok post_tool_use_failure" grok "GROK_SESSION_ID=brk-grok AGENTG
 _breaker_case "codex tool_response.isError" codex "AGENTGUARD_SESSION_ID=brk-codex" \
   '{"session_id":"brk-codex","hook_event_name":"PostToolUse","tool_name":"mcp__down__q","tool_response":{"content":[],"isError":true}}' \
   '{"session_id":"brk-codex","hook_event_name":"PreToolUse","tool_name":"mcp__down__q","tool_input":{}}'
-_breaker_case "gemini tool_response.error" gemini "AGENTGUARD_SESSION_ID=gemini-brk" \
-  '{"session_id":"brk-gemini","hook_event_name":"AfterTool","tool_name":"mcp_down_q","mcp_context":{"server_name":"down","tool_name":"q"},"tool_response":{"error":{"message":"boom"}}}' \
-  '{"session_id":"brk-gemini","hook_event_name":"BeforeTool","tool_name":"mcp_down_q","mcp_context":{"server_name":"down","tool_name":"q"},"tool_input":{}}'
 # A successful response must keep resetting the counter: an `error` key in a
-# server's own result is not a failure outside Gemini.
+# server's own result is not a failure.
 _fresh_root
 for i in 1 2 3; do
   _run_hook_as codex "AGENTGUARD_SESSION_ID=ok-codex" "$POST_MCP_HOOK" \
