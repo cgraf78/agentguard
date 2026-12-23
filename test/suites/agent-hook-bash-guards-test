@@ -76,6 +76,18 @@ _run_hook "$PRE_BASH" '{"tool_input":{"command":"timeout 5 git reset --hard"}}'
 _assert_eq "timeout git reset --hard: blocked" "2" "$HOOK_EXIT"
 _assert_contains "timeout git reset --hard: BLOCKED msg" "BLOCKED" "$HOOK_STDERR"
 
+for _wrapped in 'command -p git reset --hard' 'command -p -- git reset --hard' 'command -- git reset --hard' \
+  'exec -a x git reset --hard' 'exec -c git reset --hard' 'exec -cl -a x git reset --hard' \
+  'true; command -p git reset --hard' 'time -p git reset --hard' 'command -p env A=1 git reset --hard' 'command -p sudo git reset --hard'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+done
+# These look a command up, redirect, or run something else.
+for _wrapped in 'command -v git reset --hard' 'command -V git' 'command -v vim' 'command -pv vim' \
+  'command git status' 'command -p git status' 'time -p git status' 'exec -a git printf reset --hard' 'exec 3>&1' 'exec -a x git status'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: allowed" "0" "$HOOK_EXIT"
+done
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"nohup git reset --hard"}}'
 _assert_eq "nohup git reset --hard: blocked" "2" "$HOOK_EXIT"
 

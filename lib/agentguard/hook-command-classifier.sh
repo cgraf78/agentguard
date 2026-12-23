@@ -1579,6 +1579,10 @@ _agentguard_plain_fragment_command_word() {
       env | sudo | doas | nohup | nice | timeout | xargs)
         return 1
         ;;
+      -*)
+        # An option of `command`, `exec` or `time`; the full walk knows those.
+        return 1
+        ;;
       bash | sh | zsh | fish | eval | wait-until)
         return 1
         ;;
@@ -2293,7 +2297,7 @@ _word_is_command_prefix() {
   local word
   _clean_command_word "$1" word
   case "$word" in
-    "" | "(" | "{" | "!" | if | then | elif | while | until | do | else | coproc | command | builtin | exec | time | noglob)
+    "" | "(" | "{" | "!" | if | then | elif | while | until | do | else | coproc | builtin | noglob)
       return 0
       ;;
   esac
@@ -2497,7 +2501,7 @@ _word_is_execution_wrapper() {
   local word
   _clean_command_word "$1" word
   case "$word" in
-    nohup | */nohup | nice | */nice | timeout | */timeout | xargs | */xargs)
+    command | exec | time | nohup | */nohup | nice | */nice | timeout | */timeout | xargs | */xargs)
       return 0
       ;;
   esac
@@ -2506,6 +2510,7 @@ _word_is_execution_wrapper() {
 
 # Skip the execution wrapper and its own arguments to find the real command.
 # Each wrapper has different option syntax:
+#   command, exec, time — a few options before the command
 #   nohup  — no options, next word IS the command
 #   nice   — optional -n ADJUSTMENT or -N shorthand before the command
 #   timeout — options, then one positional DURATION arg, then the command
@@ -2520,6 +2525,20 @@ _skip_execution_wrapper() {
   ((i++))
 
   case "$wrapper" in
+    command | time)
+      # `command -v` and -V only look the command up, so they are left in place as the
+      # command word and nothing after them counts as executed.
+      while [[ ${words[$i]:-} == -p || ${words[$i]:-} == -- ]]; do ((i++)); done
+      ;;
+    exec)
+      while :; do
+        case "${words[$i]:-}" in
+          -a) i=$((i + 2)) ;;
+          -c | -l | -cl | -lc | -a?* | --) ((i++)) ;;
+          *) break ;;
+        esac
+      done
+      ;;
     nohup)
       # nohup takes no options; the very next word is the command.
       ;;
