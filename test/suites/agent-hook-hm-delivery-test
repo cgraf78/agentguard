@@ -208,6 +208,20 @@ _assert_eq "codex session-start: guidance leaves less room for memory" "1" \
   "$((budget > 0 && budget < 9499))"
 
 _delivery_case
+_run_hook agent-hook-session-start pi s-pi "$(_start_payload s-pi startup)" >/dev/null
+_assert_contains "pi session-start: persistent, without a size limit" \
+  "hook session-start --project /tmp/project --json --delivery persistent --reset|session=s-pi" "$(_log)"
+
+_delivery_case
+_run_hook agent-hook-prompt-submit pi s-pi "$(_prompt_payload s-pi)" >/dev/null
+_assert_contains "pi prompt: persistent, without a size limit" \
+  "--text check the deploy --delivery persistent|session=s-pi" "$(_log)"
+
+_delivery_case
+_run_hook agent-hook-compact pi s-pi '{"session_id":"s-pi","hook_event_name":"PreCompact"}' >/dev/null
+_assert_contains "pi compaction: the delivered memory counts as lost" "hook context-reset" "$(_log)"
+
+_delivery_case
 _run_hook agent-hook-prompt-submit muse s-muse "$(_prompt_payload s-muse)" >/dev/null
 _assert_contains "muse prompt: turn lifetime, exact escaped-stdout budget" \
   "--delivery turn --max-context-bytes 16300 --context-size json" "$(_log)"

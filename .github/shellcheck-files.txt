@@ -110,7 +110,9 @@ program	test/suites/install-test
 program	test/suites/live-copy-test
 program	test/suites/manpage-test
 program	test/suites/opencode-agentguard-test
+program	test/suites/pi-agentguard-test
 program	test/suites/pi-identity-test
+program	test/suites/pi-native-test
 program	test/suites/runner-test
 program	test/suites/timeout-test
 program	test/suites/wait-until-test

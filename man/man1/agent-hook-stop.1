@@ -99,7 +99,8 @@ Safety guards, telemetry, and extensions still run.
 Set to
 .B 1
 by a runtime adapter whose runtime logs this hook's exit status 2 and ends the
-turn anyway (the OpenCode adapter does). A blocked Stop then counts as the end
+turn anyway (the OpenCode adapter does, and the Pi adapter once a turn was
+continued 10 times). A blocked Stop then counts as the end
 of the turn.
 .TP
 .B AGENTGUARD_WATCH

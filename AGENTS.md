@@ -4,7 +4,7 @@
 
 `agentguard` owns shared helpers and PATH-visible `agent-hook-*`
 entry points. Hooks are agent-agnostic (Claude Code, Codex, Gemini
-CLI, Grok, Muse, OpenCode, or another host that follows the same
+CLI, Grok, Muse, OpenCode, Pi, or another host that follows the same
 protocol). AgentGuard never mutates an agent's configuration.
 
 ## Layout
@@ -29,8 +29,9 @@ protocol). AgentGuard never mutates an agent's configuration.
   `support/secure-launcher.sh.template`,
   `support/script-resolver.sh.template`, and
   `support/guard-start.sh.template` into the launchers listed in
-  `support/launcher-bootstrap.manifest`. After template or manifest
-  edits, run `support/sync-hook-bootstrap`; the test runner's `--check`
+  `support/launcher-bootstrap.manifest`, and the JavaScript adapters' hook
+  process code from `integrations/_shared/hook-process.js`. After editing
+  any of these, run `support/sync-hook-bootstrap`; the test runner's `--check`
   rejects stale copies.
 - README is user-facing; contracts live in `docs/telemetry.md` and
   `docs/watch-protocol.md`. Don't add plan or spec scratch under `docs/`.
@@ -63,6 +64,9 @@ protocol). AgentGuard never mutates an agent's configuration.
   --package-lock=false <package>@<version>`, then
   `PATH="$p/node_modules/.bin:$PATH" test/suites/opencode-agentguard-test`.
   Without `node`, that suite prints SKIP locally.
+- CI Pi job, once per version pinned there: `test/suites/pi-agentguard-test`,
+  then `PI_TEST_CLI=/path/to/pi test/suites/pi-native-test`, which prints SKIP
+  without `PI_TEST_CLI`.
 
 ## Test isolation
 
