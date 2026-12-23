@@ -638,6 +638,104 @@ _assert_eq "skip: an unterminated quote after a long run stays open" "0" \
 _assert_eq "skip: a closed quote after a long run is complete" "1" \
   "$(_scan_case '_logical_command_incomplete "$1"; printf "%s" $?' "echo $_long_a \"$_long_a\"")"
 
+# Every character the scanner reads inside a substitution, arithmetic, or a
+# quote in either must still count right after a long run. Each text ends in
+# the state named by its first field: 0 is open, 1 is complete.
+while read -r _want _text; do
+  _text=${_text//LONG/$_long_a}
+  _assert_eq "skip: state after a long run in [${_text//$_long_a/LONG}]" "$_want" \
+    "$(_scan_case '_logical_command_incomplete "$1"; printf "%s" $?' "$_text")"
+done <<'CASES'
+1 echo $(a LONG)
+0 echo $(a LONG(b)
+1 echo $(a LONG(b))
+0 echo $(a LONG$(b)
+0 echo $(a LONG<(b)
+0 echo $(a LONG>(b)
+0 echo $(a LONG\)
+0 echo $(a LONG'b)
+0 echo $(a LONG"b)
+0 echo $(a LONG`b)
+0 echo $(a LONG$'b)
+1 echo $(a LONG$'\'')
+0 echo $(a 'LONG)
+1 echo $(a 'LONG\')
+0 echo $(a "LONG)
+0 echo $(a "LONG\")
+1 echo $(a "LONG'")
+0 echo $(a $'LONG\')
+1 echo $(a $'LONG\'')
+1 echo $((1 + LONG))
+0 echo $((1 + LONG(b))
+1 echo $((1 + LONG(b)))
+0 echo $((1 + LONG\))
+0 echo $((1 + LONG'b))
+0 echo $((1 + LONG"b))
+0 echo $((1 + LONG`b))
+0 echo $((1 + LONG$'b))
+1 echo $((1 + LONG$'\''))
+0 echo $((1 + 'LONG))
+1 echo $((1 + 'LONG\'))
+0 echo $((1 + "LONG\"))
+0 echo $((1 + $'LONG\'))
+CASES
+
+# A commit message in `"$(cat <<'EOF'` is one long substitution. Reading it a
+# character at a time cost 28 ms per line, because several guards each split
+# the command into lines.
+_scan_reads() {
+  # Print how many positions and passes the line scanner needs for text $1.
+  _scan_case '
+    eval "_real_$(declare -f _scan_char_at)"
+    eval "_real_$(declare -f _lc_scan)"
+    reads=0 passes=0
+    _scan_char_at() { reads=$((reads + 1)); _real__scan_char_at "$@"; }
+    _lc_scan() { passes=$((passes + 1)); _real__lc_scan "$@"; }
+    _hook_command_lines "$1" >/dev/null
+    printf "%s %s" "$reads" "$passes"
+  ' "$1"
+}
+_scan_words=$(for _i in {1..40}; do printf 'a line of plain text number %s, with enough words to be typical.\n' "$_i"; done)
+for _open in 'echo $(' 'echo $((' 'echo $("' "echo \$('" "echo \$(\$'" 'echo $(("' "echo \$(('"; do
+  read -r _reads _passes < <(
+    _scan_reads "$_open$_scan_words"
+    echo
+  )
+  # 40 lines of 66 characters: a few reads per line, not one per character.
+  if [ "$_reads" -gt 0 ] && [ "$_reads" -le 400 ]; then
+    _pass "skip: plain text after [$_open] is read in runs"
+  else
+    _fail "skip: plain text after [$_open] took $_reads reads for ${#_scan_words} characters"
+  fi
+  # One pass per line, and a second only where its end could close the command.
+  if [ "$_passes" -gt 0 ] && [ "$_passes" -le 44 ]; then
+    _pass "skip: plain line ends after [$_open] are not scanned twice"
+  else
+    _fail "skip: 40 plain lines after [$_open] took $_passes passes"
+  fi
+done
+
+# The last two characters of a line decide whether the command ends there.
+_line_ends() { _scan_case '_hook_command_lines "$1" | tr "\n\0" "~|"' "$1"; }
+_assert_eq "skip: a substitution closed at a line end ends the command" 'echo $(a~bc)|d|' \
+  "$(_line_ends $'echo $(a\nbc)\nd')"
+_assert_eq "skip: a quote closed at a line end ends the command" 'echo "a~bc"|d|' \
+  "$(_line_ends $'echo "a\nbc"\nd')"
+_assert_eq "skip: a single quote closed at a line end ends the command" "echo 'a~bc'|d|" \
+  "$(_line_ends $'echo \'a\nbc\'\nd')"
+_assert_eq "skip: a plain line outside quotes is a whole command" 'echo abc|d|' \
+  "$(_line_ends $'echo abc\nd')"
+_assert_eq "skip: a backtick closed at a line end ends the command" 'echo `a~bc`|d|' \
+  "$(_line_ends $'echo `a\nbc`\nd')"
+_assert_eq "skip: arithmetic closed at a line end ends the command" 'echo $((1~+2))|d|' \
+  "$(_line_ends $'echo $((1\n+2))\nd')"
+_assert_eq "skip: a close before one plain character ends the command" 'echo $(a~b)c|d|' \
+  "$(_line_ends $'echo $(a\nb)c\nd')"
+_assert_eq "skip: a substitution opened at a line end is counted" 'echo $(a~b $(~c)~d)|e|' \
+  "$(_line_ends $'echo $(a\nb $(\nc)\nd)\ne')"
+_assert_eq "skip: a quote opened at a line end hides the next close" "echo \$(a~b '~c)~d')|e|" \
+  "$(_line_ends $'echo $(a\nb \'\nc)\nd\')\ne')"
+
 echo "=== perf-regression: generator prefilters never hide a payload ==="
 
 # Callers skip a payload generator's process substitution when a cheap text

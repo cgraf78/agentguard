@@ -917,6 +917,7 @@ _lc_scan() {
 
     if [ "$in_arith" -eq 1 ]; then
       if [ -n "$quote" ]; then
+        _scan_skip_quoted_inert "$end" && continue
         if [ "$quote" = "ansi" ]; then
           [ "$ch" = "'" ] && quote=""
         else
@@ -924,6 +925,7 @@ _lc_scan() {
         fi
         continue
       fi
+      _scan_skip_inert "\\\$'\"\`()" "$end" && continue
       case "$ch" in
         "$")
           if [ "$next" = "'" ]; then
@@ -956,6 +958,7 @@ _lc_scan() {
 
     if [ "$in_paren" -eq 1 ]; then
       if [ -n "$quote" ]; then
+        _scan_skip_quoted_inert "$end" && continue
         if [ "$quote" = "ansi" ]; then
           [ "$ch" = "'" ] && quote=""
         else
@@ -963,6 +966,7 @@ _lc_scan() {
         fi
         continue
       fi
+      _scan_skip_inert "\\\$'\"\`<>()" "$end" && continue
       case "$ch" in
         "'" | '"')
           quote="$ch"
@@ -1189,6 +1193,11 @@ _pending_command_complete_incremental() {
   [ "$_pending_bs" -eq 0 ] || return 1
   commit_end=$((${#pending} - 2))
   _lc_scan "$pending" "$commit_end"
+  # Only a quote, a backtick, or `)` closes what is open, and nearly every line
+  # of a long quoted text ends in two other characters.
+  if _lc_open && [[ "${pending:commit_end}" != *[\'\"\`\)]* ]]; then
+    return 1
+  fi
   # The last two characters are scanned on a copy: their lookahead runs off
   # the end of the text, which the next appended line may change.
   s_quote="$_LC_QUOTE" s_outer="$_LC_OUTER" s_escaped="$_LC_ESCAPED"
@@ -5141,6 +5150,8 @@ _assignment_value() {
 
   read -r -a words <<<"$fragment"
   for word in "${words[@]}"; do
+    # Cleaning a word only removes characters, so it cannot add the `=`.
+    [[ "$word" == *=* ]] || continue
     _shell_word_token "$word" word
     if [[ "$word" == "$name="* ]]; then
       value="${word#*=}"
