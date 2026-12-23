@@ -325,6 +325,18 @@ function sweepSession(leaderPid) {
   return false;
 }
 
+// One line of JSON for a hook. Half a surrogate pair is legal in a JavaScript
+// string and in JSON, but jq rejects it, and then a hook knows nothing about the
+// call. Every program that writes such text as UTF-8 writes U+FFFD in its place,
+// so that is what hooks get. JSON.stringify escapes only unpaired halves.
+function serialize(payload) {
+  const text = JSON.stringify(payload).replace(
+    /\\(?:\\|u[dD][89a-fA-F][0-9a-fA-F]{2})/g,
+    (match) => (match === "\\\\" ? match : "\uFFFD"),
+  );
+  return `${text}\n`;
+}
+
 function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
   return new Promise((resolve, reject) => {
     // A timed-out hook may have spawned helpers. A separate POSIX process group
@@ -442,7 +454,7 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
       // before rejecting a protected call whose leader already exited.
       resolve({ code: code ?? 1, signal, stdout, stderr, terminate });
     });
-    child.stdin.end(`${JSON.stringify(payload)}\n`);
+    child.stdin.end(serialize(payload));
   });
 }
 
@@ -1138,7 +1150,7 @@ export const AgentGuardPlugin = async ({
     // the trail must hold what the tool produced, not what the model later saw.
     let body;
     try {
-      body = `${JSON.stringify(asRoot(sessionID, build()))}\n`;
+      body = serialize(asRoot(sessionID, build()));
       // Resolve the recorder's session now, with the payload: the subagent's
       // link is removed when it ends, possibly before this record spawns.
       root = rootOf(sessionID);
