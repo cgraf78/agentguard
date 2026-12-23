@@ -127,6 +127,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The guards refuse every call without Bash 4, and macOS ships 3.2.
+      - name: Install Bash
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install bash
+
       - name: Install pinned Pi
         shell: bash
         run: |- # zizmor: ignore[adhoc-packages]
