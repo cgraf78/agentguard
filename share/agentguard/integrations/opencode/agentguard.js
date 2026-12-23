@@ -557,7 +557,7 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
     // lets us enforce the timeout across the whole tree instead of leaving
     // detached descendants to mutate state after OpenCode has denied the call.
     const grouped = process.platform !== "win32";
-    const child = spawn(command, [], {
+    const options = {
       cwd: directory,
       detached: grouped,
       env: hookEnvironment({
@@ -575,7 +575,16 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
         ...(hook.startsWith("agent-hook-pre-") ? { AGENTGUARD_CONFIRM_ALLOW: "1" } : {}),
       }),
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    };
+    let child;
+    try {
+      child = spawn(command, [], options);
+    } catch (error) {
+      // Some failures arrive as an event and others are thrown, for example
+      // that of an empty file on macOS.
+      reject(new HookStartError(`${hook} launch failed: ${error.message}`));
+      return;
+    }
     let stdout = "";
     let stderr = "";
     let settled = false;

@@ -22,6 +22,7 @@ import collections
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import threading
@@ -92,6 +93,10 @@ environment = {
     "AGENTGUARD_HIVE_MEMORY_HOOKS": "0",
     "AGENTGUARD_TELEMETRY": "0",
 }
+# On Termux, `#!/usr/bin/env` works through a preloaded library only.
+if "LD_PRELOAD" in os.environ:
+    environment["LD_PRELOAD"] = os.environ["LD_PRELOAD"]
+    environment["PATH"] += f":{pathlib.Path(shutil.which('bash')).parent}"
 
 lock = threading.Lock()
 running = {}

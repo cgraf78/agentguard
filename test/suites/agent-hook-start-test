@@ -56,6 +56,7 @@ broken = {
     "exit 1": script(STUB + "exit 1\n"),
     "exit 127 after reading its input": script(STUB + "exit 127\n"),
     # Bash ends these with 0, which must not pass for a guard's permission.
+    # (musl refuses to run an empty file, so there it ends with 126.)
     "empty": script(""),
     "cut short": script("#!/usr/bin/env bash\n# only the first lines\n"),
 }
@@ -113,7 +114,7 @@ for runtime in ("claude", "codex", "gemini", "grok", "muse"):
                           status == 2 and errors.count(GENERIC) == 1)
                 else:
                     check(f"{label}: must not block, got {status}",
-                          status == 0 if what in silent else status not in (0, 2))
+                          status != 2 if what in silent else status not in (0, 2))
                     check(f"{label}: said {errors}", not any(REFUSED in line for line in errors))
         # A verdict passes through unchanged, and the hook learns which process
         # runs it, although the command keeps a shell in between.
