@@ -237,10 +237,14 @@ done
 # accidental unbounded reads even if a host never writes.
 mkfifo "$TEST_TMPDIR/held-input"
 for first_wait in '' 0.05 0; do
+  # A guard refuses then. Its own wait takes seconds; that of pre-edit is the
+  # shorter one.
+  held_guard="$PRE_BASH"
+  [ -n "$first_wait" ] || held_guard="$PRE_EDIT"
   _fresh_root
   AGENTGUARD_HOOK_STDIN_TIMEOUT="$first_wait" AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent \
-    _with_timeout 3 "$PRE_BASH" 0<>"$TEST_TMPDIR/held-input" >/dev/null 2>&1
-  _assert_eq "held input (${first_wait:-default}): guard still exits normally" "0" "$?"
+    _with_timeout 9 "$held_guard" 0<>"$TEST_TMPDIR/held-input" >/dev/null 2>&1
+  _assert_eq "held input (${first_wait:-default}): guard refuses in time" "2" "$?"
   _assert_eq "held input (${first_wait:-default}): first-byte timeout recorded" '["timeout",["input"]]' \
     "$(_records | jq -c '[.input_status, .timeouts]')"
 done

@@ -60,10 +60,14 @@ inherited parent-agent identity.
 
 ## Failure Semantics
 
-Missing hook executables are advisory because OpenCode may load the plugin while
-AgentGuard is still being installed. Once a protected pre-hook is found and
-launched, denial, timeout, malformed successful output, input failure, or launch
-failure rejects the protected tool call. Post-tool and lifecycle hooks cannot
+A protected pre-hook has to reach a verdict. A denial, a missing executable, a
+launch or input failure, a signal, any exit status other than 0 and 2, a
+timeout, and malformed successful output all reject the protected tool call.
+When the guard could not start, the reason says so and how to repair it (see
+"When a guard cannot start" in `../README.md`). OpenCode itself loads no plugin
+when this file is missing, so nothing can refuse a call then; a configuration
+manager should check for it. Every other missing hook is only logged. Post-tool
+and lifecycle hooks cannot
 undo completed work, so their failures are logged without rewriting the tool's
 result. A Stop hook's exit 2 is logged the same way and does not continue the
 turn, so the adapter sets `AGENTGUARD_STOP_BLOCK_ENDS_TURN=1` for the Stop

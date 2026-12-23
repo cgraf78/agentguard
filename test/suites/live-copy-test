@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# live-copy-test — guards run from a complete copy that is switched atomically.
+#
+# Covers support/live-copy, the launchers' choice between the copy and the
+# checkout, and guards that run without a pause while versions switch.
+
+# shellcheck disable=SC1090,SC1091,SC2016 # dynamic helper path; literal shell text.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+_lc_guards=(bash edit mcp search)
+# Guards report physical paths; on macOS the temporary directory is a link.
+_lc_dir="$(CDPATH='' cd -- "$TEST_TMPDIR" && pwd -P)/live"
+
+# Commit everything in repository $1.
+_lc_commit() {
+  git -C "$1" add --all
+  git -C "$1" -c user.name=test -c user.email=test@example.invalid commit -qm "$2"
+}
+
+# Create a private checkout at $1 with the files a guard can load.
+_lc_repo() {
+  mkdir -p "$1"
+  cp -R "$AGENTGUARD_ROOT/bin" "$AGENTGUARD_ROOT/lib" "$AGENTGUARD_ROOT/share" \
+    "$AGENTGUARD_ROOT/support" "$AGENTGUARD_ROOT/man" "$1/"
+  git -C "$1" init -q
+  # Git's own configuration can name hooks; publishing must not run any.
+  git -C "$1" config core.hooksPath "$1/../hooks"
+  git -C "$1" config core.fsmonitor "$1/../hooks/post-checkout"
+  _lc_commit "$1" one
+}
+
+# Replace the policy of every guard in repository $1 with one that says $2.
+_lc_mark() {
+  local guard
+  for guard in "${_lc_guards[@]}"; do
+    printf 'echo "policy %s from ${_HOOK_BIN_DIR%%/bin} as $_HOOK_SELF" >&2\nexit 0\n' "$2" \
+      >"$1/lib/agentguard/guard-$guard.sh"
+  done
+}
+
+_lc_status() { "$1/support/live-copy" status | cut -d' ' -f1; }
+
+# The one copy in use, and how many files and directories lie beside it.
+_lc_current() { cat "$1/.git/agentguard-live/current"; }
+_lc_entries() { find "$1/.git/agentguard-live" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' '; }
+
+mkdir -p "$_lc_dir/hooks" "$_lc_dir/public"
+printf '#!/bin/sh\necho ran >>"%s"\n' "$_lc_dir/git-hook-ran" \
+  >"$_lc_dir/hooks/post-checkout"
+chmod +x "$_lc_dir/hooks/post-checkout"
+cp "$_lc_dir/hooks/post-checkout" "$_lc_dir/hooks/post-index-change"
+_lc="$_lc_dir/checkout"
+_lc_repo "$_lc"
+_lc_mark "$_lc" one
+_lc_commit "$_lc" marked
+_lc_public="$_lc_dir/public"
+for _lc_guard in "${_lc_guards[@]}"; do
+  ln -s "$_lc/bin/agent-hook-pre-$_lc_guard" "$_lc_public/"
+done
+
+echo ""
+echo "=== which code a guard runs ==="
+
+_assert_eq "no copy: status" missing "$(_lc_status "$_lc")"
+_assert_eq "no copy: the checkout runs" "policy one from $_lc as $_lc_public/agent-hook-pre-bash" \
+  "$("$_lc_public/agent-hook-pre-bash" </dev/null 2>&1)"
+
+"$_lc/support/live-copy" publish >/dev/null
+_assert_exit "publish succeeds" 0 "$?"
+_assert_eq "published: status" current "$(_lc_status "$_lc")"
+_lc_first=$(_lc_current "$_lc")
+# The checkout moves on; until the next publish, guards must not notice.
+_lc_mark "$_lc" two
+rm "$_lc/lib/agentguard/hook-helpers.sh"
+for _lc_guard in "${_lc_guards[@]}"; do
+  _assert_eq "published: pre-$_lc_guard runs the copy under its public name" \
+    "policy one from $_lc/.git/agentguard-live/$_lc_first as $_lc_public/agent-hook-pre-$_lc_guard" \
+    "$(AGENTGUARD_HOOK_SELF=/elsewhere/x "$_lc_public/agent-hook-pre-$_lc_guard" </dev/null 2>&1)"
+done
+git -C "$_lc" checkout -q -- lib/agentguard/hook-helpers.sh
+
+git -C "$_lc" worktree add -q "$_lc_dir/linked" 2>/dev/null
+_assert_eq "linked worktree: runs its own code" \
+  "policy one from $_lc_dir/linked as $_lc_dir/linked/bin/agent-hook-pre-edit" \
+  "$("$_lc_dir/linked/bin/agent-hook-pre-edit" </dev/null 2>&1)"
+_assert_eq "linked worktree: status" unused "$(_lc_status "$_lc_dir/linked")"
+"$_lc_dir/linked/support/live-copy" publish >/dev/null
+_assert_exit "linked worktree: publish has nothing to do" 0 "$?"
+_assert_eq "linked worktree: the checkout's copy is untouched" "$_lc_first" "$(_lc_current "$_lc")"
+
+for _lc_name in '' '../../..' '/etc' 'no-such-copy' "$_lc_first/../$_lc_first"; do
+  printf '%s\n' "$_lc_name" >"$_lc/.git/agentguard-live/current"
+  _assert_contains "unusable name '$_lc_name': the checkout runs" "from $_lc as" \
+    "$("$_lc_public/agent-hook-pre-edit" </dev/null 2>&1)"
+done
+printf '%s\n' "$_lc_first" >"$_lc/.git/agentguard-live/current"
+
+echo ""
+echo "=== publish ==="
+
+_lc_commit "$_lc" two
+rm -f "$_lc_dir/git-hook-ran"
+_assert_eq "the checkout has a new commit: status" stale "$(_lc_status "$_lc")"
+# What a Git hook or a wrapper for another repository exports.
+GIT_DIR=/nonexistent GIT_WORK_TREE=/nonexistent GIT_INDEX_FILE=/nonexistent/index \
+  "$_lc/support/live-copy" publish >/dev/null
+_assert_exit "publish ignores a caller's Git environment" 0 "$?"
+_assert_eq "new copy: status" current "$(_lc_status "$_lc")"
+_assert_contains "new copy: guards run it" "policy two" \
+  "$("$_lc_public/agent-hook-pre-bash" </dev/null 2>&1)"
+_assert_file_missing "publishing runs no Git hook" "$_lc_dir/git-hook-ran"
+_assert_eq "publishing leaves the checkout alone" "" "$(git -C "$_lc" status --porcelain)"
+
+# The same commit again: a copy that someone damaged is replaced, not trusted.
+_lc_second=$(_lc_current "$_lc")
+echo x >>"$_lc/.git/agentguard-live/$_lc_second/bin/wait-until"
+_assert_eq "changed file: status" damaged "$(_lc_status "$_lc")"
+"$_lc/support/live-copy" publish >/dev/null
+_assert_eq "changed file: publish repairs it" current "$(_lc_status "$_lc")"
+_lc_third=$(_lc_current "$_lc")
+rm "$_lc/.git/agentguard-live/$_lc_third/lib/agentguard/detect.sh"
+_assert_eq "missing file: status" damaged "$(_lc_status "$_lc")"
+"$_lc/support/live-copy" publish >/dev/null
+_lc_fourth=$(_lc_current "$_lc")
+: >"$_lc/.git/agentguard-live/$_lc_fourth/lib/agentguard/extra.sh"
+_assert_eq "additional file: status" damaged "$(_lc_status "$_lc")"
+"$_lc/support/live-copy" publish >/dev/null
+rm -rf "${_lc:?}/.git/agentguard-live/$(_lc_current "$_lc")"
+_assert_eq "missing directory: status" damaged "$(_lc_status "$_lc")"
+"$_lc/support/live-copy" publish >/dev/null
+
+# A copy counts as old from the day it was replaced. One that was in use for
+# weeks may have just started a guard.
+_lc_used=$(_lc_current "$_lc")
+_lc_long_ago=$(python3 -c 'import time; print(time.strftime("%Y%m%d%H%M", time.localtime(time.time() - 30 * 86400)))')
+touch -t "$_lc_long_ago" "$_lc/.git/agentguard-live/$_lc_used" "$_lc/.git/agentguard-live/$_lc_first"
+mkdir "$_lc/.git/agentguard-live/.build.killed"
+touch -t "$_lc_long_ago" "$_lc/.git/agentguard-live/.build.killed"
+"$_lc/support/live-copy" publish >/dev/null
+_assert_path_exists "a copy replaced just now stays, whatever its age" \
+  "$_lc/.git/agentguard-live/$_lc_used"
+_assert_path_missing "a copy replaced long ago goes" "$_lc/.git/agentguard-live/$_lc_first"
+_assert_path_missing "what a killed run left goes" "$_lc/.git/agentguard-live/.build.killed"
+
+echo ""
+echo "=== a failed or interrupted publish keeps the previous copy ==="
+
+_lc_mark "$_lc" three
+_lc_commit "$_lc" three
+_lc_kept=$(_lc_current "$_lc")
+_lc_count=$(_lc_entries "$_lc")
+_lc_stubs="$_lc_dir/stubs"
+mkdir -p "$_lc_stubs"
+# The program itself: a wrapper named git on this machine could find the stub.
+_lc_git=$(git --exec-path)/git
+
+# $1: what is kept, after what happened.
+_lc_assert_kept() {
+  _assert_eq "$1: the previous copy stays in use" "$_lc_kept" "$(_lc_current "$_lc")"
+  _assert_contains "$1: guards still run it" "policy two" \
+    "$("$_lc_public/agent-hook-pre-edit" </dev/null 2>&1)"
+  [ "${2:-}" = leftovers ] || _assert_eq "$1: nothing is left behind" "$_lc_count" "$(_lc_entries "$_lc")"
+}
+
+# The limit stops the write part-way, as a full disk does.
+(
+  ulimit -f 8
+  trap '' XFSZ
+  "$_lc/support/live-copy" publish
+) >/dev/null 2>&1
+_assert_exit "full disk: publish fails" 1 "$?"
+_lc_assert_kept "full disk"
+
+for _lc_step in read-tree checkout-index diff-files; do
+  # shellcheck disable=SC2016 # The stub expands its own arguments.
+  printf '#!/bin/sh\nfor a; do [ "$a" != %s ] || exit 1; done\nexec "%s" "$@"\n' "$_lc_step" "$_lc_git" \
+    >"$_lc_stubs/git"
+  chmod +x "$_lc_stubs/git"
+  PATH="$_lc_stubs:$PATH" "$_lc/support/live-copy" publish >/dev/null 2>&1
+  _assert_exit "$_lc_step fails: publish fails" 1 "$?"
+  _lc_assert_kept "$_lc_step fails"
+done
+rm "$_lc_stubs/git"
+printf '#!/bin/sh\ncase "$*" in */current) exit 1 ;; esac\nexec /bin/mv "$@"\n' >"$_lc_stubs/mv"
+chmod +x "$_lc_stubs/mv"
+PATH="$_lc_stubs:$PATH" "$_lc/support/live-copy" publish >/dev/null 2>&1
+_assert_exit "the switch fails: publish fails" 1 "$?"
+_lc_assert_kept "the switch fails"
+rm "$_lc_stubs/mv"
+
+for _lc_signal in TERM KILL; do
+  # The stub stops the publisher while the copy is half made.
+  rm -f "$_lc_dir/reached"
+  printf '#!/bin/sh\nfor a; do [ "$a" != checkout-index ] || { echo >"%s"; kill -%s "$LC_PUBLISHER"; exit 1; }; done\nexec "%s" "$@"\n' \
+    "$_lc_dir/reached" "$_lc_signal" "$_lc_git" >"$_lc_stubs/git"
+  chmod +x "$_lc_stubs/git"
+  # exec keeps the pid that the inner shell exports.
+  # The subshell keeps Bash's own report of the killed job out of the output.
+  (
+    bash -c 'export LC_PUBLISHER=$$ PATH="$1:$PATH"; exec "$2" publish' _ \
+      "$_lc_stubs" "$_lc/support/live-copy"
+    :
+  ) >/dev/null 2>&1
+  _assert_file_exists "$_lc_signal: reached the publisher at work" "$_lc_dir/reached"
+  if [ "$_lc_signal" = TERM ]; then
+    _lc_assert_kept "$_lc_signal"
+  else
+    _lc_assert_kept "$_lc_signal" leftovers
+  fi
+done
+rm "$_lc_stubs/git"
+# Right after the switch the new copy is in use, so nothing may remove it.
+printf '#!/bin/sh\n/bin/mv "$@" || exit 1\ncase "$*" in */current) kill -TERM "$LC_PUBLISHER" ;; esac\n' \
+  >"$_lc_stubs/mv"
+chmod +x "$_lc_stubs/mv"
+bash -c 'export LC_PUBLISHER=$$ PATH="$1:$PATH"; exec "$2" publish' _ \
+  "$_lc_stubs" "$_lc/support/live-copy" >/dev/null 2>&1
+_assert_exit "TERM right after the switch: publish ends by it" 143 "$?"
+_assert_eq "TERM right after the switch: the new copy is complete" current "$(_lc_status "$_lc")"
+rm "$_lc_stubs/mv"
+_assert_contains "guards run the new copy" "policy three" \
+  "$("$_lc_public/agent-hook-pre-edit" </dev/null 2>&1)"
+
+# A damaged copy refuses every call. When it cannot be replaced, the checkout
+# is the better choice.
+printf '#!/bin/sh\nfor a; do [ "$a" != checkout-index ] || exit 1; done\nexec "%s" "$@"\n' "$_lc_git" \
+  >"$_lc_stubs/git"
+chmod +x "$_lc_stubs/git"
+rm "$_lc/.git/agentguard-live/$(_lc_current "$_lc")/lib/agentguard/guard-mcp.sh"
+PATH="$_lc_stubs:$PATH" "$_lc/support/live-copy" publish >/dev/null 2>&1
+_assert_exit "damaged copy that cannot be replaced: publish fails" 1 "$?"
+_assert_eq "damaged copy that cannot be replaced: no longer in use" missing "$(_lc_status "$_lc")"
+_assert_contains "damaged copy that cannot be replaced: the checkout runs" "from $_lc as" \
+  "$("$_lc_public/agent-hook-pre-edit" </dev/null 2>&1)"
+rm "$_lc_stubs/git"
+
+mkdir "$_lc/.git/agentguard-live/current"
+"$_lc/support/live-copy" publish >/dev/null
+_assert_eq "a directory in place of the name: replaced" current "$(_lc_status "$_lc")"
+
+echo '# next' >>"$_lc/lib/agentguard/README.md"
+_lc_commit "$_lc" next
+PREFIX="$_lc_dir/prefix" bash "$_lc/support/install-checkout.sh" >/dev/null
+_assert_eq "the installer updates a copy that is in use" current "$(_lc_status "$_lc")"
+
+# Two updates at once: whichever switches last wins, and the other copy stays,
+# because a guard may have started from it.
+_lc_count=$(_lc_entries "$_lc")
+_lc_pids=()
+for _lc_step in 1 2 3 4; do
+  "$_lc/support/live-copy" publish >/dev/null 2>&1 &
+  _lc_pids+=("$!")
+done
+_lc_failed=0
+for _lc_step in "${_lc_pids[@]}"; do
+  wait "$_lc_step" || _lc_failed=$((_lc_failed + 1))
+done
+_assert_eq "publishers at the same time: all succeed" 0 "$_lc_failed"
+_assert_eq "publishers at the same time: the copy in use is complete" current "$(_lc_status "$_lc")"
+_assert_eq "publishers at the same time: every copy stays" "$((_lc_count + 4))" "$(_lc_entries "$_lc")"
+
+echo ""
+echo "=== guards that run while versions switch ==="
+
+if command -v jq >/dev/null 2>&1; then
+  _lc_load="$_lc_dir/load"
+  _lc_repo "$_lc_load"
+  # The second version renames a function that every library file uses, so a
+  # guard that mixed two versions would fail.
+  for _lc_file in "$_lc_load"/lib/agentguard/*.sh; do
+    sed 's/_hook_phase\([^_a-zA-Z]\)/_hook_phase_two\1/g; s/_hook_phase$/_hook_phase_two/' \
+      "$_lc_file" >"$_lc_dir/edited"
+    { cat "$_lc_dir/edited" && echo '# version two'; } >"$_lc_file"
+  done
+  _lc_commit "$_lc_load" two
+  mkdir "$_lc_dir/scratch"
+  # Set AGENTGUARD_TEST_UPGRADES for a longer run; read the driver's report.
+  if _lc_report=$(python3 -I "$AGENTGUARD_TEST_DIR/upgrade-load.py" "$_lc_load" \
+    "$_lc_dir/scratch" "${AGENTGUARD_TEST_UPGRADES:-10}" 3); then
+    _pass "every call got its right answer"
+  else
+    _fail "every call got its right answer ($_lc_report)"
+  fi
+  _assert_eq "the run covered switches and removals" yes \
+    "$(jq -r 'if .overlapped_a_switch > 0 and .copies_removed > 0 then "yes" else tostring end' <<<"$_lc_report")"
+else
+  echo "SKIP: guards while versions switch (jq unavailable)"
+fi
+
+_test_summary

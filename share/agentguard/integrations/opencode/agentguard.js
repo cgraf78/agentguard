@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, constants as fsConstants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 // These agents are OpenCode bookkeeping, not user-delegated workers. Starting
@@ -486,6 +486,39 @@ async function executable(hook) {
   }
 }
 
+// The status of a guard that allows a call when AGENTGUARD_CONFIRM_ALLOW is set.
+const GUARD_ALLOWS = 10;
+
+// A hook that never ran, or died before it read its input.
+class HookStartError extends Error {}
+
+// The refusal for a guard that did not reach a verdict. It says what the
+// registered commands of the other runtimes say (their hooks.json), with the
+// repair text from the same one-line file.
+async function cannotStart(detail) {
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+  const file = path.join(home, ".config", "agentguard", "repair-hint");
+  let hint = "";
+  try {
+    // Only a small regular file: reading a pipe could wait for ever.
+    const info = await stat(file);
+    if (info.isFile() && info.size <= 4096) {
+      const text = await readFile(file, "utf8");
+      hint = text
+        .split("\n", 1)[0]
+        .replace(/\p{Cc}/gu, "")
+        .slice(0, 300)
+        .trim();
+    }
+  } catch {
+    // Nobody configured a repair text.
+  }
+  hint ||= "Reinstall or update AgentGuard from your own terminal.";
+  return new Error(
+    `AgentGuard could not start, so this call was refused. ${hint} (${detail.trim()})`,
+  );
+}
+
 // Kill every member of a hook's private session, including helpers that moved
 // to another process group. The group kill has already succeeded in the common
 // case, so a failed sweep would otherwise leave such a helper running without a
@@ -524,7 +557,7 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
     // lets us enforce the timeout across the whole tree instead of leaving
     // detached descendants to mutate state after OpenCode has denied the call.
     const grouped = process.platform !== "win32";
-    const child = spawn(command, [], {
+    const options = {
       cwd: directory,
       detached: grouped,
       env: hookEnvironment({
@@ -537,9 +570,21 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
         // Only the Stop hook gets it: an agent a hook child launches would
         // inherit it and misread its own Stops.
         ...(hook === "agent-hook-stop" ? { AGENTGUARD_STOP_BLOCK_ENDS_TURN: "1" } : {}),
+        // An empty or cut-short script ends with 0, so ask guards for a status
+        // of their own when they allow a call. invoke() maps it back.
+        ...(hook.startsWith("agent-hook-pre-") ? { AGENTGUARD_CONFIRM_ALLOW: "1" } : {}),
       }),
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    };
+    let child;
+    try {
+      child = spawn(command, [], options);
+    } catch (error) {
+      // Some failures arrive as an event and others are thrown, for example
+      // that of an empty file on macOS.
+      reject(new HookStartError(`${hook} launch failed: ${error.message}`));
+      return;
+    }
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -610,13 +655,13 @@ function spawnHook(command, hook, payload, directory, sessionID, runtimeName) {
       settled = true;
       clearTimeout(timer);
       terminate();
-      reject(new Error(`${hook} input failed: ${error.message}`));
+      reject(new HookStartError(`${hook} input failed: ${error.message}`));
     });
     child.on("error", (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      reject(new Error(`${hook} launch failed: ${error.message}`));
+      reject(new HookStartError(`${hook} launch failed: ${error.message}`));
     });
     child.on("close", (code, signal) => {
       if (settled) return;
@@ -950,12 +995,13 @@ export const AgentGuardPlugin = async ({
     return runtimeMcpRefresh;
   }
 
-  // Protected pre-hooks distinguish an unavailable AgentGuard installation
-  // from a broken installed hook: bootstrap absence is advisory, but a hook
-  // that launches and violates the protocol must fail closed.
+  // A protected pre-hook must reach a verdict. One that is missing, does not
+  // start, or ends with anything but an allow (0) or a denial (2) refuses the
+  // call. A missing hook of any other kind is only logged.
   async function invoke(sessionID, hook, payload, protectedPre = false, cwd = directory) {
     const command = await executable(hook);
     if (!command) {
+      if (protectedPre) throw await cannotStart(`${hook} not found`);
       // Finalization marks a record ended before SessionEnd runs. Reuse that
       // record for its last missing-hook notice instead of creating a new
       // active session while the old one is being removed.
@@ -967,8 +1013,22 @@ export const AgentGuardPlugin = async ({
       return { missing: true, context: "" };
     }
 
-    const result = await spawnHook(command, hook, payload, cwd, sessionID, runtimeName);
+    let result;
     try {
+      result = await spawnHook(command, hook, payload, cwd, sessionID, runtimeName);
+    } catch (error) {
+      if (protectedPre && error instanceof HookStartError) throw await cannotStart(error.message);
+      throw error;
+    }
+    try {
+      const failure = () =>
+        `${hook} failed with ${result.signal ? `signal ${result.signal}` : `exit ${result.code}`}`;
+      if (protectedPre) {
+        if (result.signal || ![GUARD_ALLOWS, 2].includes(result.code)) {
+          throw await cannotStart(result.stderr.trim() || failure());
+        }
+        if (result.code === GUARD_ALLOWS) result.code = 0;
+      }
       let parsed;
       if (result.stdout.trim()) {
         try {
@@ -990,10 +1050,7 @@ export const AgentGuardPlugin = async ({
           result.stderr.trim() || context || result.stdout.trim() || `${hook} denied the tool`,
         );
       }
-      throw new Error(
-        result.stderr.trim() ||
-          `${hook} failed with ${result.signal ? `signal ${result.signal}` : `exit ${result.code}`}`,
-      );
+      throw new Error(result.stderr.trim() || failure());
     } catch (error) {
       // A hook leader can exit after starting a redirected background helper.
       // Any outcome that invoke() rejects is a failed protocol transaction, so

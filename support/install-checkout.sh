@@ -117,5 +117,10 @@ for ((index = 0; index < ${#link_targets[@]}; index++)); do
   fi
 done
 
+# Guards that run from a published copy would stay on its version.
+if [[ -d $ROOT/.git/agentguard-live ]]; then
+  bash "$ROOT/support/live-copy" publish
+fi
+
 printf 'installed agentguard commands to %s\n' "$BIN_DIR"
 printf 'installed agentguard manpages to %s\n' "$MAN_DIR"

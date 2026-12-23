@@ -47,6 +47,8 @@ _HOOK_COMMAND_CWD_VALID=1
 _HOOK_INPUT_ATTEMPTED=''
 # Reason the most recent stdin read yielded no payload, for telemetry.
 _HOOK_INPUT_STATUS=''
+# Set when a parser found that the payload is not JSON it can read.
+_HOOK_INPUT_INVALID=''
 _HOOK_PROMPT_SUBMITTED=''
 # Cached _hook_stop_is_foreground answer (1 or 0); a Stop hook asks twice.
 _HOOK_STOP_FOREGROUND=''
@@ -92,6 +94,24 @@ _HOOK_ERROR_TAIL=''
 _HOOK_STDERR_TAIL_FIRST=false
 _HOOK_ERROR_TAIL_FIRST=false
 
+# The agent process that runs this hook: the last-resort session key and the
+# owner of pane marks. That is this shell's parent, except for a guard, whose
+# registered command keeps a shell in between to refuse the call when the guard
+# cannot start. That shell names its own parent in AGENTGUARD_HOST_PID. Taken
+# once and dropped, so an agent that a hook starts cannot inherit it.
+_HOOK_HOST_PID=$PPID
+case "${AGENTGUARD_HOST_PID:-}" in
+  '' | *[!0-9]*) ;;
+  *) _HOOK_HOST_PID=$AGENTGUARD_HOST_PID ;;
+esac
+unset AGENTGUARD_HOST_PID
+
+# Set by the registered guard commands: end an allowed call with status 10
+# instead of 0. Bash ends an empty or cut-short script with 0, so to them 0
+# means that no guard reached a verdict. Other callers keep the plain 0.
+_HOOK_CONFIRM_ALLOW=${AGENTGUARD_CONFIRM_ALLOW:-}
+unset AGENTGUARD_CONFIRM_ALLOW
+
 # --- Fail-closed exit handling ---
 #
 # Hosts block a tool call only when a PreToolUse hook exits 2 (OpenCode's
@@ -113,7 +133,7 @@ _HOOK_ERROR_TAIL_FIRST=false
 _hook_bash_error_is_internal() {
   case "$1" in
     *"unbound variable" | *"bad array subscript" | *"bad substitution" | \
-      *"syntax error"* | *"invalid arithmetic operator"* | *"division by 0"* | \
+      *"syntax error"* | "unexpected EOF while looking for matching"* | *"invalid arithmetic operator"* | *"division by 0"* | \
       *"value too great for base"* | *"integer expression expected" | \
       *"unary operator expected" | *"binary operator expected" | \
       *"too many arguments" | *"not a valid identifier" | \
@@ -124,6 +144,10 @@ _hook_bash_error_is_internal() {
     # A missing private helper means a broken or partial install; external
     # tools never use the leading underscore.
     _*": command not found")
+      return 0
+      ;;
+    # So does a missing file of our own library.
+    */lib/agentguard/*.sh": No such file or directory")
       return 0
       ;;
   esac
@@ -137,13 +161,21 @@ _hook_stderr_line_is_internal_error() {
   _hook_bash_error_is_internal "${BASH_REMATCH[2]}" || return 1
   base="${source##*/}"
   [ -n "$base" ] || return 1
-  # Match by basename: Bash names a sourced file by the path it was sourced
-  # through (`bin/../lib/...`). The hook itself and its library modules count;
+  # Bash names a sourced file by the path it was sourced through
+  # (`bin/../lib/...`). The hook itself and its library modules count;
   # `<hook>-<agent>` and `<hook>-work` extensions do not, even when one sits
   # in the same directory as the hook.
   [ "$base" = "${_HOOK_SELF##*/}" ] && return 0
-  case "$base" in
-    *.sh) [ -e "${_AGENTGUARD_LIB_DIR:-/nonexistent}/$base" ] && return 0 ;;
+  # An extension that does not parse is a policy that was not applied. Its other
+  # errors stay its own business.
+  case "$base:${BASH_REMATCH[2]}" in
+    "${_HOOK_SELF##*/}"-*:"syntax error near unexpected token"* | \
+      "${_HOOK_SELF##*/}"-*:"syntax error: unexpected end of file"* | \
+      "${_HOOK_SELF##*/}"-*:"unexpected EOF while looking for matching"*) return 0 ;;
+  esac
+  # By directory, not by looking for the file: it may be what went missing.
+  case "$source" in
+    */lib/agentguard/*.sh) return 0 ;;
   esac
   return 1
 }
@@ -239,6 +271,27 @@ _hook_release_stderr() {
   return "$found"
 }
 
+# Succeed when this guard has read a payload that it could parse. Otherwise
+# store the reason in the variable named by $1.
+_hook_input_usable() {
+  if [[ "${_HOOK_INPUT-}" != *[![:space:]]* ]]; then
+    case "$_HOOK_INPUT_STATUS" in
+      timeout) printf -v "$1" '%s' 'its input did not arrive in time' ;;
+      error) printf -v "$1" '%s' 'its input could not be read' ;;
+      *) printf -v "$1" '%s' 'it came without input' ;;
+    esac
+  elif [ -z "$_HOOK_INPUT_INVALID" ]; then
+    return 0
+  else
+    if command -v jq >/dev/null 2>&1; then
+      printf -v "$1" '%s' 'jq cannot read its input, which may have been cut short'
+    else
+      printf -v "$1" '%s' 'jq is not on PATH'
+    fi
+  fi
+  return 1
+}
+
 # EXIT trap for every agent-hook-* entry point. The fail-closed verdict comes
 # first and touches nothing that can fail fatally; telemetry then runs in a
 # subshell because a fatal error inside an EXIT trap replaces the exit status,
@@ -254,6 +307,14 @@ _hook_exit() {
       0 | 2) ;;
       *) internal="${internal:+$internal and }exit status $status" ;;
     esac
+    # A guard finds nothing to refuse in a payload that it never saw, and that
+    # is no permission.
+    if [ "$status" = 0 ] && [ -z "$internal" ] && ! _hook_input_usable internal; then
+      status=2
+      _hook_block "AgentGuard cannot tell what this call does: $internal. So it was refused; try again."
+      internal=''
+      [ -n "$_HOOK_EMITTED" ] || printf '{}\n'
+    fi
     if [ -n "$internal" ]; then
       status=2
       _HOOK_BLOCKED=1
@@ -280,6 +341,9 @@ _hook_exit() {
   # never have loaded.
   if declare -F _hook_load_record >/dev/null && _agentguard_telemetry_enabled 2>/dev/null; then
     (_hook_load_record && _hook_telemetry_exit "$status") 2>/dev/null || :
+  fi
+  if [ "$status" = 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -n "$_HOOK_CONFIRM_ALLOW" ]; then
+    exit 10
   fi
   exit "$status"
 }
@@ -543,7 +607,7 @@ _hook_resolve_codex_key() {
     # parent if argv inspection cannot see a `codex` binary. This keeps tests,
     # packaged launchers, and future process names stable without forcing every
     # hook runner to expose a Codex-specific session variable.
-    _HOOK_CODEX_KEY="codex-$PPID"
+    _HOOK_CODEX_KEY="codex-$_HOOK_HOST_PID"
   else
     return 1
   fi
@@ -828,14 +892,14 @@ _hook_refresh_state_dir() {
     ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       grok-*) session_key="$ancestor" ;;
-      *) session_key="grok-$PPID" ;;
+      *) session_key="grok-$_HOOK_HOST_PID" ;;
     esac
   elif [ -z "$session_key" ] && [ -n "${GEMINI_PROJECT_DIR:-}" ]; then
     _hook_resolve_ancestor_key 2>/dev/null || true
     ancestor="$_HOOK_ANCESTOR_KEY"
     case "$ancestor" in
       gemini-*) session_key="$ancestor" ;;
-      *) session_key="gemini-$PPID" ;;
+      *) session_key="gemini-$_HOOK_HOST_PID" ;;
     esac
   fi
 
@@ -1384,9 +1448,9 @@ _hook_turn_aborted() {
 _hook_attention_notify() {
   _hook_hm_backend && return 1
   local status=0
-  term-notify-sound --owner "$PPID" --kind "$1" >/dev/null 2>&1 || status=$?
+  term-notify-sound --owner "$_HOOK_HOST_PID" --kind "$1" >/dev/null 2>&1 || status=$?
   [ "$status" = 64 ] || return "$status"
-  term-notify-sound --owner "$PPID" >/dev/null 2>&1 || true
+  term-notify-sound --owner "$_HOOK_HOST_PID" >/dev/null 2>&1 || true
   return 1
 }
 
@@ -1497,7 +1561,7 @@ _hook_attention_clear() {
   fi
   rm -f -- "$flag" 2>/dev/null || true
   command -v term-pane-mark >/dev/null 2>&1 || return 0
-  term-pane-mark clear pending --if "$1" --owner "$PPID" >/dev/null 2>&1 || true
+  term-pane-mark clear pending --if "$1" --owner "$_HOOK_HOST_PID" >/dev/null 2>&1 || true
 }
 
 # Claude's permission_prompt Notification names no agent_id, a subagent's
@@ -1964,7 +2028,7 @@ _hook_team_busy() {
   state_dir="$_HOOK_STATE_DIR"
   session_key="$_HOOK_SESSION_KEY"
   if [ "$agent_name" = muse ]; then
-    owner_map="$(_hook_team_parent_state_dir "muse-owner.$PPID")/session" || return 1
+    owner_map="$(_hook_team_parent_state_dir "muse-owner.$_HOOK_HOST_PID")/session" || return 1
     if [ "$actor" = child ]; then
       parent_file="$_HOOK_STATE_DIR/muse-parent-session"
       if [ ! -f "$parent_file" ] && [ "$action" = set ] &&
@@ -2027,7 +2091,7 @@ _hook_team_busy() {
   payload="${_HOOK_INPUT:-}"
   [ -n "$payload" ] || payload='{}'
   printf '%s' "$payload" | python3 "$_HOOK_BIN_DIR/../lib/agentguard/busy-team.py" \
-    "$state_dir" "$session_key" "$PPID" "$agent_name" "$actor" "$action" \
+    "$state_dir" "$session_key" "$_HOOK_HOST_PID" "$agent_name" "$actor" "$action" \
     ${root_key:+"$root_key"} >/dev/null 2>&1 && {
       if [ "$agent_name" = muse ] && [ "$actor" = root ]; then
         if [ "$action" = set ]; then
@@ -2156,7 +2220,7 @@ _hook_pane_busy() {
     return 0
   fi
   if [ "$team_status" = 1 ] && command -v term-pane-mark >/dev/null 2>&1; then
-    mark_args=("$mark_action" busy --owner "$PPID")
+    mark_args=("$mark_action" busy --owner "$_HOOK_HOST_PID")
     [ -z "$token" ] || mark_args+=(--token "$token")
     term-pane-mark "${mark_args[@]}" >/dev/null 2>&1 || mark_status=$?
     # Providers update independently. An older marker rejects unknown flags
@@ -2169,7 +2233,7 @@ _hook_pane_busy() {
         return 0
       fi
       mark_status=0
-      term-pane-mark "$mark_action" busy --owner "$PPID" >/dev/null 2>&1 || mark_status=$?
+      term-pane-mark "$mark_action" busy --owner "$_HOOK_HOST_PID" >/dev/null 2>&1 || mark_status=$?
     fi
   elif [ "$team_status" = 1 ]; then
     # There is nothing to render, but a new Claude child still needs the
@@ -2619,6 +2683,9 @@ _hook_read_input() {
     return 0
   fi
   [ ! -t 0 ] || return 1
+  # Several parts of one hook ask for the payload. A host that let the wait run
+  # out does not get another one.
+  [ "$_HOOK_INPUT_STATUS" != timeout ] || return 1
   _HOOK_INPUT_ATTEMPTED=1
   _HOOK_INPUT_STATUS=''
   # Its own phase: the read waits on the host's pipe, bounded only by the
@@ -2630,17 +2697,27 @@ _hook_read_input() {
 # or fail when none arrives promptly.
 _hook_read_stdin() {
   local input stdin_timeout stdin_drain_timeout stdin_total_timeout stdin_drain_timeout_int
-  local chunk read_rc drain_deadline hook="${_HOOK_SELF:-$0}"
-  # Hosts can launch tool hooks and the recorder before scheduling their
-  # writers. Allow a short delay there while keeping the shorter probe for
-  # lifecycle hooks and callers that may have no payload at all.
+  local chunk read_rc drain_deadline started=$SECONDS hook="${_HOOK_SELF:-$0}"
+  # A host starts its hooks before it writes to them, and on a loaded machine
+  # it can stall for seconds in between. Without its payload a guard refuses
+  # the call and any other hook does nothing, so wait long, but well inside the
+  # timeouts that the integrations register: 600 seconds for pre-bash, 60 and
+  # more for post-bash and post-edit, 10 for other tool hooks, and as little
+  # as 3 for the rest. A host that kills a guard at its timeout may run the
+  # call. The total includes the first wait. Input that is there, a closed pipe, and a terminal never wait.
+  stdin_total_timeout=30
   case "${hook##*/}" in
-    agent-hook-pre-* | agent-hook-post-* | agent-hook-telemetry) stdin_timeout=0.25 ;;
-    *) stdin_timeout=0.05 ;;
+    agent-hook-pre-bash*) stdin_timeout=10 ;;
+    agent-hook-pre-*)
+      stdin_timeout=4
+      stdin_total_timeout=7
+      ;;
+    agent-hook-post-*) stdin_timeout=4 ;;
+    *) stdin_timeout=2 ;;
   esac
   stdin_timeout="${AGENTGUARD_HOOK_STDIN_TIMEOUT:-$stdin_timeout}"
   stdin_drain_timeout="${AGENTGUARD_HOOK_STDIN_DRAIN_TIMEOUT:-1}"
-  stdin_total_timeout="${AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT:-30}"
+  stdin_total_timeout="${AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT:-$stdin_total_timeout}"
   case "$stdin_total_timeout" in
     # More than 15 digits would overflow the $((10#...)) conversion below.
     '' | *[!0-9]* | ????????????????*) stdin_total_timeout=30 ;;
@@ -2671,8 +2748,9 @@ _hook_read_stdin() {
   # stalled by the scheduler loses nothing and a dead one still cannot
   # hang the hook. (A stall outlasting the total bound still truncates:
   # the wait is bounded, not infinite.)
-  if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [[ "$stdin_timeout" == *.* ]] &&
-    command -v perl >/dev/null 2>&1; then
+  if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && command -v perl >/dev/null 2>&1; then
+    # Bash 3 reports a timeout like the end of the input, and takes no
+    # fractions, so a pause would cut the payload there.
     input=$(
       perl -e '
         use strict;
@@ -2683,6 +2761,7 @@ _hook_read_stdin() {
         my $drain_timeout = shift @ARGV;
         my $total_timeout = shift @ARGV;
         $total_timeout = 30 unless defined($total_timeout) && $total_timeout =~ /^\d+$/;
+        my $deadline = time + $total_timeout;
         my $select = IO::Select->new(*STDIN);
         my $input = "";
         if ($select->can_read($timeout)) {
@@ -2690,7 +2769,7 @@ _hook_read_stdin() {
           # an idle drain window is not EOF: the producer may be descheduled
           # on a loaded host, so keep waiting up to a bounded total instead
           # of truncating the payload at the first quiet window.
-          my $deadline = time + $total_timeout;
+          $deadline = time + 1 if $deadline <= time;
           while (1) {
             if ($select->can_read($drain_timeout)) {
               my $chunk = "";
@@ -2721,7 +2800,8 @@ _hook_read_stdin() {
       _HOOK_INPUT_STATUS='timeout'
       return 1
     }
-    drain_deadline=$((SECONDS + stdin_total_timeout))
+    drain_deadline=$((started + stdin_total_timeout))
+    [ "$drain_deadline" -gt "$SECONDS" ] || drain_deadline=$((SECONDS + 1))
     while :; do
       chunk=''
       IFS= read -r -t "$stdin_drain_timeout_int" -d '' chunk
@@ -2771,7 +2851,8 @@ _hook_read_stdin() {
       fi
       return 1
     }
-    drain_deadline=$((SECONDS + stdin_total_timeout))
+    drain_deadline=$((started + stdin_total_timeout))
+    [ "$drain_deadline" -gt "$SECONDS" ] || drain_deadline=$((SECONDS + 1))
     while :; do
       chunk=''
       IFS= read -r -t "$stdin_drain_timeout_int" -d '' -n 4096 chunk
@@ -3129,7 +3210,7 @@ _hook_parse_edit_files() {
         sub("^\\*\\*\\* (Update|Add|Delete) File: "; "") |
         sub("^\\*\\*\\* Move to: "; ""))
     ] | map(select(. != "")) | first_seen[]
-  ' 2>/dev/null)
+  ' 2>/dev/null) || _HOOK_INPUT_INVALID=1
   # First path; `read` stays linear where `${FILES%%$'\n'*}` is quadratic in
   # the payload length.
   IFS= read -r AGENTGUARD_EDIT_FILE <<<"$AGENTGUARD_EDIT_FILES" || AGENTGUARD_EDIT_FILE=''
@@ -3154,7 +3235,7 @@ _hook_parse_mcp() {
   # terminator, so a non-string value dropped by `strings` leaves an empty
   # field rather than shifting the rest.
   {
-    IFS= read -r -d '' tool_name || true
+    IFS= read -r -d '' tool_name || _HOOK_INPUT_INVALID=1
     IFS= read -r -d '' context_server || true
     IFS= read -r -d '' context_tool || true
   } < <(printf '%s' "$_HOOK_INPUT" | jq -j '
@@ -3794,6 +3875,41 @@ _hook_agent_name() {
 
 # --- Delegation ---
 
+# Store how the user repairs this installation in the variable named by $1:
+# the line their configuration manager wrote, or a generic text. The launchers,
+# the registered commands, and the OpenCode adapter read the same file.
+_hook_repair_hint() {
+  local _repair_hint='' _repair_file="${HOME:-}/.config/agentguard/repair-hint"
+  if [ -f "$_repair_file" ]; then
+    { IFS= read -r -n 300 _repair_hint <"$_repair_file"; } 2>/dev/null || :
+    _repair_hint=${_repair_hint//[[:cntrl:]]/}
+  fi
+  printf -v "$1" '%s' "${_repair_hint:-Reinstall or update AgentGuard from your own terminal.}"
+}
+
+# Succeed when extension file $1 should be sourced. No file means no such
+# extension. In a guard, one that is there but empty or unreadable blocks the call:
+# its policy would otherwise be lost without a word. Extensions are usually
+# links into a Git checkout, and Git replaces a file by deleting it and writing
+# it again, so give a target that is missing or still empty a moment to appear.
+_hook_extension_present() {
+  local waits=0 hint
+  if [ -z "$_HOOK_FAIL_CLOSED" ]; then
+    [ -f "$1" ]
+    return
+  fi
+  while [ ! -s "$1" ]; do
+    [ -e "$1" ] || [ -L "$1" ] || return 1
+    [ "$waits" -lt 20 ] || break
+    waits=$((waits + 1))
+    sleep 0.05
+  done
+  [ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] && return 0
+  _hook_repair_hint hint
+  _hook_block "AgentGuard could not start its extension $1 (broken link, unreadable or empty file), so this call was refused. $hint"
+  return 1
+}
+
 # Sources the `<hook>-<agent>` extension for the detected agent name.
 # Auto-discovers by appending the agent name to the hook's own filename
 # (e.g., agent-hook-pre-bash-gemini), so any agent identity can have one.
@@ -3803,7 +3919,7 @@ _hook_source_agent() {
   agent_file="${_HOOK_SELF:-$0}-$_source_agent_name"
   # "agent" is the fallback name and won't match a real file, so
   # the -f check below handles the no-match case cleanly.
-  if [ -f "$agent_file" ]; then
+  if _hook_extension_present "$agent_file"; then
     _hook_source_extension "$agent_file"
   fi
 }
@@ -3813,7 +3929,7 @@ _hook_source_agent() {
 # lookup works regardless of how the hook was invoked (PATH, absolute, etc).
 _hook_source_work() {
   local work_file="${_HOOK_SELF:-$0}-work"
-  if [ -f "$work_file" ]; then
+  if _hook_extension_present "$work_file"; then
     _hook_source_extension "$work_file"
   fi
 }
@@ -3836,6 +3952,12 @@ _hook_source_extension() {
   set --
   # shellcheck disable=SC1090
   source "$_hook_extension_file" || _hook_extension_status=$?
+  # A guard notices an extension that Bash cannot parse by its error message.
+  # Where that is not captured, such as on Bash 3.2, ask Bash.
+  if [ "$_hook_extension_status" -ne 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -z "$_HOOK_STDERR_FILE" ] &&
+    ! "$BASH" -n "$_hook_extension_file" 2>/dev/null; then
+    _hook_block "AgentGuard cannot read its extension $_hook_extension_file (not valid Bash), so this call was refused."
+  fi
   _hook_phase "$_hook_extension_prev"
   return "$_hook_extension_status"
 }

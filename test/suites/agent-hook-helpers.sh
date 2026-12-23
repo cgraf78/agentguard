@@ -2,6 +2,10 @@
 # agent-hook-helpers.sh — shared setup for AI agent hook test shards.
 
 # shellcheck disable=SC1090,SC1091,SC2030,SC2031,SC2034 # dynamic sources, subshell fixtures, shared fixture vars
+# A hook that a test starts without input must find it closed. An agent's shell
+# has an open pipe there, and hooks wait seconds for a payload.
+exec </dev/null
+
 set -o pipefail
 export NO_COLOR=1
 export AGENTGUARD_HIVE_MEMORY_HOOKS=0

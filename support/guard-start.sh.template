@@ -1,0 +1,52 @@
+# shellcheck shell=bash
+# Launch stamp for the telemetry `launch` phase (hook-helpers.sh); a
+# builtin read, no fork, and empty before Bash 5.
+_AGENTGUARD_LAUNCH_TIME=${EPOCHREALTIME-}
+# Extensions live beside the path this guard was started by. A guard ignores
+# an inherited AGENTGUARD_HOOK_SELF: it would look for them somewhere else and
+# drop their policy without a word.
+_HOOK_SELF=$0
+unset AGENTGUARD_HOOK_SELF
+
+# Refuse the call because $1 went wrong. The user or their configuration
+# manager can say how to repair this installation in
+# ~/.config/agentguard/repair-hint, a file with one line. Hook commands and the
+# OpenCode adapter print the same text when this launcher does not start at all.
+_agentguard_cannot_start() {
+  local hint='' file="${HOME:-}/.config/agentguard/repair-hint"
+  # Only a regular file: reading a pipe could wait for ever.
+  if [ -f "$file" ]; then
+    { IFS= read -r -n 300 hint <"$file"; } 2>/dev/null || :
+    hint=${hint//[[:cntrl:]]/}
+  fi
+  printf '%s: AgentGuard could not start (%s), so this call was refused. %s\n' "${0##*/}" "$1" \
+    "${hint:-Reinstall or update AgentGuard from your own terminal.}" >&2
+  exit 2
+}
+
+_HOOK_BIN_DIR=$(_agentguard_script_dir "${BASH_SOURCE[0]}") ||
+  _agentguard_cannot_start 'cannot resolve executable path'
+# An update rewrites a checkout file by file, and a guard started meanwhile
+# could miss a file or mix two versions. So a guard runs from the complete copy
+# that support/live-copy published, when there is one. `current` is read once,
+# which ties this process to one copy. A linked worktree has no copy of its own
+# (.git is a file there) and runs its own code.
+_agentguard_live=${_HOOK_BIN_DIR%/*}/.git/agentguard-live
+_agentguard_copy=''
+if [ -f "$_agentguard_live/current" ]; then
+  { IFS= read -r _agentguard_copy <"$_agentguard_live/current"; } 2>/dev/null || :
+fi
+case "$_agentguard_copy" in
+  '' | *[!0-9A-Za-z-]*) ;;
+  *)
+    if [ -f "$_agentguard_live/$_agentguard_copy/lib/agentguard/@GUARD@" ]; then
+      _HOOK_BIN_DIR=$_agentguard_live/$_agentguard_copy/bin
+    fi
+    ;;
+esac
+unset _agentguard_live _agentguard_copy
+# The guard ends this process itself. It is never started a second time: it may
+# have read its input already.
+# shellcheck disable=SC1090,SC1091 # Chosen above.
+source "$_HOOK_BIN_DIR/../lib/agentguard/@GUARD@"
+_agentguard_cannot_start 'cannot run @GUARD@'

@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Publish the complete copy of AgentGuard that this checkout's guards run from.
+#
+# usage: live-copy publish | live-copy status
+#
+# An update rewrites a checkout file by file. A guard started meanwhile could
+# miss a file, or load a library of another version, and then the call would be
+# refused. Whatever updates the checkout therefore runs `live-copy publish`
+# afterwards: guards keep running from the previous copy until the new one is
+# complete, then switch to it with one rename. Nothing else needs a copy;
+# without one, guards run from the checkout itself.
+#
+# Layout, shared with support/guard-start.sh.template, which reads it:
+#
+#   <git dir>/agentguard-live/<name>/{bin,lib,share}   one copy of a commit
+#   <git dir>/agentguard-live/current                  the name of the one to use
+#
+# `current` is a one-line file, not a symbolic link: every system can replace a
+# file atomically with mv, and a guard reads it without starting a process.
+#
+# A guard uses the copy whatever its version, so something has to keep
+# publishing. Whoever stops doing that, for example by rolling back the
+# integration that ran `publish`, must also delete <git dir>/agentguard-live:
+# guards then run from the checkout again. Going back to an AgentGuard without
+# this program needs no change here, but the registered commands have to change
+# with it; see "When a guard cannot start" in share/agentguard/integrations/.
+#
+# `status` prints one line, `<state> <commit of the copy> <HEAD>` with `-` for
+# what is unknown, and succeeds only for `current` and `unused`:
+#   current  the copy is complete and has the content of HEAD
+#   stale    the copy is complete but made from another commit
+#   damaged  the copy is incomplete or changed
+#   missing  there is no copy
+#   unused   this is a linked worktree; its guards run its own code
+
+set -euo pipefail
+
+# What a guard can load while it runs.
+content=(bin lib share)
+# A guard loads parts of the library late, so a replaced copy has to outlive
+# every guard that started from it. The longest hook timeout is ten minutes.
+keep_minutes=1440
+
+die() {
+  printf 'live-copy: %s\n' "$*" >&2
+  exit 1
+}
+
+# A caller such as a Git hook can export variables that name another
+# repository or index.
+while IFS= read -r name; do
+  unset "$name"
+done < <(git rev-parse --local-env-vars)
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+live="$root/.git/agentguard-live"
+
+# Run Git on copy directory $1 with an index of its own, outside the copy, so
+# that neither the checkout's index nor the copy's content is touched.
+copy_git() {
+  local copy="$1"
+  shift
+  # No hook or monitor of the user's: they would run for a directory that is
+  # not theirs.
+  GIT_INDEX_FILE="$scratch/index" git -C "$copy" --git-dir="$root/.git" --work-tree="$copy" \
+    -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+
+# Fill directory $1 with the content of commit $2. checkout-index runs no hook.
+write_copy() {
+  copy_git "$1" read-tree "$2" &&
+    copy_git "$1" ls-files -z -- "${content[@]}" |
+    copy_git "$1" checkout-index -q -z --stdin
+}
+
+# Succeed when directory $1 holds exactly the content of commit $2.
+copy_matches() {
+  local extra
+  copy_git "$1" read-tree "$2" || return 1
+  # Reads every file, because this index knows none of their time stamps.
+  copy_git "$1" update-index -q --refresh >/dev/null || :
+  copy_git "$1" diff-files --quiet -- "${content[@]}" || return 1
+  extra=$(copy_git "$1" ls-files --others -- "${content[@]}") || return 1
+  [[ -z $extra ]]
+}
+
+# Succeed when directory $1 certainly differs from commit $2. When Git cannot
+# compare them, for example on a full disk, nothing is known.
+copy_is_damaged() {
+  local extra
+  [[ -d $1 ]] || return 0
+  copy_git "$1" read-tree "$2" 2>/dev/null || return 1
+  copy_git "$1" update-index -q --refresh >/dev/null 2>&1 || :
+  if extra=$(copy_git "$1" diff-files --name-only -- "${content[@]}" 2>/dev/null) && [[ -n $extra ]]; then
+    return 0
+  fi
+  extra=$(copy_git "$1" ls-files --others -- "${content[@]}" 2>/dev/null) && [[ -n $extra ]]
+}
+
+read_current() {
+  current=''
+  [[ -f $live/current ]] || return 0
+  { IFS= read -r current <"$live/current"; } 2>/dev/null || :
+  case "$current" in
+    *[!0-9A-Za-z-]*) current='' ;;
+  esac
+}
+
+publish() {
+  local head name
+  [[ -d $root/.git ]] || {
+    printf 'live-copy: %s is a linked worktree; its guards run its own code\n' "$root"
+    return 0
+  }
+  published=no
+  head=$(git -C "$root" rev-parse --verify 'HEAD^{commit}')
+  mkdir -p -- "$live"
+  build=$(mktemp -d "$live/.build.XXXXXX")
+  # mktemp makes a private directory; the copy is as readable as the checkout.
+  chmod "$(umask -S)" "$build"
+  write_copy "$build" "$head" || die "cannot copy $head; the previous copy stays in use"
+  copy_matches "$build" "$head" || die "the copy of $head is incomplete; the previous copy stays in use"
+  name="$head-${build##*.}"
+  mv -- "$build" "$live/$name"
+  build="$live/$name"
+
+  pointer=$(mktemp "$live/.current.XXXXXX")
+  printf '%s\n' "$name" >"$pointer"
+  chmod "$(umask -S | tr -d x)" "$pointer"
+  # From here on the replaced copy ages: its directory's time is what decides
+  # when it goes, and it may have been in use for weeks.
+  read_current
+  [[ -z $current || ! -d $live/$current ]] || touch -- "$live/$current"
+  # mv would move the file into a directory of that name.
+  [[ ! -d $live/current ]] || rm -rf -- "$live/current"
+  mv -f -- "$pointer" "$live/current"
+  published=yes
+
+  # Also takes what an interrupted run left behind. The new copy is in use now,
+  # so failing to tidy up is no reason to report a failure.
+  find "$live" -mindepth 1 -maxdepth 1 ! -name current ! -name "$name" \
+    -mmin "+$keep_minutes" -exec rm -rf -- {} + ||
+    printf 'live-copy: cannot remove old copies in %s\n' "$live" >&2
+  printf 'live-copy: guards run %s\n' "$head"
+}
+
+status() {
+  local head commit state
+  head=$(git -C "$root" rev-parse --verify -q 'HEAD^{commit}') || head=-
+  if [[ ! -d $root/.git ]]; then
+    printf 'unused - %s\n' "$head"
+    return 0
+  fi
+  read_current
+  commit=${current%-*}
+  if [[ -z $current ]]; then
+    state=missing
+    commit=-
+  elif [[ ! -d $live/$current ]]; then
+    state=damaged
+  elif [[ $commit != "$head" ]]; then
+    state=stale
+  else
+    state=current
+  fi
+  if [[ $state == current || $state == stale ]]; then
+    copy_matches "$live/$current" "$commit" || state=damaged
+  fi
+  printf '%s %s %s\n' "$state" "$commit" "$head"
+  [[ $state == current ]]
+}
+
+# After a failed publish a complete copy stays in use, whatever its version. A
+# damaged one would refuse every call, so let the guards run from the checkout.
+leave_damaged_copy() {
+  read_current
+  [[ -n $current ]] || return 0
+  copy_is_damaged "$live/$current" "${current%-*}" || return 0
+  rm -f -- "$live/current" &&
+    printf 'live-copy: the copy in use is damaged; guards run from the checkout\n' >&2
+}
+
+scratch='' build='' pointer='' published=''
+# Remove what this run left unfinished.
+cleanup() {
+  [[ $published != no || -z $scratch ]] || leave_damaged_copy || :
+  [[ -z $scratch ]] || rm -rf -- "$scratch"
+  # Only a copy that was never switched to: it has its temporary name, or the
+  # pointer to it was not moved into place. Any other may be in use, even if
+  # another publish has replaced it since; those go by age.
+  [[ -z $build || ($build != "$live"/.build.* && ! -f $pointer) ]] || rm -rf -- "$build"
+  [[ -z $pointer ]] || rm -f -- "$pointer"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+case "${1-}" in
+  publish | status)
+    [[ $# -eq 1 ]] || die "$1 takes no arguments"
+    # Termux has no /tmp, and a scheduler may not set TMPDIR there.
+    temporary=${TMPDIR:-/tmp}
+    [[ -d $temporary && -w $temporary ]] || temporary=$(git -C "$root" rev-parse --absolute-git-dir)
+    scratch=$(mktemp -d "$temporary/agentguard-live-copy.XXXXXX")
+    "$1"
+    ;;
+  *)
+    printf 'usage: %s publish|status\n' "${0##*/}" >&2
+    exit 2
+    ;;
+esac

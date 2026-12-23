@@ -89,10 +89,9 @@ _assert_eq "non-search tool: no stderr" "" "$HOOK_STDERR"
 _run_hook_muse "$PRE_SEARCH" '{"tool_name":"Search","tool_input":{}}'
 _assert_eq "empty input: exit 0" "0" "$HOOK_EXIT"
 
-# Invalid JSON → passes: this is a quality guard, not a security boundary,
-# so an uninspectable payload must not break the tool call
+# Invalid JSON: the payload was damaged on its way, so no policy could run.
 _run_hook_muse "$PRE_SEARCH" 'not json'
-_assert_eq "invalid JSON: exit 0" "0" "$HOOK_EXIT"
+_assert_eq "invalid JSON: refused" "2" "$HOOK_EXIT"
 
 # ---------------------------------------------------------------------------
 # Tests: agent-hook-pre-search under other agents — never breaks them

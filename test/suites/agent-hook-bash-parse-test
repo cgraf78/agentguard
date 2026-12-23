@@ -6,9 +6,9 @@
 # can still run the command, so a guard that silently treated an unreadable
 # payload as "no command" would let the command run completely uninspected. This
 # must hold regardless of agent (Claude vs Codex), including when jq itself is
-# what's missing. Two things must NOT fail closed: genuinely empty stdin (no
-# tool call), and PostToolUse (post-bash) — the command has already run there,
-# so a block would be both useless and misleadingly worded.
+# what's missing. An empty stdin blocks too: the payload may have been lost.
+# PostToolUse (post-bash) must NOT fail closed: the command has already run
+# there, so a block would be both useless and misleadingly worded.
 
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
@@ -98,10 +98,10 @@ _run_hook "$PRE_BASH" '{"tool_input":{}}'
 _assert_eq "valid JSON, no command: exit 0" "0" "$HOOK_EXIT"
 _assert_not_contains "valid JSON, no command: not blocked" "BLOCKED" "$HOOK_STDERR"
 
-# Genuinely empty stdin (not a tool call) → ALLOW (no-op).
+# Empty stdin: a call was made, but nothing says which.
 _run_hook "$PRE_BASH" ''
-_assert_eq "empty stdin: exit 0" "0" "$HOOK_EXIT"
-_assert_not_contains "empty stdin: not blocked" "BLOCKED" "$HOOK_STDERR"
+_assert_eq "empty stdin: blocked" "2" "$HOOK_EXIT"
+_assert_contains "empty stdin: says why" "came without input" "$HOOK_STDERR"
 
 # Valid-but-non-object JSON: allowed, and no raw jq error leaks to stderr.
 _run_hook "$PRE_BASH" '[]'

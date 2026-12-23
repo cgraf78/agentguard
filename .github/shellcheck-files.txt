@@ -26,8 +26,13 @@ program	examples/hooks/agent-hook-pre-bash-work
 program	install.sh
 program	scripts/checkout-installer.conf
 program	support/install-checkout.sh
+program	support/live-copy
 program	lib/agentguard/agentguard.sh
 program	lib/agentguard/detect.sh
+program	lib/agentguard/guard-bash.sh
+program	lib/agentguard/guard-edit.sh
+program	lib/agentguard/guard-mcp.sh
+program	lib/agentguard/guard-search.sh
 program	lib/agentguard/hook-command-classifier.sh
 program	lib/agentguard/hook-edit-lint.sh
 program	lib/agentguard/hook-helpers.sh
@@ -42,6 +47,7 @@ program	lib/agentguard/telemetry.sh
 program	lib/agentguard/watch-github.sh
 program	lib/agentguard/watch.sh
 program	share/agentguard/shell.sh
+program	support/guard-start.sh.template
 program	support/script-resolver.sh.template
 program	support/secure-launcher.sh.template
 program	support/sync-hook-bootstrap
@@ -91,6 +97,7 @@ program	test/suites/agent-hook-performance-test
 program	test/suites/agent-hook-permission-request-test
 program	test/suites/agent-hook-session-test
 program	test/suites/agent-hook-search-test
+program	test/suites/agent-hook-start-test
 program	test/suites/agent-hook-telemetry-store-test
 program	test/suites/agent-hook-telemetry-test
 program	test/suites/agent-hook-watch-test
@@ -100,6 +107,7 @@ program	test/suites/examples-test
 program	test/suites/integration-assets-test
 program	test/suites/git-fixture-isolation-test
 program	test/suites/install-test
+program	test/suites/live-copy-test
 program	test/suites/manpage-test
 program	test/suites/opencode-agentguard-test
 program	test/suites/runner-test

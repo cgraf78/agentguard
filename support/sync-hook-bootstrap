@@ -6,6 +6,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 template="$root/support/script-resolver.sh.template"
 secure_template="$root/support/secure-launcher.sh.template"
+guard_template="$root/support/guard-start.sh.template"
 manifest="$root/support/launcher-bootstrap.manifest"
 check=false
 
@@ -70,7 +71,7 @@ parse_manifest() {
       line_invalid = 0
       entries++
     }
-    $1 !~ /^(hook|classifier|secure-hook|secure-classifier)$/ {
+    $1 !~ /^(hook|guard|classifier|secure-guard|secure-classifier)$/ {
       printf "invalid launcher kind on manifest line %d: %s\n", NR, $1 > "/dev/stderr"
       invalid = 1
       line_invalid = 1
@@ -170,7 +171,7 @@ make_secure_block() {
 }
 
 make_resolver_block() {
-  local block="$1" resolver_kind="$2"
+  local block="$1" resolver_kind="$2" entry_name="$3"
   {
     printf '%s\n' '# BEGIN GENERATED LAUNCHER BOOTSTRAP' || return
     printf '%s\n' \
@@ -191,6 +192,13 @@ make_resolver_block() {
         '  echo "${0##*/}: cannot load AgentGuard hook helpers" >&2' \
         '  exit 2' \
         '}' || return
+    elif [[ "$resolver_kind" == guard ]]; then
+      # bin/agent-hook-pre-<name> starts lib/agentguard/guard-<name>.sh.
+      printf '\n' || return
+      awk -v guard="guard-${entry_name#agent-hook-pre-}.sh" '
+        $0 == "# shellcheck shell=bash" { next }
+        { gsub(/@GUARD@/, guard); print }
+      ' "$guard_template" || return
     fi
     printf '%s\n' '# END GENERATED LAUNCHER BOOTSTRAP' || return
   } >"$block"
@@ -248,6 +256,10 @@ if [[ ! -f "$template" || ! -r "$template" ]]; then
   printf '%s\n' "missing resolver template: $template" >&2
   exit 1
 fi
+if [[ ! -f "$guard_template" || ! -r "$guard_template" ]]; then
+  printf '%s\n' "missing guard template: $guard_template" >&2
+  exit 1
+fi
 
 manifest_kinds=()
 manifest_paths=()
@@ -260,7 +272,7 @@ done <<<"$manifest_records"
 
 expected_paths=()
 expected_count=0
-require_launcher_entry bin/agent-hook-pre-bash secure-hook
+require_launcher_entry bin/agent-hook-pre-bash secure-guard
 require_launcher_entry bin/agentguard-classify-command secure-classifier
 
 # Base hooks use unsuffixed names. Agent-specific and local extension scripts
@@ -271,6 +283,10 @@ for launcher in "$root"/bin/agent-hook-*; do
   case "$relative_path" in
     *-claude | *-codex | *-gemini | *-muse | *-work) continue ;;
     bin/agent-hook-pre-bash) continue ;;
+    bin/agent-hook-pre-*)
+      require_launcher_entry "$relative_path" guard
+      continue
+      ;;
   esac
   require_launcher_entry "$relative_path" hook
 done
@@ -380,9 +396,9 @@ for ((index = 0; index < manifest_count; index++)); do
 
   secure=false
   case "$kind" in
-    hook | classifier) resolver_kind="$kind" ;;
-    secure-hook)
-      resolver_kind=hook
+    hook | guard | classifier) resolver_kind="$kind" ;;
+    secure-guard)
+      resolver_kind=guard
       secure=true
       ;;
     secure-classifier)
@@ -412,7 +428,7 @@ for ((index = 0; index < manifest_count; index++)); do
 
   block="$stage_dir/block.$index.resolver"
   generated="$stage_dir/generated.$index.resolver"
-  if ! make_resolver_block "$block" "$resolver_kind"; then
+  if ! make_resolver_block "$block" "$resolver_kind" "${relative_path##*/}"; then
     printf '%s\n' "cannot generate resolver block: $relative_path" >&2
     exit 1
   fi

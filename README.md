@@ -192,18 +192,22 @@ if you use it.
   other status as a non-blocking hook error that runs the tool unguarded, so
   an unexpected exit status, a Bash runtime error raised inside AgentGuard's
   own files (even one a command substitution swallowed), or a missing
-  library becomes a block with an `AgentGuard internal error` reason.
+  library becomes a block with an `AgentGuard internal error` reason. The
+  registered commands add the case that a guard does not start at all. They set
+  `AGENTGUARD_CONFIRM_ALLOW=1`, which makes a guard end an allowed call with
+  status 10, and refuse unless it ends with 10 or 2. A guard also refuses a call
+  whose payload is missing, empty, cut short, or not valid JSON.
   Advisory hooks (post-tool, lifecycle, prompt, Stop, notification) keep their
   status: they cannot undo a completed call, and blocking a prompt or a Stop
   would trap the session.
-- Tool hooks (`agent-hook-pre-*` and `agent-hook-post-*`) and
-  `agent-hook-telemetry` wait up to 250 ms for the first byte of input.
-  Other hooks wait up to 50 ms per read attempt. Set
+- Hooks wait for the first byte of input: `agent-hook-pre-bash` up to 10
+  seconds, other tool hooks up to 4, all others up to 2. A closed pipe or a
+  terminal ends the wait at once. Set
   `AGENTGUARD_HOOK_STDIN_TIMEOUT` in the hook environment to a nonnegative
-  number of seconds, such as `0.5`. Bash 3 without Perl can only check for immediately
-  available input for fractional waits. EOF returns immediately.
-  If the host sends nothing before the deadline, the guard
-  cannot inspect the call and lets it proceed. The [audit record](docs/telemetry.md)
+  number of seconds, such as `0.5`. Bash 3 needs Perl for these waits; without it
+  a pause ends the input, and a guard then refuses the call.
+  If the host sends nothing before the deadline, a guard refuses the call and any
+  other hook does nothing. The [audit record](docs/telemetry.md)
   distinguishes this timeout from EOF and invalid JSON.
 - `agent-hook-pre-bash` bounds its own work, because a hook that outlives the
   host timeout is also a non-blocking error. Commands over 256 KiB, with more
@@ -535,6 +539,15 @@ _hook_source_extensions
 _hook_finish
 ```
 
+The guards (`agent-hook-pre-*`) are split in two. The file in `bin/` only starts
+the guard; its text is generated and rarely changes. The policy is in
+`lib/agentguard/guard-<name>.sh`, which the launcher sources, so `$0` stays the
+public path. The launcher takes it from the copy that `support/live-copy`
+published in the checkout's Git directory, or from the checkout when there is
+none; a linked worktree always runs its own code. A guard uses `$0` alone as
+`_HOOK_SELF` and ignores an inherited `AGENTGUARD_HOOK_SELF`, which could lead
+the extension lookup astray.
+
 The secure pre-Bash bootstrap is generated into its two entry points from
 `support/secure-launcher.sh.template`. `_agentguard_script_dir` (and its
 `_agentguard_script_parent` helper) is generated into every launcher from
@@ -547,7 +560,8 @@ manifest to prevent missing or stale copies.
 
 The split between `_HOOK_SELF` and `_HOOK_BIN_DIR` is intentional: `_HOOK_SELF`
 keeps extension discovery adjacent to the invoked symlink in `~/.local/bin`,
-while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries.
+while `_HOOK_BIN_DIR` resolves through that symlink to load dependency libraries
+(for a guard, to the copy).
 
 Extension scripts are sourced, not executed:
 
@@ -556,6 +570,15 @@ Extension scripts are sourced, not executed:
   the hook's filename, so any runtime identity can have its own extension.
 - `-work` files are a second, site-local extension slot, for example for an
   employer's policy.
+
+A guard refuses the call when an extension is there but cannot be used, such as
+a link whose target is missing, an empty file, or one that Bash cannot parse,
+because its policy would be lost silently. It waits up to a second first: an
+update may be replacing the target. No file at all means that there is no such
+extension. Other hooks skip a broken extension.
+
+An extension must not replace the `EXIT` trap or `exec` another program: the
+guard could then not confirm that it allows a call, and every call is refused.
 
 Neither kind sees a Codex code-mode `exec` call, except one whose program
 mentions `write_stdin`: the shell hooks allow the others before extensions

@@ -192,6 +192,18 @@ for runtime, events in expected.items():
 # runtime, so every guard would be off without a word.
 FALLBACK_PATH = 'PATH="${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" '
 
+# A guard that does not start must refuse the call: runtimes let it run on every
+# status but 2. An allowed call ends with 10 there, because an empty script ends
+# with 0. Nothing else may end with this, because it would block a prompt
+# or keep a turn from ending. agent-hook-start-test runs these commands.
+hint = '"${HOME:-}/.config/agentguard/repair-hint"'
+refusal = (
+    " && false || case $? in 10) exit 0;; 2) exit 2;; *)"
+    " { printf 'AgentGuard could not start, so this call was refused. ';"
+    f" {{ [ -f {hint} ] && head -c 300 {hint} | head -n 1 | tr -d '[:cntrl:]' | LC_ALL=C grep .; }} ||"
+    " echo 'Reinstall or update AgentGuard from your own terminal.'; } >&2; exit 2;; esac"
+)
+
 identity_prefixes = {
     "claude": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=claude AGENTGUARD_SESSION_ID="${CLAUDE_CODE_CURRENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}" ',
     "codex": FALLBACK_PATH + 'env -u BASH_ENV -u ENV AGENTGUARD_NAME=codex AGENTGUARD_SESSION_ID="${CODEX_THREAD_ID:-}" ',
@@ -237,14 +249,18 @@ for runtime, path in paths.items():
             command = commands[0]
             if command.get("type") != "command":
                 raise AssertionError(f"{runtime} {event} contains a non-command hook")
-            executable = command["command"].split()[-1]
+            executable = re.search(r" (agent-hook-[a-z-]+)", command["command"])[1]
             # Grok refuses a whole command over one plain variable it does not
             # know, even inside an untaken `${...:+...}`. Keep every runtime on
-            # the same safe form. `$PPID` is set by the shell itself.
+            # the same safe form. `$PPID` is set by the shell itself, so other
+            # runtimes accept it; Grok looks for it in its environment.
             plain = re.findall(r"\$(?:\w+|\{\w+\})", command["command"])
-            if set(plain) - {"$PPID", "${PPID}"}:
+            if set(plain) - (set() if runtime == "grok" else {"$PPID", "${PPID}"}):
                 raise AssertionError(f"{runtime} {event} uses plain variables: {plain}")
-            if command["command"] != identity_prefixes[runtime] + executable:
+            guard = executable.startswith("agent-hook-pre-")
+            if command["command"] != identity_prefixes[runtime] + (
+                'AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID="${PPID:-}" ' + executable + refusal if guard else executable
+            ):
                 raise AssertionError(f"{runtime} {event} does not set canonical identity")
             if not (root / "bin" / executable).is_file():
                 raise AssertionError(f"{runtime} {event} references missing {executable}")
@@ -317,6 +333,7 @@ python3 - "$root" <<'PY'
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -362,7 +379,7 @@ with tempfile.TemporaryDirectory() as scratch:
             for group in groups
             for hook in group["hooks"]
         })
-        guard = next(command for command in commands if command.endswith(" agent-hook-pre-bash"))
+        guard = next(command for command in commands if " agent-hook-pre-bash " in command)
         cases = [(["/bin/sh"], command, "") for command in commands]
         cases += [
             (shell, guard, path)
@@ -370,7 +387,7 @@ with tempfile.TemporaryDirectory() as scratch:
             for path in ("", None, "/usr/bin:/bin", "/nonexistent", "/usr/bin:/bin:.")
         ]
         for shell, command, path in cases:
-            hook = command.rsplit(" ", 1)[-1]
+            hook = re.search(r" (agent-hook-[a-z-]+)", command)[1]
             output, error = run(shell, command, path)
             if not output.startswith(f"installed|{hook}|{runtime}|"):
                 failures.append(f"{runtime} {hook} via {shell[0]} with PATH={path!r}: {output or error}")
@@ -395,7 +412,7 @@ mkdir -p "$path_home/.local/bin"
 ln -s "$root/bin/agent-hook-pre-bash" "$path_home/.local/bin/agent-hook-pre-bash"
 if [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] || [ -x /usr/local/bin/jq ] || [ -x /bin/jq ]; then
   for path_runtime in claude gemini muse grok; do
-    path_command=$(jq -r '[.. | .command? | strings | select(endswith(" agent-hook-pre-bash"))][0]' \
+    path_command=$(jq -r '[.. | .command? | strings | select(contains(" agent-hook-pre-bash "))][0]' \
       "$root/share/agentguard/integrations/$path_runtime/hooks.json")
     printf '%s' '{"session_id":"minimal-path","tool_name":"Bash","tool_input":{"command":"git push --force"}}' |
       /usr/bin/env -i HOME="$path_home" TMPDIR="$path_home" PATH= /bin/sh -c "$path_command" \

@@ -176,7 +176,7 @@ normal finish path.
 | `hook` | all | Executable that wrote the record. |
 | `tool_name`, `tool_use_id` | all | From the payload when present (`tool_use_id` also reads `toolUseId`, `tool_call_id`, `toolCallId`, `call_id`, and `callId`). |
 | `cwd` | all | Payload `cwd`, else the hook's working directory. |
-| `host`, `pid`, `ppid` | all | Where the hook process ran. |
+| `host`, `pid`, `ppid` | all | Where the hook process ran; `ppid` is the agent's process. |
 | `exit_status` | all | The status the host received. |
 | `outcome` | all | `ok` (0), `blocked` (2), `error` (anything else), or `killed` when a signal ended the hook (see `signal`). |
 | `signal` | hook | `TERM`, `INT`, or `HUP` when that signal ended the hook, with `exit_status` 143, 130, or 129. Recorded by post-edit, the hook whose 60 s host timeout lint can approach; Claude Code sends TERM at its hook timeout, so `killed` with `TERM` there is usually a host timeout. A signal during formatting ends the hook at once. During lint, a signal to the hook's whole process group stops lint within the 2 s grace, but one to the hook's pid alone (as Claude Code sends it) takes effect when lint ends or its budget stops it. Other hooks keep Bash's default: the exit trap runs at once on a signal but sees a stale status, so their records cannot tell a kill from a normal exit. A host that sends SIGKILL (OpenCode kills the process group) leaves no record at all. |
