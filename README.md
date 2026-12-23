@@ -930,6 +930,8 @@ lose context is reported:
   leaving 500 bytes of headroom, including any context before Hive Memory.
   Codex still preserves oversized output in its full saved artifact; the
   preview alone does not count as full memory delivery.
+- At session start, memory is requested after every extension has run, so
+  their text is part of the context already present.
 - The size budget is exact: the host limit minus context already present,
   counted in the host's units (JSON-escaped response bytes on Muse), minus
   the tail recorded for that event. A tail is recorded only when context
@@ -939,8 +941,9 @@ lose context is reported:
   so does a Muse project-change block.
 - When less than 2 KB would be left, or after three overflows (counted until
   the next compaction, clear, or resume), the hook runs untracked, which
-  behaves exactly as without tracking; a rewritten context whose tail cannot
-  be measured counts as three overflows.
+  behaves exactly as without tracking. A session start whose other context
+  already took the room skips memory instead and leaves a reset pending. A
+  rewritten context whose tail cannot be measured counts as three overflows.
 - `hm` counts a memory as delivered once it emits it within that limit.
   When the host will not show it after all, AgentGuard leaves a reset pending
   so the next prompt re-sends: `_hook_finish` drops memory context that would

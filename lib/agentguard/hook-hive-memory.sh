@@ -538,7 +538,7 @@ _hook_hm_undelivered() {
 }
 
 _hook_hm_session_start() {
-  local marker source='' reset=''
+  local marker source='' reset='' used=0
   # Read hook stdin before checking the marker. Some runners only expose the
   # durable session id in JSON; checking the process-key marker first would miss
   # an existing session marker, and writing after _hook_hm_event could target a
@@ -567,7 +567,16 @@ _hook_hm_session_start() {
     esac
     [ -n "$reset" ] || return 0
     # Untracked when there is too little room; the reset then stays pending.
-    _hook_hm_track --reset || true
+    # Untracked output has no size bound, so when other context already took
+    # the room, skip the request: it would push that context out of view too.
+    if ! _hook_hm_track --reset; then
+      _hook_hm_size "$_HOOK_CTX" used
+      # The budget also subtracts the response envelope and a separator.
+      if [ "$((_HOOK_HM_LIMIT - used))" -lt "$((_HOOK_HM_BUDGET_FLOOR + 128))" ]; then
+        _hook_hm_mark_dirty
+        return 0
+      fi
+    fi
   else
     [ ! -e "$marker" ] || return 0
   fi
