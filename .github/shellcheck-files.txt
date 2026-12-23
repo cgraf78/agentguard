@@ -93,6 +93,7 @@ program	test/suites/agent-hook-mcp-test
 program	test/suites/agent-hook-muse-test
 program	test/suites/agent-hook-perf-char-test
 program	test/suites/agent-hook-perf-regression-test
+program	test/suites/agent-hook-process-key-test
 program	test/suites/agent-hook-performance-test
 program	test/suites/agent-hook-permission-request-test
 program	test/suites/agent-hook-session-test

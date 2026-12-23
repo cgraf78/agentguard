@@ -227,7 +227,7 @@ $expected"
     "$mock_dir/bin/term-notify-sound" "$active_marker"
 }
 
-for stop_agent in agent claude gemini codex; do
+for stop_agent in agent claude gemini grok codex; do
   _assert_stop_notification_cycle "$stop_agent"
 done
 
@@ -285,6 +285,18 @@ _assert_native_stop_cycle() {
         "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-stop" \
         "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-prompt-submit"
       ;;
+    grok)
+      # No session id at all: both hooks must find the same process-based key.
+      env -u GROK_SESSION_ID -u CLAUDE_CODE_CURRENT_SESSION_ID \
+        -u CLAUDE_CODE_SESSION_ID \
+        AGENTGUARD_SESSION_ID='' \
+        AGENTGUARD_NAME=grok \
+        TERM_NOTIFY_MARKER="$marker" \
+        PATH="$MOCK_NATIVE_STOP_DIR/bin:$PATH" \
+        bash -c "$script" _ \
+        "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-stop" \
+        "$MOCK_NATIVE_STOP_DIR/bin/agent-hook-prompt-submit"
+      ;;
     codex)
       AGENTGUARD_SESSION_ID='' \
         AGENTGUARD_NAME=codex \
@@ -303,7 +315,7 @@ $expected"
     "$expected" "$marker"
 }
 
-for stop_agent in agent claude gemini codex; do
+for stop_agent in agent claude gemini grok codex; do
   _assert_native_stop_cycle "$stop_agent"
 done
 
