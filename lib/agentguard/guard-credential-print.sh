@@ -515,7 +515,7 @@ _credential_filter_ends() {
 
 _credential_filter_sed() {
   local i word script='' step have=0 quiet=0 shown='' lhs rest regex=e
-  local -a steps=() matches=()
+  local -a steps=() matches=() deleted=()
   _FILTER=(:)
   for ((i = _STAGE_AT + 1; i < ${#_STAGE_WORDS[@]}; i++)); do
     word="${_STAGE_WORDS[i]}"
@@ -535,7 +535,7 @@ _credential_filter_sed() {
   done
   _CREDENTIAL_BLOB=0
   local lines='^[0-9$,]+p$' show='^/([^/\\]+)/p$' delete='^/([^/\\]+)/d$'
-  local wildcard='(\.|\]|\))\\?[*+{]'
+  local wildcard='(\.|\]|\)|\\[SwW])\\?[*+{]|^\.$'
   IFS=';' read -r -a steps <<<"$script"
   for step in ${steps[@]+"${steps[@]}"}; do
     step="${step#"${step%%[! ]*}"}"
@@ -544,8 +544,7 @@ _credential_filter_sed() {
     elif [ "$quiet" = 1 ] && [[ "$step" =~ $show ]]; then
       matches+=("-$regex" "${BASH_REMATCH[1]}")
     elif [ "$quiet" = 0 ] && [[ "$step" =~ $delete ]]; then
-      _FILTER=(grep "-v$regex" "${BASH_REMATCH[1]}")
-      return
+      deleted+=("-$regex" "${BASH_REMATCH[1]}")
     elif [[ "$step" == s[/\|#,]* ]]; then
       lhs="${step:2}" && lhs="${lhs%%"${step:1:1}"*}"
       # `s/^[^=]*=//` takes away the name; `s/=.*//` the value. So a wildcard
@@ -558,7 +557,9 @@ _credential_filter_sed() {
       return
     fi
   done
-  if [ "$shown" = all ]; then
+  if [ "${#deleted[@]}" -gt 0 ]; then
+    _FILTER=(grep -v "${deleted[@]}")
+  elif [ "$shown" = all ]; then
     _FILTER=()
   elif [ "${#matches[@]}" -gt 0 ]; then
     _FILTER=(grep "${matches[@]}")
@@ -675,10 +676,11 @@ _credential_survives() {
   fi
 }
 
+_credential_in_time() { [ "$((SECONDS - _CREDENTIAL_START))" -le "$_CREDENTIAL_SECONDS_MAX" ]; }
+
 _credential_step() {
   _CREDENTIAL_STEPS=$((_CREDENTIAL_STEPS + 1))
-  [ "$_CREDENTIAL_STEPS" -le "$_CREDENTIAL_STEPS_MAX" ] &&
-    [ "$((SECONDS - _CREDENTIAL_START))" -le "$_CREDENTIAL_SECONDS_MAX" ]
+  [ "$_CREDENTIAL_STEPS" -le "$_CREDENTIAL_STEPS_MAX" ] && _credential_in_time
 }
 
 # Scan the command text a stage's shell runs. What the stage or that text
@@ -698,6 +700,7 @@ _credential_scan() {
   while IFS= read -r line; do
     # Captured output is used, not shown.
     [ "${line:0:1}" = 0 ] || continue
+    _credential_in_time || return 1
     # The first field is the flag, not a stage.
     IFS=$'\036' read -r -a stages <<<"$line"
     for ((i = 1; i < ${#stages[@]}; i++)); do
