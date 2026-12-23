@@ -1342,10 +1342,7 @@ case "$-" in
     # Any raw untracked scan there asks Git to walk the whole tree, which is slow
     # enough to wedge agent turns. Integrations can expose safer front doors; raw
     # inspection must be scoped to a pathspec.
-    if _protected_bare_git_scan_candidate "$AGENTGUARD_CMD_TRIMMED"; then
-      # Keep the common path cheap: most commands never enter the scanner above.
-      _block_protected_bare_git_untracked_scans
-    fi
+    _block_protected_bare_git_command "$AGENTGUARD_CMD_TRIMMED"
 
     # Block rm -rf on dangerous paths, warn on all other rm -rf.
     case "$_GUARD_RM_RF" in
