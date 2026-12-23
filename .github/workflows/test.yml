@@ -17,8 +17,10 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@87bcdf0f9fd0c3e82100eb94c3f6e28f66f43b3b
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       matrix-set: full
       profiles: base,jq,python
       # The suites are CPU-bound and the emulator is the slowest leg. Give it all
@@ -46,7 +48,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@87bcdf0f9fd0c3e82100eb94c3f6e28f66f43b3b
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@c311a7d2c282c84726771e77258807dbe3cd6390
 
   opencode:
     name: Public OpenCode adapter (${{ matrix.version }})
