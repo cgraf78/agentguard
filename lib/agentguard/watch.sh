@@ -939,16 +939,23 @@ _hook_watch_command_start() {
 # prefilter keeps every other command free of the scan, and only fragments
 # naming the command are tokenized.
 _hook_watch_launch() {
-  local option="$1" command="$2" sub="${3:-}" needle fragment found=0 detached=0
-  local i n word option_seen help
+  local option="$1" command="$2" sub="${3:-}" needle detached=0
   _HOOK_WATCH_DETACHED=0
   needle="${sub:-$command}"
   case "${AGENTGUARD_CMD_TRIMMED:-}" in *"$needle"*) ;; *) return 1 ;; esac
   _hook_load_command_classifier || return 1
-  if [ "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT+x}" != x ] ||
-    [ "$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT" != "$AGENTGUARD_CMD_TRIMMED" ]; then
-    _hook_cache_executable_fragments "$AGENTGUARD_CMD_TRIMMED"
+  _hook_scan_code_first "$AGENTGUARD_CMD_TRIMMED" _hook_watch_launch_in || return 1
+  # stderr: the setlocale warning from the scan's local C locale.
+  if [ "$detached" = 1 ] || _hook_watch_text_detaches "$needle" "${sub:+$command}" 2>/dev/null; then
+    _HOOK_WATCH_DETACHED=1
   fi
+  return 0
+}
+
+# Look for the launch in fragments $1. Shares _hook_watch_launch's variables.
+_hook_watch_launch_in() {
+  local fragment found=0 i n word option_seen help
+  detached=0
   while IFS= read -r fragment; do
     case "$fragment" in
       *"$needle"*) ;;
@@ -984,11 +991,6 @@ _hook_watch_launch() {
         nohup | setsid) detached=1 ;;
       esac
     done
-  done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
-  [ "$found" = 1 ] || return 1
-  # stderr: the setlocale warning from the scan's local C locale.
-  if [ "$detached" = 1 ] || _hook_watch_text_detaches "$needle" "${sub:+$command}" 2>/dev/null; then
-    _HOOK_WATCH_DETACHED=1
-  fi
-  return 0
+  done <<<"$1"
+  [ "$found" = 1 ]
 }
