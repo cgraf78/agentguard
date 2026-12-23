@@ -190,7 +190,7 @@ _assert_file_content() {
   local desc="$1" expected="$2" path="$3"
   if [[ -f "$path" ]]; then
     local actual
-    actual=$(cat "$path")
+    actual=$(<"$path")
     if [[ "$actual" == "$expected" ]]; then
       _pass "$desc"
     else

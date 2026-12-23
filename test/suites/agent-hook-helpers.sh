@@ -197,19 +197,32 @@ _apply_patch_json=$(jq -n --arg patch \
     "*** End Patch")" \
   '{"tool_input":$patch}')
 
+# Capture files for _run_hook_env. They live outside $TEST_TMPDIR, which hooks
+# use as TMPDIR, so checks for leftover hook temp files never see them.
+_HOOK_CAPTURE_DIR=$(_tmpdir)
+_HOOK_CAPTURE_SEQ=0
+
 # Run a hook with controlled env. Captures stdout into $HOOK_STDOUT, stderr
 # into $HOOK_STDERR, and exit code into $HOOK_EXIT. The environment is taken from
 # the caller's `_RUN_HOOK_ENV` array (env(1) operands: NAME=value entries and
 # `-u NAME` removals); the thin wrappers below differ only in that array.
+#
+# The suites run hooks thousands of times, so nothing here runs a program
+# besides env, which becomes the hook. The mktemp, cat, and rm calls this once
+# made took about as long as the hook itself on macOS CI. Each call gets fresh
+# file names, so a process that outlives its hook cannot write into a later
+# capture. A subshell inherits the counter, so the name also holds $BASHPID, or
+# a random number on Bash 3.2, which has no BASHPID. The suite's exit cleanup
+# removes the files.
 _run_hook_env() {
   local hook="$1" input="${2:-}"
   # shellcheck disable=SC2034
   HOOK_STDOUT=""
   HOOK_STDERR=""
   HOOK_EXIT=0
-  local out_file err_file in_file
-  out_file=$(mktemp "$TEST_TMPDIR/out.XXXXXX")
-  err_file=$(mktemp "$TEST_TMPDIR/err.XXXXXX")
+  local capture
+  _HOOK_CAPTURE_SEQ=$((_HOOK_CAPTURE_SEQ + 1))
+  capture="$_HOOK_CAPTURE_DIR/${BASHPID:-$$-$RANDOM}.$_HOOK_CAPTURE_SEQ"
   if [ -n "$input" ]; then
     # Feed stdin from a file, not a pipe: a hook that legitimately exits
     # without reading stdin (the permission-request gate answers `{}` and
@@ -217,17 +230,14 @@ _run_hook_env() {
     # nowhere to write, and under pipefail its SIGPIPE (141) masquerades as
     # the hook's exit status. A file has no writer to kill, so the reported
     # status is always the hook's own.
-    in_file=$(mktemp "$TEST_TMPDIR/in.XXXXXX")
-    printf '%s' "$input" >"$in_file"
-    env "${_RUN_HOOK_ENV[@]}" "$hook" <"$in_file" >"$out_file" 2>"$err_file" || HOOK_EXIT=$?
-    rm -f "$in_file"
+    printf '%s' "$input" >"$capture.in"
+    env "${_RUN_HOOK_ENV[@]}" "$hook" <"$capture.in" >"$capture.out" 2>"$capture.err" || HOOK_EXIT=$?
   else
-    env "${_RUN_HOOK_ENV[@]}" "$hook" >"$out_file" 2>"$err_file" </dev/null || HOOK_EXIT=$?
+    env "${_RUN_HOOK_ENV[@]}" "$hook" >"$capture.out" 2>"$capture.err" </dev/null || HOOK_EXIT=$?
   fi
   # shellcheck disable=SC2034
-  HOOK_STDOUT=$(cat "$out_file")
-  HOOK_STDERR=$(cat "$err_file")
-  rm -f "$out_file" "$err_file"
+  HOOK_STDOUT=$(<"$capture.out")
+  HOOK_STDERR=$(<"$capture.err")
 }
 
 _run_hook() {
