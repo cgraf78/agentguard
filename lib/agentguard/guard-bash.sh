@@ -315,8 +315,12 @@ _pre_bash_fragment_backgrounded() {
 
 _pre_bash_warn_long_sleep() {
   _hook_tool_runs_in_background && return 0
+  local agent longer='use your runtime'"'"'s background execution if it has one (e.g. Claude Code run_in_background)'
+  _hook_agent_name agent
   # shellcheck disable=SC2016 # Backticks are literal Markdown for the agent.
-  _hook_warn 'Long foreground sleep (60s or more) blocks this agent turn. To wait for a concrete condition, use `wait-until` (e.g. `wait-until --file PATH --timeout 90`, or --pattern/--in, --pid, --cmd). For a longer wait, use your runtime'"'"'s background execution if it has one (e.g. Claude Code run_in_background) instead of a long foreground sleep or polling your own output files.'
+  [ "$agent" != pi ] || longer='give `wait-until` a larger --timeout, in the foreground,'
+  # shellcheck disable=SC2016 # Backticks are literal Markdown for the agent.
+  _hook_warn 'Long foreground sleep (60s or more) blocks this agent turn. To wait for a concrete condition, use `wait-until` (e.g. `wait-until --file PATH --timeout 90`, or --pattern/--in, --pid, --cmd). For a longer wait, '"$longer"' instead of a long foreground sleep or polling your own output files.'
 }
 
 if _pre_bash_needs_classifier "$AGENTGUARD_CMD_TRIMMED"; then
@@ -1053,11 +1057,16 @@ esac
 # Codex keeps long processes as polled sessions. A detached run is wrong
 # everywhere. Advice by default; AGENTGUARD_WATCH_BLOCK=1 blocks instead.
 _pre_bash_watch_advice() {
-  local agent message='' chain='' block=1
+  local agent how message='' chain='' block=1
   _hook_flag_disabled "${AGENTGUARD_WATCH:-}" && return 0
   _hook_load_watch_github || return 0
   _hook_watch_launch '--wait|-w' git pr-watch || return 0
   _hook_agent_name agent
+  case "$agent" in
+    # No background mode and no default timeout: the call itself waits.
+    pi) how='alone in the foreground and without a timeout' ;;
+    *) how="using your shell tool's background or yield option (a long command keeps running as a session you can poll)" ;;
+  esac
   # A push or pull-request creation chained with the watcher in one call
   # is checked first: in the foreground the watcher dies at the tool
   # timeout, and in the background post-bash sees the call before the
@@ -1069,7 +1078,7 @@ _pre_bash_watch_advice() {
       message="run \`$chain\` in the foreground first, then \`git pr-watch --wait\` as its own Bash call with run_in_background: true. In the foreground the watcher is killed at the tool timeout, and in the background the command runs after this hook has already checked it, so it is neither recorded nor re-armed."
     else
       block=0
-      message="run \`$chain\` first, then \`git pr-watch --wait\` as its own call, using your shell tool's background or yield option. Chained into one call, the watcher holds the call open, so the push or new pull request is seen only when the watcher ends, too late to be recorded or re-armed."
+      message="run \`$chain\` first, then \`git pr-watch --wait\` as its own call, $how. Chained into one call, the watcher holds the call open, so the push or new pull request is seen only when the watcher ends, too late to be recorded or re-armed."
     fi
   elif [ "$_HOOK_WATCH_DETACHED" = 1 ]; then
     # The remedy is the runtime's own background execution. Muse refuses
@@ -1078,7 +1087,7 @@ _pre_bash_watch_advice() {
     if [ "$agent" = claude ]; then
       message='run `git pr-watch --wait` attached, without `&`, nohup, setsid, or disown, as its own Bash call with run_in_background: true.'
     else
-      message='run `git pr-watch --wait` attached, without `&`, nohup, setsid, or disown: use your shell tool'"'"'s background or yield option (a long command keeps running as a session you can poll) instead.'
+      message="run \`git pr-watch --wait\` attached, without \`&\`, nohup, setsid, or disown, $how."
     fi
     message="$message A detached watcher keeps running with nobody receiving its result, yet the Stop hook counts it as watching."
   else

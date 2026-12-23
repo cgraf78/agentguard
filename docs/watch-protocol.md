@@ -194,7 +194,8 @@ turn ends; a subagent's own Stop enforces nothing.
   behind a command that records or re-arms (`git push`, a `git pr-*` stack
   or create command, `gh pr create|new|ready|reopen|update-branch`, as in
   `git push && git pr-watch --wait`) gets advice to run that command in the
-  foreground and the watcher alone in the background, a block on Claude
+  foreground and the watcher alone in the background (on Pi, as its own
+  foreground call), a block on Claude
   Code under `AGENTGUARD_WATCH_BLOCK=1` and a warning elsewhere: in the
   foreground the watcher dies at the tool timeout, and in the background
   post-bash sees the call before the push or the new pull request exists.
@@ -350,6 +351,8 @@ missed one, and the producer's push-race guard covers an early check).
   when the turn has one. The shell fallback still gives the command to run.
   An explicit hint or extension watcher command takes precedence. Claude
   Code uses its native background completion with `run_in_background: true`.
+  Pi's shell has no background mode and no default timeout, so on Pi every
+  text names a watcher alone in the foreground, without a timeout.
 
 ### Repositories without CI
 
