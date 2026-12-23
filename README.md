@@ -758,7 +758,7 @@ To add a new managed agent runtime:
   pointless when the host notifies on completion. A sleep backgrounded with
   `&` (alone or in a backgrounded list or pipeline), a tool call the host runs
   in the background (Claude Code `run_in_background`, Grok
-  `is_background`), and `sleep` text
+  `is_background` or its `monitor` tool), and `sleep` text
   inside quotes, heredocs, or `echo` stay
   silent. The check is pure Bash string work on the fast path; the background
   flag costs one `jq` call, and only after a long sleep has matched.

@@ -91,7 +91,7 @@ their values and the `payload` stay native to each runtime:
 | --- | --- | --- | --- | --- |
 | Claude Code, Muse | `PreToolUse` / `PostToolUse` | snake_case | `Bash` | `Edit`, `Write`, ... |
 | Codex | `PreToolUse` / `PostToolUse` | snake_case | `Bash` | `apply_patch` (patch in `tool_input.command`) |
-| Grok | `pre_tool_use` / `post_tool_use` | camelCase (`toolInput`) | `Bash`, `run_terminal_command` | `Edit`, `Write`, `search_replace` |
+| Grok | `pre_tool_use` / `post_tool_use` | camelCase (`toolInput`) | `Bash`, `run_terminal_command`, `monitor` | `Edit`, `Write`, `search_replace`; by model preset also `hashline_edit`, `apply_patch`, `Delete` |
 | OpenCode | `PreToolUse` / `PostToolUse` | snake_case (adapter envelope) | `Bash` | `Edit`, `Write`, `MultiEdit` (tools no guard inspects keep OpenCode's native names and arguments) |
 | Pi | `PreToolUse` / `PostToolUse` | snake_case (adapter envelope) | `Bash` | `Edit`, `Write` (other tools keep Pi's names and arguments); a call made by a script has `parent_tool_use_id` |
 

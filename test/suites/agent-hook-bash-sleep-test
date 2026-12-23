@@ -128,6 +128,12 @@ _assert_sleep_silent "is_background: sleep 300" \
   '{"toolName":"run_terminal_command","toolInput":{"command":"sleep 300","is_background":true}}'
 _run_hook "$PRE_BASH" '{"toolName":"run_terminal_command","toolInput":{"command":"sleep 300","is_background":false}}'
 _assert_contains "is_background false: warns" "$SLEEP_WARNING" "$HOOK_STDERR"
+# Its monitor tool has no such flag, because it never holds the turn. Only the
+# tool's name says so, not the word in a command.
+_assert_sleep_silent "Grok monitor: sleep loop" \
+  '{"toolName":"monitor","toolInput":{"command":"while :; do date; sleep 300; done"}}'
+_run_hook "$PRE_BASH" '{"toolName":"run_terminal_command","toolInput":{"command":"echo \"monitor\"; sleep 300"}}'
+_assert_contains "the word monitor in a command: warns" "$SLEEP_WARNING" "$HOOK_STDERR"
 # An explicit false is still a foreground call.
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"sleep 300","run_in_background":false}}'
 _assert_contains "run_in_background false: warns" "$SLEEP_WARNING" "$HOOK_STDERR"
