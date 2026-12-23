@@ -1750,6 +1750,10 @@ _assert_eq "AGENTGUARD_WATCH_BLOCK=1: a chained push blocks on Claude" "2 chain"
   "$(_launch claude "git push && git pr-watch --wait" true)"
 _assert_eq "AGENTGUARD_WATCH_BLOCK=1: a chained push only warns elsewhere" "0 chain" \
   "$(_launch codex "git push && git pr-watch --wait")"
+_assert_eq "AGENTGUARD_WATCH_BLOCK=1: text that only looks like a comment hides no launch" "2 foreground" \
+  "$(_launch claude $'echo a |(cat <<E\nit\'s\nE\n)\necho \'a # b\'; git pr-watch --wait 12')"
+_assert_eq "AGENTGUARD_WATCH_BLOCK=1: such a launch keeps its place before a disown" "2 detached" \
+  "$(_launch claude $'[[ "x ]] # y" =~ (x ]] # y) ]]; git pr-watch --wait 12 &\ndisown' true)"
 _assert_eq "AGENTGUARD_WATCH_BLOCK=1: a mention in echo passes" "0 none" "$(_launch claude "echo git pr-watch --wait 12")"
 WATCH_ENV=(LC_ALL=xx_XX.UTF-8)
 _launch claude "git pr-watch --wait 12 &" true >/dev/null
@@ -2030,9 +2034,9 @@ if [ "$(id -u)" != 0 ] && [ "$(bash -c 'echo ${BASH_VERSINFO[0]}')" -ge 4 ]; the
     "$(_hook_shells "$POST_BASH" claude "$(_payload ls "a b")")"
   # A read-only gh call and a merge without obligations take the gh prefilter
   # and the classifier, and nothing more.
-  _assert_eq "post-bash, gh pr view: exact shell count" 14 \
+  _assert_eq "post-bash, gh pr view: exact shell count" 13 \
     "$(_hook_shells "$POST_BASH" claude "$(_payload "gh pr view 12" "")")"
-  _assert_eq "post-bash, gh pr merge without watch state: exact shell count" 14 \
+  _assert_eq "post-bash, gh pr merge without watch state: exact shell count" 13 \
     "$(_hook_shells "$POST_BASH" claude "$(_payload "gh pr merge 12 --squash" "")")"
 else
   echo "  SKIP: hook shell counts (root ignores PS4, or no BASHPID)"

@@ -207,9 +207,7 @@ Only the pane terminal's foreground agent can change the mark, so agents it
 launches cannot clear it early. Both commands come from
 [tmux-tools](https://github.com/cgraf78/tmux-tools), but child lifecycle
 tracking and bells do not require the pane marker or audit logging.
-Herdr retains its native agent indicators. Separately,
-`claude-templates` enables a Claude-specific maintenance hook when that
-command is installed.
+Herdr retains its native agent indicators.
 
 Hive Memory's backend CLI jobs set `HIVE_MEMORY_HOOK_ACTIVE=1`. For every
 agent type, these jobs neither ring nor change terminal attention, even when
