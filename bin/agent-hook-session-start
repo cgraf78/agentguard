@@ -48,15 +48,40 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 }
 # END GENERATED LAUNCHER BOOTSTRAP
 
+# Print the first lines of a VCS status, or say that it took too long. The host
+# stops this hook after about 10 seconds and drops everything it collected,
+# startup memory included, so a slow status may only use a part. Its output goes
+# through a file: a pipe would stay open as long as anything it started lives.
+_session_status() {
+  local out status=0
+  # shellcheck disable=SC2094 # separate descriptors: written first, then read.
+  if ! out=$(mktemp "${TMPDIR:-/tmp}/agentguard-status.XXXXXX" 2>/dev/null) ||
+    ! { exec 8>"$out" 9<"$out"; } 2>/dev/null; then
+    echo '(unknown: no temporary file for the status)'
+    return 0
+  fi
+  # Open but unlinked, so nothing is left behind if the host kills the hook.
+  rm -f -- "$out"
+  _hook_timeout_prefix 3 0.5
+  "${_HOOK_TIMEOUT_PREFIX[@]}" "$@" >&8 2>/dev/null </dev/null 8>&- 9<&- || status=$?
+  case "$status" in
+    124 | 137) echo '(unknown: status took more than 3 seconds)' ;;
+    *) head -20 <&9 ;;
+  esac
+  exec 8>&- 9<&-
+}
+
 # Detect repo type and check for uncommitted changes.
 # Ordered by preference: sl (Sapling) > git > jj (Jujutsu).
 changes=''
 if command -v sl >/dev/null 2>&1 && sl root >/dev/null 2>&1; then
-  changes=$(sl status 2>/dev/null | head -20)
+  changes=$(_session_status sl status)
 elif command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
-  changes=$(git status --porcelain 2>/dev/null | head -20)
+  # Without optional locks: `git status` otherwise holds index.lock while it
+  # refreshes the index, and another agent's `git add` in this checkout fails.
+  changes=$(_session_status git --no-optional-locks status --porcelain)
 elif command -v jj >/dev/null 2>&1 && jj root >/dev/null 2>&1; then
-  changes=$(jj status 2>/dev/null | head -20)
+  changes=$(_session_status jj status)
 fi
 if [ -n "$changes" ]; then
   _hook_context "Uncommitted changes:

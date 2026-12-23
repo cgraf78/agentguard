@@ -2147,7 +2147,7 @@ _agentguard_direct_simple_fragment_command_word() {
   _word_after_last "$word" / base
   case "$base" in
     "!" | if | then | elif | while | until | do | else | coproc | \
-      command | builtin | exec | time | noglob | \
+      command | builtin | exec | time | noglob | nocorrect | \
       env | sudo | doas | nohup | nice | timeout | xargs | \
       bash | sh | zsh | fish | eval | wait-until)
       return 1
@@ -2178,7 +2178,8 @@ _agentguard_plain_fragment_command_word() {
         ;;
     esac
     case "$base" in
-      "" | "!" | if | then | elif | while | until | do | else | coproc | command | builtin | exec | time | noglob)
+      "" | "!" | if | then | elif | while | until | do | else | coproc | command | builtin | exec | time | \
+        noglob | nocorrect)
         ((i++))
         continue
         ;;
@@ -2961,7 +2962,8 @@ _word_is_command_prefix() {
   local word
   _clean_command_word "$1" word
   case "$word" in
-    "" | "(" | "{" | "!" | if | then | elif | while | until | do | else | coproc | builtin | noglob)
+    "" | "(" | "{" | "!" | if | then | elif | while | until | do | else | coproc | builtin | \
+      noglob | nocorrect)
       return 0
       ;;
   esac
@@ -2973,6 +2975,19 @@ _word_is_git_executable() {
   _clean_command_word "$1" word
   case "$word" in
     git | */git)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Whether global git option $1 takes its value from the next word. Every parser
+# that looks for the subcommand must step over that word, or it reads the value
+# as the subcommand and no git guard matches.
+_git_option_takes_word() {
+  case "$1" in
+    -C | -c | --git-dir | --work-tree | --namespace | --exec-path | --config-env | \
+      --attr-source | --shallow-file)
       return 0
       ;;
   esac
@@ -3646,15 +3661,16 @@ _protected_bare_git_context() {
         explicit_context=1
         ((i++))
         ;;
-      --work-tree | --bare)
+      --work-tree)
+        explicit_context=1
+        i=$((i + 2))
+        continue
+        ;;
+      --bare)
         explicit_context=1
         ;;
       --work-tree=*)
         explicit_context=1
-        ;;
-      -c | --config-env | --namespace | --exec-path)
-        i=$((i + 2))
-        continue
         ;;
       --config-env=* | --namespace=* | --exec-path=*)
         ;;
@@ -3664,6 +3680,9 @@ _protected_bare_git_context() {
         break
         ;;
       -*)
+        if _git_option_takes_word "$word"; then
+          ((i++))
+        fi
         ;;
       *)
         break
@@ -4328,19 +4347,11 @@ _git_subcommand_resolve_uncached() {
 
   while [ "$i" -lt "${#words[@]}" ]; do
     _clean_command_word "${words[$i]}" word
+    if _git_option_takes_word "$word"; then
+      i=$((i + 2))
+      continue
+    fi
     case "$word" in
-      -C | -c | --git-dir | --work-tree | --namespace | --exec-path)
-        i=$((i + 2))
-        ;;
-      -C?*)
-        ((i++))
-        ;;
-      --git-dir=* | --work-tree=* | --namespace=* | --exec-path=*)
-        ((i++))
-        ;;
-      --bare | --literal-pathspecs | --glob-pathspecs | --noglob-pathspecs | --icase-pathspecs | --no-optional-locks | --no-pager | --paginate)
-        ((i++))
-        ;;
       --)
         return 1
         ;;

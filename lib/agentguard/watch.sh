@@ -917,8 +917,11 @@ _hook_watch_command_start() {
   [ "$word" = "$command" ] || return 1
   for ((k++; k < n; k++)); do
     _clean_command_word "${_HOOK_WATCH_WORDS[k]}" word
+    if _git_option_takes_word "$word"; then
+      k=$((k + 1))
+      continue
+    fi
     case "$word" in
-      -C | -c | --git-dir | --work-tree | --namespace | --exec-path) k=$((k + 1)) ;;
       -*) ;;
       *) break ;;
     esac
