@@ -285,7 +285,13 @@ diff:-BEGIN\n-BODY\n-BODY\n-END\n after
 numbered lines:1\tBEGIN\n2\tBODY\n3\tBODY\n4\tEND\n after
 legacy headers:BEGIN\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nBODY\nEND\n after
 no end:BEGIN\nBODY\nBODY\n\" after
+source code:k = "BEGIN\\n"\n    "BODY\\n"\n    "BODY\\n"\n    "END\\n"; after
 CASES
+# A header in one field and a footer in a later one are not one key.
+redact_fields="$redact_begin"$'\x1f'"kept"$'\x1f'"$redact_end"
+_assert_eq "redact key: field separators are never part of one" "2" \
+  "$(printf '%s' "$redact_fields" |
+    LC_ALL=C sed -E -f "$AGENTGUARD_ROOT/lib/agentguard/telemetry-redact.sed" | tr -cd '\037' | wc -c | tr -d ' ')"
 # A quoted header in source code is not a key, and its quote must survive.
 redact_text="if text == \"$redact_begin\": x = \"a\\\\b\""
 _fresh_root

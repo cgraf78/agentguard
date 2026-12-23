@@ -37,8 +37,10 @@ s/(^|[^A-Za-z0-9]|\\[bfnrt]|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\[[0-9;]*[mK])(eyJ
 # Private keys. A backslash counts only together with the letter it escapes: one
 # taken alone could be the start of \" and would break the JSON. First a whole
 # key on one line, with its line breaks escaped, whatever headers or diff and
-# line-number columns it carries; then one whose end is missing.
-s#(-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----)(\\+[nrtu/]|-{0,4}[^"\\-])*-?(-----END )#\1[redacted]\4#g
+# line-number columns it carries, or as one quoted string per line in source
+# code. It stops at a control character, which separates the writer's fields.
+# Then a key whose end is missing.
+s#(-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----)(\\+[nrtu/]|\\\\n\\"(\\[nrt]|[ +])*\\"|-{0,4}[^"\\[:cntrl:]-])*-?(-----END )#\1[redacted]\5#g
 s#(-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----)(\\+[nrt/]|[A-Za-z0-9+/= ])+#\1[redacted]#g
 # The same on lines of its own.
 /-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----/,/-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----/s#^[-+ ]?[A-Za-z0-9+/=]{16,}$#[redacted]#
