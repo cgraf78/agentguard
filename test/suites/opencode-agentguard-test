@@ -630,6 +630,18 @@ await check("translates Bash, edit, multiedit, write, patch, and MCP payloads", 
   }
 });
 
+await check("gives hooks readable JSON for half a surrogate pair", async () => {
+  clearLog();
+  const hooks = await plugin();
+  const content = "x\uD800y \\ud800 \u{1F600}";
+  await hooks["tool.execute.before"](
+    { tool: "write", sessionID: "surrogate", callID: "w1" },
+    { args: { filePath: "b.txt", content } },
+  );
+  const entry = logs().find((item) => item.hook === "agent-hook-pre-edit");
+  assert.equal(entry.payload.tool_input.content, "x\uFFFDy \\ud800 \u{1F600}");
+});
+
 await check("does not run inherited shell startup code before a hook", async () => {
   clearLog();
   fs.rmSync(startupMarker, { force: true });
