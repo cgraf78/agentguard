@@ -1,5 +1,10 @@
 # Shared Integration Support
 
+`hook-process.js` starts AgentGuard's hooks from JavaScript and judges their
+answers. It is not installed. An adapter is one file, so
+`support/sync-hook-bootstrap` copies this text into each; edit it here and run
+that command.
+
 `reconcile-hooks.jq` is the provider-owned refresh operation for declarative
 AgentGuard hook fragments. It accepts the runtime name as `$agent`, the live
 settings document through `--slurpfile d`, and the current native fragment

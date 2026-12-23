@@ -168,6 +168,9 @@ protocol suite would let the copies drift independently.
 
 1. Add `integrations/<name>/` with a `README.md`, a row in the asset table above,
    and one native fragment (`hooks.json`, `hooks.toml`, or a plugin adapter).
+   A JavaScript adapter defines `HOST`, holds the marker pair of the generated
+   hook process code, and has an `adapter` row in
+   `support/launcher-bootstrap.manifest`; run `support/sync-hook-bootstrap`.
 2. End every `agent-hook-pre-*` command with the refusal that the other
    fragments use, and add the runtime to `agent-hook-start-test`.
 3. Self-identify with `AGENTGUARD_NAME=<name>` in every hook command. Add

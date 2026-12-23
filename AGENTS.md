@@ -29,8 +29,9 @@ protocol). AgentGuard never mutates an agent's configuration.
   `support/secure-launcher.sh.template`,
   `support/script-resolver.sh.template`, and
   `support/guard-start.sh.template` into the launchers listed in
-  `support/launcher-bootstrap.manifest`. After template or manifest
-  edits, run `support/sync-hook-bootstrap`; the test runner's `--check`
+  `support/launcher-bootstrap.manifest`, and the JavaScript adapters' hook
+  process code from `integrations/_shared/hook-process.js`. After editing
+  any of these, run `support/sync-hook-bootstrap`; the test runner's `--check`
   rejects stale copies.
 - README is user-facing; contracts live in `docs/telemetry.md` and
   `docs/watch-protocol.md`. Don't add plan or spec scratch under `docs/`.

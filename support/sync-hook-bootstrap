@@ -30,6 +30,12 @@ replace_generated_block() {
       replacement[++replacement_count] = $0
       next
     }
+    # A second start before the end: the end marker is lost, and everything up
+    # to the next one, perhaps code of the file itself, would be dropped.
+    replacing &&
+      $0 ~ "^[[:space:]]*" comment " BEGIN GENERATED " marker_pattern " BOOTSTRAP$" {
+      exit
+    }
     !replacing &&
       $0 ~ "^[[:space:]]*" comment " BEGIN GENERATED " marker_pattern " BOOTSTRAP$" {
       if (!replaced) {
@@ -217,6 +223,23 @@ make_adapter_block() {
   } >"$block"
 }
 
+# The shared source is copied as it is, so anything that would damage the copy or
+# the markers around it has to be refused before a file is touched.
+adapter_source_valid() {
+  if [[ ! -f "$adapter_source" || ! -r "$adapter_source" ]]; then
+    printf '%s\n' "missing shared adapter source: $adapter_source" >&2
+    return 1
+  fi
+  if [[ ! -s "$adapter_source" || -n "$(tail -c 1 "$adapter_source")" ]]; then
+    printf '%s\n' "shared adapter source is empty or has no final newline: $adapter_source" >&2
+    return 1
+  fi
+  if grep -Eq '^[[:space:]]*// (BEGIN|END) GENERATED ' "$adapter_source"; then
+    printf '%s\n' "shared adapter source contains a generated-block marker: $adapter_source" >&2
+    return 1
+  fi
+}
+
 # Only shell files are parsed. An adapter needs Node.js, which this host may not
 # have; the adapter's own suite loads it.
 parses() {
@@ -310,8 +333,12 @@ for launcher in "$root"/bin/agent-hook-*; do
   require_launcher_entry "$relative_path" hook
 done
 
-for adapter in "$root"/share/agentguard/integrations/*/agentguard.js; do
-  [[ -e "$adapter" ]] || continue
+# Adapters are found by name and by content, so neither a missing block nor
+# another file name can hide a stale copy.
+for adapter in "$root"/share/agentguard/integrations/*/*; do
+  [[ -f "$adapter" ]] || continue
+  [[ "$adapter" == */agentguard.js ]] ||
+    grep -q '^// BEGIN GENERATED HOOK PROCESS BOOTSTRAP$' "$adapter" || continue
   require_launcher_entry "${adapter#"$root"/}" adapter
 done
 
@@ -358,10 +385,7 @@ for ((index = 0; index < expected_count; index++)); do
   relative_path=${expected_paths[index]}
   launcher="$root/$relative_path"
   if [[ "$relative_path" == *.js ]]; then
-    if [[ ! -f "$adapter_source" || ! -r "$adapter_source" ]]; then
-      printf '%s\n' "missing shared adapter source: $adapter_source" >&2
-      exit 1
-    fi
+    adapter_source_valid || exit 1
   elif [[ ! -f "$launcher" || ! -x "$launcher" ]]; then
     printf '%s\n' "missing or non-executable launcher: $relative_path" >&2
     exit 1
