@@ -1024,6 +1024,20 @@ _hook_gh_background_advice() {
   esac
 }
 
+# Store in the variable named by $1 how to run the watcher named by $2 (Markdown)
+# so that its result arrives. Pi's shell has no background mode and no default
+# timeout, so there the call itself waits and returns the result.
+_hook_gh_watch_how() {
+  local _wh_agent='' _wh_advice=''
+  _hook_agent_name _wh_agent
+  if [ "$_wh_agent" = pi ]; then
+    printf -v "$1" '%s' "with $2, alone in the foreground and without a timeout (your shell tool has no background mode; never \`&\`, nohup, setsid, or disown)"
+    return 0
+  fi
+  _hook_gh_background_advice _wh_advice
+  printf -v "$1" '%s' "in the background with $2 ($_wh_advice; never \`&\`, nohup, setsid, or disown)"
+}
+
 # Codex's shell returns a session ID without a completion notification. The
 # hook cannot see which MCP tools the turn actually has, so keep the shell
 # fallback and leave an extension's explicit watcher command in charge.
@@ -1095,7 +1109,7 @@ _hook_gh_fill_hint() {
 # --watch`. A `<labels>` token in the hint becomes `<pr>`: no pull request
 # is known here. Sets _HOOK_GH_WATCH_REMINDED. Callers de-duplicate.
 _hook_gh_checks_reminder() {
-  local watch="${1:-}" advice completion lead hint
+  local watch="${1:-}" agent advice completion lead hint
   lead='PR checks gate: if this pushed or opened a GitHub pull request, it is not done or green until its checks pass on the pushed commit.'
   _HOOK_GH_WATCH_REMINDED=1
   if [ -n "${AGENTGUARD_PR_WATCH_HINT:-}" ]; then
@@ -1108,12 +1122,16 @@ _hook_gh_checks_reminder() {
     watch='git pr-watch --wait'
   fi
   if [ -n "$watch" ]; then
-    _hook_gh_background_advice advice
-    _hook_remind "$lead ${completion}Watch them in the background with \`$watch <pr>\` ($advice; never \`&\`, nohup, setsid, or disown) and report pending or failing checks instead of calling it green."
+    _hook_gh_watch_how advice "\`$watch <pr>\`"
+    _hook_remind "$lead ${completion}Watch them $advice and report pending or failing checks instead of calling it green."
     return 0
   fi
   # shellcheck disable=SC2016 # Backticks are literal Markdown for the agent.
-  _hook_remind "$lead ${completion}"'Watch them in the background (`gh pr checks <pr> --repo <owner/repo> --watch --fail-fast`) and report pending or failing checks instead of calling it green.'
+  watch='`gh pr checks <pr> --repo <owner/repo> --watch --fail-fast`'
+  advice="in the background ($watch)"
+  _hook_agent_name agent
+  [ "$agent" != pi ] || _hook_gh_watch_how advice "$watch"
+  _hook_remind "$lead ${completion}Watch them $advice and report pending or failing checks instead of calling it green."
 }
 
 # _hook_gh_watch_pass <command-text> <output> <status|-> <background|-> [<watch-command>]
@@ -1161,6 +1179,7 @@ _hook_gh_checks_reminder() {
 _hook_gh_watch_pass() {
   local text="$1" output="$2" status="$3" background="$4" watch="${5:-}"
   local hint command advice completion key known lead reconcile=0 forget=0
+  local agent foreground='' how='in the background'
   _HOOK_GH_W_LABELS=''
   _HOOK_GH_W_RECONCILE_LABELS=''
   _HOOK_GH_WATCH_LABELS=''
@@ -1209,7 +1228,9 @@ _hook_gh_watch_pass() {
     # The hint is free text the Stop hook repeats: how to start a watcher.
     # A `<labels>` token in it is replaced by the pull requests a message
     # names.
-    hint="${AGENTGUARD_PR_WATCH_HINT:-${completion}Run \`${watch:-git pr-watch --wait} <labels>\` in the background (one run per repository, from its checkout) and act on its result when it exits.}"
+    _hook_agent_name agent
+    [ "$agent" != pi ] || how='alone in the foreground and without a timeout'
+    hint="${AGENTGUARD_PR_WATCH_HINT:-${completion}Run \`${watch:-git pr-watch --wait} <labels>\` $how (one run per repository, from its checkout) and act on its result when it exits.}"
     if [ -n "$known" ] && _hook_gh_status_attributable "$text" &&
       _hook_gh_status_attributable "${AGENTGUARD_CMD_TRIMMED:-$text}"; then
       forget=2
@@ -1286,8 +1307,11 @@ _hook_gh_watch_pass() {
       return 0
     fi
     _hook_gh_watch_commands command "${watch:-git pr-watch --wait}" "$_HOOK_GH_WATCH_LABELS"
-    _hook_gh_background_advice advice
-    _hook_remind "$lead ${completion}Watch them in the background with $command ($advice; never \`&\`, nohup, setsid, or disown) and act on its result when it exits; report pending or failing checks instead of calling it green. Restart it after every exit until it reports done, unless it reports a stall (report that instead); a foreground run is killed at the tool timeout and silently stops watching."
+    _hook_gh_watch_how advice "$command"
+    # Pi's own advice is a foreground run.
+    _hook_agent_name agent
+    [ "$agent" = pi ] || foreground='; a foreground run is killed at the tool timeout and silently stops watching'
+    _hook_remind "$lead ${completion}Watch them $advice and act on its result when it exits; report pending or failing checks instead of calling it green. Restart it after every exit until it reports done, unless it reports a stall (report that instead)$foreground."
     return 0
   fi
   # Otherwise once per prompt for the same command text: re-running it while

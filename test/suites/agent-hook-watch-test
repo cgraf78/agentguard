@@ -211,6 +211,11 @@ _new_sid
 RUN_PATH="$NO_WATCH_PATH" _run "$POST_BASH" claude "$(_payload "gh pr create --fill" "$URL")"
 _assert_eq "no git-pr-watch on PATH: no watch state" "" "$(ls "$STATE_ROOT/$SID/watch" 2>/dev/null)"
 _assert_contains "no git-pr-watch on PATH: today's reminder" "gh pr checks <pr>" "$(_context)"
+_assert_contains "no git-pr-watch on PATH: in the background" "Watch them in the background (\`gh pr checks" "$(_context)"
+_new_sid
+RUN_PATH="$NO_WATCH_PATH" _run "$POST_BASH" pi "$(_payload "gh pr create --fill" "$URL")"
+_assert_contains "no git-pr-watch on PATH, on Pi: a foreground call" \
+  "--fail-fast\`, alone in the foreground and without a timeout" "$(_context)"
 
 _new_sid
 WATCH_ENV=(AGENTGUARD_WATCH=0)
@@ -473,6 +478,15 @@ _run "$POST_BASH" claude "$(_payload "gh pr create --fill" "$URL")"
 _assert_contains "reminder: restart after every exit" "Restart it after every exit until it reports done" "$(_context)"
 _assert_contains "reminder on Claude: run_in_background" "Claude Code: run_in_background: true" "$(_context)"
 _assert_not_contains 'reminder on Claude keeps its native watcher advice' 'MCP watcher' "$(_context)"
+
+_new_sid
+_run "$POST_BASH" pi "$(_payload "gh pr create --fill" "$URL")"
+_assert_contains "reminder on Pi: a foreground call without a timeout" \
+  "\`git pr-watch --wait $URL\`, alone in the foreground and without a timeout" "$(_context)"
+_assert_not_contains "reminder on Pi: no background option" "in the background" "$(_context)"
+_assert_not_contains "reminder on Pi: does not warn about its own advice" "a foreground run is killed" "$(_context)"
+_assert_contains "saved hint on Pi: a foreground call" \
+  "alone in the foreground and without a timeout" "$(<"$(_session_tool)/tool")"
 
 _new_sid
 _run "$POST_BASH" codex "$(_string_payload "gh pr create --fill" "$URL"$'\n')"
@@ -1742,6 +1756,12 @@ for _agent in codex muse; do
     "shell tool's background or yield option" "$HOOK_STDERR"
   _assert_not_contains "detached advice on $_agent does not name run_in_background" "run_in_background" "$HOOK_STDERR"
 done
+for _cmd in 'setsid -f git pr-watch --wait 12' 'git push && git pr-watch --wait'; do
+  _launch pi "$_cmd" >/dev/null
+  _assert_contains "advice on Pi for '$_cmd': a foreground call" "alone in the foreground and without a timeout" "$HOOK_STDERR"
+  _assert_not_contains "advice on Pi for '$_cmd': no background option" "background or yield option" "$HOOK_STDERR"
+done
+_assert_eq "a plain foreground watch on Pi gets no advice" "0 none" "$(_launch pi 'git pr-watch --wait 12')"
 WATCH_ENV=(AGENTGUARD_WATCH_BLOCK=1)
 _assert_eq "AGENTGUARD_WATCH_BLOCK=1: detached blocks" "2 detached" "$(_launch codex "git pr-watch --wait 12 &")"
 _assert_eq "AGENTGUARD_WATCH_BLOCK=1: foreground blocks on Claude" "2 foreground" "$(_launch claude "git pr-watch --wait 12")"
