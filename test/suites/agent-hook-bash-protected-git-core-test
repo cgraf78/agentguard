@@ -326,6 +326,13 @@ _assert_eq "quoted git add -A: blocked" "2" "$HOOK_EXIT"
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"g\\it add -A"}}'
 _assert_eq "escaped git add -A: blocked" "2" "$HOOK_EXIT"
 
+# Options before `--git-dir` must not end the search for it with their value.
+# `-C` leaves the protected tree, so only `--git-dir` can block these.
+for _git_option in '--work-tree ~' '--work-tree=~' '-c a.b=c' '--config-env a.b=C' '--attr-source HEAD' '--namespace n' '--no-pager'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "git -C ~/.normal-git-repo $_git_option --git-dir ~/.protected-bare-git add -A" '{tool_input: {command: $c}}')"
+  _assert_eq "git $_git_option --git-dir (protected) add -A: blocked" "2" "$HOOK_EXIT"
+done
+
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"cd /tmp && git add -A"}}'
 _assert_eq "git add -A after a sequenced command: blocked" "2" "$HOOK_EXIT"
 

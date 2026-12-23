@@ -1692,6 +1692,7 @@ for _case in \
   "claude^nohup git pr-watch --wait 12^true^0 detached" \
   "claude^setsid git pr-watch --wait 12^true^0 detached" \
   "claude^setsid -f git -C /tmp/repo pr-watch --wait 12^true^0 detached" \
+  "claude^setsid -f git --config-env a.b=C pr-watch --wait 12^true^0 detached" \
   "claude^git pr-watch --wait 12 & disown^true^0 detached" \
   "claude^git pr-watch --wait 12 2>&1 | tee /tmp/log^true^0 none" \
   "claude^git pr-watch --wait 12 &>/tmp/log^true^0 none" \
