@@ -58,6 +58,10 @@ is the status of the hook's last Hive Memory call when one ran, and a guard
 hook that failed internally keeps the last three lines of its stderr (the
 first internal error among them), at most 1024 bytes, as
 .BR error_tail .
+On Linux, a hook that took a second or more adds
+.BR slow :
+its CPU time and how long tasks on the host waited for memory, disk, and CPU
+meanwhile.
 .PP
 When a signal ends
 .BR agent-hook-post-edit (1)

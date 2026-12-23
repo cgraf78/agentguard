@@ -489,6 +489,31 @@ if [ -n "$_HOOK_PHASES_ON" ]; then
   unset _hook_launch_us
 fi
 
+# Where Linux reports how long its tasks waited for memory, disk, and CPU, and
+# those totals when this hook started. A slow record subtracts them to say
+# whether the hook or the host was slow (_hook_slow_json). Empty elsewhere.
+_HOOK_PRESSURE_DIR=/proc/pressure
+_HOOK_PRESSURE_START=''
+
+# Store the totals in the variable named by $1 as `memory io cpu` microseconds.
+# Builtins only: this runs in every hook.
+_hook_pressure_totals() {
+  local _pressure_name _pressure_total _pressure_all=''
+  for _pressure_name in memory io cpu; do
+    { read -r _ _ _ _ _pressure_total <"$_HOOK_PRESSURE_DIR/$_pressure_name"; } 2>/dev/null || return 1
+    _pressure_total="${_pressure_total#total=}"
+    case "$_pressure_total" in
+      '' | *[!0123456789]*) return 1 ;;
+    esac
+    _pressure_all+="$((10#$_pressure_total)) "
+  done
+  printf -v "$1" '%s' "$_pressure_all"
+}
+
+if [ -n "$_HOOK_PHASES_ON" ] && [ "${AGENTGUARD_TELEMETRY:-1}" != 0 ] && [ -r "$_HOOK_PRESSURE_DIR/memory" ]; then
+  _hook_pressure_totals _HOOK_PRESSURE_START || :
+fi
+
 # Return a stable Codex session key when Codex does not hand hooks a runtime
 # session id. Codex launches hook scripts as short-lived child processes, so $$
 # changes on every hook and is not suitable for per-session state such as

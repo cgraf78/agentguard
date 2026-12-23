@@ -544,6 +544,56 @@ _phases_sum_to_duration() {
     | (($sum - .duration_ms) | fabs) < 0.01' <<<"$1" >/dev/null
 }
 
+# A slow record says whether the hook worked or waited.
+if [ "$_env_bash_major" -ge 5 ] && [ -r /proc/self/stat ]; then
+  _slow_home="$(_tmpdir)"
+  _install_hook_fixture "$_slow_home" agent-hook-stop
+  echo 'sleep 1.1' >"$_slow_home/bin/agent-hook-stop-work"
+  _fresh_root
+  _run_hook "$_slow_home/bin/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  rec=$(_records)
+  _assert_eq "slow: a hook that slept has little CPU time" "true" \
+    "$(jq '.slow.cpu_ms | type == "number" and . < 900' <<<"$rec")"
+  _assert_eq "slow: host waits are recorded where the kernel has them" "true" "$(
+    jq --argjson has "$([ -n "$(cat /proc/pressure/memory 2>/dev/null)" ] && echo true || echo false)" \
+      'if $has then .slow.host_wait_ms | [.memory, .io, .cpu] | all(type == "number" and . >= 0)
+       else .slow | has("host_wait_ms") | not end' <<<"$rec"
+  )"
+  # An extension's IFS once cost the whole record.
+  echo 'sleep 1.1; IFS==' >"$_slow_home/bin/agent-hook-stop-work"
+  _fresh_root
+  _run_hook "$_slow_home/bin/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  _assert_eq "slow: recorded whatever IFS an extension left" "number" "$(jq -r '.slow.cpu_ms | type' <<<"$(_records)")"
+  echo 'sleep 1.1; _HOOK_TELEMETRY_TIMEOUTS=lint' >"$_slow_home/bin/agent-hook-stop-work"
+  _fresh_root
+  _run_hook "$_slow_home/bin/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  _assert_eq "slow: no CPU time after an exhausted budget" "lint false" \
+    "$(jq -r '"\(.timeouts[0]) \(.slow // {} | has("cpu_ms"))"' <<<"$(_records)")"
+  _fresh_root
+  _run_hook "$BIN_DIR/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
+  _assert_eq "slow: absent from a fast record" "true" "$(jq '.duration_ms >= 1000 or (has("slow") | not)' <<<"$(_records)")"
+fi
+
+# The totals come from `some avg10=... total=N`; anything else is no reading.
+_pressure_case() {
+  mkdir -p "$TEST_TMPDIR/pressure"
+  printf '%s' "$1" >"$TEST_TMPDIR/pressure/memory"
+  printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=5000\n' | tee "$TEST_TMPDIR/pressure/io" >"$TEST_TMPDIR/pressure/cpu"
+  AGENTGUARD_PROCESS_DETECT=0 bash -c '
+    source "$1"
+    _HOOK_PRESSURE_DIR="$2"
+    totals=none
+    _hook_pressure_totals totals
+    printf "%s" "$totals"
+  ' _ "$HELPERS" "$TEST_TMPDIR/pressure"
+}
+_assert_eq "slow: pressure totals are read" "70 5000 5000 " \
+  "$(_pressure_case $'some avg10=0.00 avg60=0.00 avg300=0.00 total=70\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=9\n')"
+_assert_eq "slow: an empty pressure file is no reading" "none" "$(_pressure_case '')"
+_assert_eq "slow: an unexpected pressure line is no reading" "none" "$(_pressure_case $'some avg10=0.00 avg60=0.00 avg300=0.00 total=1+1\n')"
+_assert_eq "slow: leading zeros are not octal" "8 5000 5000 " \
+  "$(_pressure_case $'some avg10=0.00 avg60=0.00 avg300=0.00 total=08\n')"
+
 if [ "$_env_bash_major" -ge 5 ]; then
   _fresh_root
   _run_hook "$BIN_DIR/agent-hook-stop" '{"hook_event_name":"Stop","session_id":"s"}'
