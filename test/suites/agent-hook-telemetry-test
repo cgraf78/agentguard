@@ -893,7 +893,9 @@ echo "=== hook records: error_tail ==="
 # probed above). An internal failure keeps the last three lines, where a
 # fatal Bash error lands, capped at 1 KiB in total.
 if [ "$_pre_bash_major" -gt 4 ] || { [ "$_pre_bash_major" -eq 4 ] && [ "$_pre_bash_minor" -ge 1 ]; }; then
-  err_home="$(_tmpdir)"
+  # The path is part of each error. A random one can look like the start of a
+  # token, here on purpose, and the text must survive the redaction then.
+  err_home="$(_tmpdir)/eyJ"
   _install_hook_fixture "$err_home" agent-hook-pre-bash
   printf '%s\n' 'for i in 1 2 3 4 5; do echo "line $i" >&2; done' \
     'echo "$agentguard_error_tail_unset_variable"' >"$err_home/bin/agent-hook-pre-bash-work"
