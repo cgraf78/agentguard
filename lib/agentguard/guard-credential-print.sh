@@ -472,6 +472,10 @@ _credential_filter_grep() {
   # a group (`\1`) any amount of time.
   repeats="${pattern//[!\{]/}"
   if [ "${#repeats}" -gt 1 ] || [[ "$pattern" =~ $costly ]]; then _FILTER=(:) && return; fi
+  # Not every grep has -z and -P. Splitting the lines beforehand does the
+  # same, and most Perl patterns mean the same with -E.
+  if [[ "$flags" == *z* ]]; then flags="${flags//z/}" _CREDENTIAL_SPLIT=1 _CREDENTIAL_BLOB=0; fi
+  [[ "$flags" != *P* ]] || flags="${flags//[PEF]/}E"
   _FILTER=(grep ${flags:+"-$flags"} -e "$pattern")
 }
 
@@ -601,7 +605,7 @@ _credential_filter_awk() {
 # file operand is already gone.
 _credential_stage_filter() {
   local i own="$1"
-  _FILTER=(:)
+  _FILTER=(:) _CREDENTIAL_SPLIT=0
   if [ -z "$_STAGE_CMD" ]; then
     # Only a redirection, after a group.
     [ "${#_STAGE_WORDS[@]}" -gt 0 ] || _FILTER=()
@@ -668,10 +672,11 @@ _credential_survives() {
     return 1
   else
     {
-      # This side of the pipe is its own process, so the limits end with it.
+      # This side of the pipe is its own process, so the limit ends with it.
+      # No limit on memory: Android's programs abort under one, and the
+      # arguments are too short to need much.
       ulimit -t 1
-      ulimit -v 300000
-      LC_ALL=C "${_FILTER[@]}"
+      if [ "$_CREDENTIAL_SPLIT" = 1 ]; then tr '\0' '\n'; else cat; fi | LC_ALL=C "${_FILTER[@]}"
     } 2>/dev/null | _credential_survives "$@"
   fi
 }
