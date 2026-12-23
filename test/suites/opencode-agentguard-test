@@ -1300,7 +1300,7 @@ await check("gives hooks the usual install directories on a minimal PATH", async
   ];
   let hooks;
   fs.renameSync(guard, `${guard}.saved`);
-  fs.writeFileSync(guard, `#!/bin/sh\nprintf '%s' "$PATH" >'${seen}'\nprintf '{}'\n`, {
+  fs.writeFileSync(guard, `#!/bin/sh\nwhile read -r _; do :; done\nprintf '%s' "$PATH" >'${seen}'\nprintf '{}'\n`, {
     mode: 0o755,
   });
   try {
