@@ -35,6 +35,7 @@ cat >"$test_root/hook-fixture.mjs" <<'HOOK_FIXTURE'
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -1260,11 +1261,21 @@ await check("treats a missing executable as advisory", async () => {
   const hookPath = path.join(home, ".local/bin/agent-hook-pre-bash");
   const savedConsoleError = console.error;
   const savedPath = process.env.PATH;
+  const savedAccess = fs.promises.access;
   const errors = [];
+  const probed = [];
   let hooks;
   fs.renameSync(hookPath, `${hookPath}.missing`);
   console.error = (...args) => errors.push(args.join(" "));
   process.env.PATH = path.join(root, "no-hooks-here");
+  // The lookup also covers system directories. Answer for those here, so a
+  // hook installed on the test machine is neither found nor run.
+  fs.promises.access = async (file, mode) => {
+    probed.push(file);
+    if (!file.startsWith(root)) throw new Error("not in this test");
+    return savedAccess(file, mode);
+  };
+  syncBuiltinESMExports();
   try {
     hooks = await plugin();
     await hooks["tool.execute.before"](
@@ -1275,7 +1286,21 @@ await check("treats a missing executable as advisory", async () => {
     assert.deepEqual(errors, [
       "[opencode-agentguard] agent-hook-pre-bash unavailable; skipping",
     ]);
+    assert.deepEqual(
+      probed.filter((file) => path.basename(file) === "agent-hook-pre-bash").map(path.dirname),
+      [
+        path.join(home, ".local/bin"),
+        path.join(root, "no-hooks-here"),
+        path.join(home, ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+      ],
+    );
   } finally {
+    fs.promises.access = savedAccess;
+    syncBuiltinESMExports();
     console.error = savedConsoleError;
     if (savedPath === undefined) {
       delete process.env.PATH;

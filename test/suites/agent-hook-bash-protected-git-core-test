@@ -19,8 +19,8 @@ _assert_contains "git status -uall: explains protected bare-Git status" \
   "protected bare-Git status" "$HOOK_STDERR"
 
 # The guard knows the protected launcher by what `git` resolves to. The PATH
-# the registered commands build must not let a system Git hide it: not when
-# the agent's own PATH lacks ~/.local/bin, nor when it is empty.
+# the registered commands build must not let a system Git hide it when the
+# agent's own PATH lacks ~/.local/bin.
 _protected_saved_path=$PATH
 _protected_tail="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 _protected_system=$(_tmpdir)
