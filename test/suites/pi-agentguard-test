@@ -117,6 +117,13 @@ async function context(pi, milliseconds = 10_000) {
   return message?.content ?? "";
 }
 
+// The start hook has finished, not only begun: until then a reload runs it again.
+const started = () =>
+  until(
+    () => globalThis[Symbol.for("agentguard.pi.sessions")].get(`s${session}`)?.starting === false,
+    "the start hook to finish",
+  );
+
 const gone = (pid, what, milliseconds) =>
   until(() => {
     try { process.kill(pid, 0); return false; } catch { return true; }
@@ -637,7 +644,7 @@ for (const [reason, entries, source] of [
 
 await check("a reload does not start the session again", async () => {
   await host().emit("session_start", { reason: "startup" });
-  await until(() => runs("session-start").length === 1, "the first start");
+  await started();
   const reloaded = host();
   await reloaded.emit("session_start", { reason: "reload" });
   await reloaded.emit("before_agent_start", { messageType: "user", prompt: "x" });
