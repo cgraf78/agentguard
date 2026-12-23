@@ -2200,7 +2200,8 @@ _agentguard_direct_simple_fragment_command_word() {
   case "$base" in
     "!" | if | then | elif | while | until | do | else | coproc | \
       command | builtin | exec | time | noglob | nocorrect | \
-      env | sudo | doas | nohup | nice | timeout | xargs | \
+      env | sudo | doas | nohup | nice | ionice | setsid | stdbuf | caffeinate | \
+      timeout | xargs | \
       bash | sh | zsh | fish | eval | wait-until)
       return 1
       ;;
@@ -2235,7 +2236,8 @@ _agentguard_plain_fragment_command_word() {
         ((i++))
         continue
         ;;
-      env | sudo | doas | nohup | nice | timeout | xargs)
+      env | sudo | doas | nohup | nice | ionice | setsid | stdbuf | caffeinate | \
+        timeout | xargs)
         return 1
         ;;
       -*)
@@ -3288,15 +3290,16 @@ _skip_privilege_wrapper() {
   _SKIP_WRAPPER_NEXT="$i"
 }
 
-# `nohup`, `nice`, and `timeout` are transparent execution wrappers: they
-# modify scheduling or signal behavior but the payload command is still the
+# These are transparent execution wrappers: they modify scheduling, sessions,
+# buffering, or signal behavior but the payload command is still the
 # security-relevant part.  Without unwrapping, `nohup rm -rf /` would have
 # command word `nohup` and the rm guard would never fire.
 _word_is_execution_wrapper() {
   local word
   _clean_command_word "$1" word
   case "$word" in
-    command | exec | time | nohup | */nohup | nice | */nice | timeout | */timeout | xargs | */xargs)
+    command | exec | time | nohup | */nohup | nice | */nice | timeout | */timeout | xargs | */xargs | \
+      ionice | */ionice | setsid | */setsid | stdbuf | */stdbuf | caffeinate | */caffeinate)
       return 0
       ;;
   esac
@@ -3308,6 +3311,7 @@ _word_is_execution_wrapper() {
 #   command, exec, time — a few options before the command
 #   nohup  — no options, next word IS the command
 #   nice   — optional -n ADJUSTMENT or -N shorthand before the command
+#   ionice, setsid, stdbuf, caffeinate — options before the command
 #   timeout — options, then one positional DURATION arg, then the command
 _skip_execution_wrapper() {
   local i="$1" wrapper word
@@ -3361,6 +3365,25 @@ _skip_execution_wrapper() {
             break
             ;;
         esac
+      done
+      ;;
+    ionice | setsid | stdbuf | caffeinate)
+      # Only these options take the next word (GNU long options may be
+      # shortened); a value may also be attached.
+      # `ionice -p` and `caffeinate -w` name processes and run nothing.
+      local takes_value
+      case "$wrapper" in
+        ionice) takes_value='^(-[a-z]*[cn]|--cl[a-z]*)$' ;;
+        setsid) takes_value='^$' ;;
+        stdbuf) takes_value='^(-[ioe]|--[ioe][a-z]*)$' ;;
+        caffeinate) takes_value='^-[a-z]*[tw]$' ;;
+      esac
+      while [ "$i" -lt "${#words[@]}" ]; do
+        _clean_command_word "${words[$i]}" word
+        [[ "$word" == -* ]] || break
+        ((i++))
+        [ "$word" != -- ] || break
+        [[ "$word" =~ $takes_value ]] && ((i++))
       done
       ;;
     timeout)

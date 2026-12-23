@@ -33,6 +33,13 @@ _assert_eq "/usr/bin/find .: blocked" "2" "$HOOK_EXIT"
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"sudo /usr/bin/find . -name foo"}}'
 _assert_eq "sudo /usr/bin/find .: blocked" "2" "$HOOK_EXIT"
 
+# A wrapper that lowers priority, detaches or changes buffering still runs it.
+for _wrapped in 'ionice -c3 grep -r foo ~' 'setsid grep -r foo ~' 'stdbuf -oL find . -name foo' \
+  'nice -n 19 ionice -c 3 grep -r foo ~' 'caffeinate -i find . -name foo'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+done
+
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"env -S '\''find . -name foo'\''"}}'
 _assert_eq "env -S find .: blocked" "2" "$HOOK_EXIT"
 

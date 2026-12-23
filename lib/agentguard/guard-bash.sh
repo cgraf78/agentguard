@@ -150,13 +150,12 @@ _pre_bash_needs_classifier() {
       man | info | top | htop | btop | atop | gdb | lldb | watch | \
       bash | sh | zsh | fish | env | eval | exec | \
       coproc | time | command | builtin | noglob | nocorrect | \
-      nohup | nice | timeout | xargs)
+      nohup | nice | ionice | setsid | stdbuf | caffeinate | timeout | xargs)
       return 0
       ;;
-    *pr-watch | setsid | stdbuf | caffeinate)
+    *pr-watch)
       # A `git-pr-watch` launch needs the classifier to see how it runs
-      # (`git pr-watch` already goes there as a git command), and so does
-      # one behind a wrapper the classifier keeps as the command word.
+      # (`git pr-watch` already goes there as a git command).
       case "$text" in
         *pr-watch*-w*) return 0 ;;
       esac
