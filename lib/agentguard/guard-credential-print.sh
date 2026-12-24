@@ -137,11 +137,19 @@ _credential_stage_load() {
 # behind assignments and wrappers such as `timeout 5`. Without a command, the
 # name is the last of `env` and `xargs`, which then do the work themselves.
 _credential_stage_command() {
-  local i
+  local i at runners=0
   _STAGE_CMD='' _STAGE_AT=0
   [ "${#_STAGE_WORDS[@]}" -gt 0 ] || return 1
   if _fragment_command_index_from_words "${_STAGE_WORDS[@]}"; then
     _STAGE_AT="$_FRAGMENT_COMMAND_INDEX"
+    # Behind the user's own runners, which can stand before a wrapper again. A
+    # few: each step copies the words, and a guard must not run out of time.
+    while [ "$((runners += 1))" -le 8 ] && _agentguard_is_runner "${_STAGE_WORDS[_STAGE_AT]}" &&
+      _runner_command_index "$_STAGE_AT" "${_STAGE_WORDS[@]}"; do
+      at="$_RUNNER_COMMAND_INDEX"
+      _fragment_command_index_from_words "${_STAGE_WORDS[@]:at}" || break
+      _STAGE_AT=$((at + _FRAGMENT_COMMAND_INDEX))
+    done
     _STAGE_CMD="${_STAGE_WORDS[_STAGE_AT]##*/}"
     return 0
   fi

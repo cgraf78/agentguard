@@ -737,6 +737,7 @@ EOF
   printf '%s\n' 'source "$AGENTGUARD_DESCRIPTOR_PROBE" || exit 2'
   cat "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh"
 } >"$descriptor_install/lib/agentguard/hook-command-classifier.sh"
+cp "$AGENTGUARD_ROOT/lib/agentguard/runners.sh" "$descriptor_install/lib/agentguard/"
 
 _run_descriptor_entry() {
   local kind="$1" mode="$2"
@@ -949,6 +950,7 @@ ln -s "$PRE_BASH" "$control_hook"
 cp "$CLASSIFY_COMMAND" "$control_classifier"
 cp "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh" \
   "$control_install/lib/agentguard/hook-command-classifier.sh"
+cp "$AGENTGUARD_ROOT/lib/agentguard/runners.sh" "$control_install/lib/agentguard/"
 cat >"$control_install/bin/agent-hook-pre-bash-work" <<'EOF'
 for _agentguard_control_name in FUNCNEST POSIXLY_CORRECT BASH_COMPAT BASH_XTRACEFD; do
   if [[ ${!_agentguard_control_name+x} ]]; then
