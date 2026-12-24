@@ -11,7 +11,8 @@
 #
 #   w<word>    a word, unquoted, without anything the shell would expand
 #   v<word>    the same, with an expansion left in it as written
-#              (in both, <FS> is a dollar sign that is plain text)
+#              (in both, <FS> is a dollar sign that is plain text, and \002 a
+#              line break, which separates commands in the script of a shell)
 #   I<target>  input redirected from <target>
 #   O<target>  standard output redirected to <target>
 #
@@ -55,7 +56,8 @@ function reset_word() { word[level] = ""; has[level] = var[level] = 0; redirect[
 function end_word(   w, r) {
   if (!has[level]) return
   w = word[level]; r = redirect[level]
-  gsub(/[\n\035\036\037]/, " ", w)
+  gsub(/[\002\035\036\037]/, " ", w)
+  gsub(/\n/, "\002", w)
   if (r != "") {
     if (r != "-") stage[level] = stage[level] r w US
   } else if (!started[level] && !var[level] && !quoted[level] && (w in joiner)) {
