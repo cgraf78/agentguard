@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# agent-hook-refusal-text-test — a refusal always says something.
+#
+# Codex and Muse run a tool call when its guard ends with 2 but writes nothing
+# to stderr. So no refusal may leave a guard without a text, whatever refused:
+# a hook extension can end with 2 without a word. This suite runs the exact
+# command of every guard that a runtime's fragment registers, and the Pi and
+# OpenCode adapters, with extensions that refuse silently.
+
+# shellcheck disable=SC1090,SC1091,SC2016 # dynamic helper path; literal shell text.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+echo ""
+echo "=== refusals carry a text ==="
+
+_text_home="$TEST_TMPDIR/refusal-text"
+_text_bin="$_text_home/.local/bin"
+mkdir -p "$_text_bin"
+# All of them: the adapters start others, which must not be the installed ones.
+for _text_hook in "$AGENTGUARD_ROOT"/bin/agent-hook-*; do
+  ln -s "$_text_hook" "$_text_bin/${_text_hook##*/}"
+done
+
+# _text_extension CODE — every guard gets an extension with this code.
+_text_extension() {
+  local hook
+  for hook in "$_text_bin"/agent-hook-pre-*; do
+    [[ $hook == *-work ]] || printf '%s\n' "$1" >"$hook-work"
+  done
+}
+
+# _text_registered RUNTIME — one line per guard: its name, a tab, its command.
+_text_registered() {
+  python3 -I - "$AGENTGUARD_ROOT/share/agentguard/integrations" "$1" <<'PY'
+import json, pathlib, re, sys, tomllib
+folder = pathlib.Path(sys.argv[1]) / sys.argv[2]
+toml = folder / "hooks.toml"
+hooks = tomllib.loads(toml.read_text()) if toml.exists() else json.loads((folder / "hooks.json").read_text())
+seen = set()
+for group in hooks["hooks"]["PreToolUse"]:
+    for hook in group["hooks"]:
+        name = re.search(r"agent-hook-pre-[a-z-]+", hook["command"])
+        if name and name.group() not in seen:
+            seen.add(name.group())
+            print(name.group() + "\t" + hook["command"])
+PY
+}
+
+# _text_payload GUARD — a call that nothing but the extension refuses.
+_text_payload() {
+  case "$1" in
+    *-edit) printf '{"tool_name":"Write","tool_input":{"file_path":"/tmp/agentguard-text","content":"x"}}' ;;
+    *-mcp) printf '{"tool_name":"mcp__server__read","tool_input":{}}' ;;
+    *-search*) printf '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"/tmp/agentguard-text","follow_symlinks":true}}' ;;
+    *) printf '{"tool_name":"Bash","tool_input":{"command":"true"}}' ;;
+  esac
+}
+
+# What the registered COMMAND of GUARD writes to stderr.
+_text_stderr() { # GUARD COMMAND
+  { _text_payload "$1" | env -u BASH_ENV HOME="$_text_home" PATH="$_text_bin:$PATH" TMPDIR="$TEST_TMPDIR" \
+    AGENTGUARD_TELEMETRY=0 sh -c "$2" >/dev/null; } 2>&1
+}
+
+_text_check() { # RUNTIME GUARD COMMAND WHAT
+  local err="$TEST_TMPDIR/refusal-text.err" status=0
+  _text_payload "$2" | env -u BASH_ENV HOME="$_text_home" PATH="$_text_bin:$PATH" TMPDIR="$TEST_TMPDIR" \
+    AGENTGUARD_TELEMETRY=0 sh -c "$3" >/dev/null 2>"$err" || status=$?
+  _assert_eq "$1, $2, $4: refused" 2 "$status"
+  _assert_contains "$1, $2, $4: with a reason" "without giving a reason" "$(cat "$err")"
+}
+
+while IFS='|' read -r _text_what _text_code; do
+  _text_extension "$_text_code"
+  for _text_runtime in claude codex grok muse; do
+    _text_count=0
+    while IFS=$'\t' read -r _text_guard _text_command; do
+      _text_check "$_text_runtime" "$_text_guard" "$_text_command" "$_text_what"
+      _text_count=$((_text_count + 1))
+    done < <(_text_registered "$_text_runtime")
+    _assert_eq "$_text_runtime: its guards were found" yes "$([ "$_text_count" -ge 2 ] && echo yes)"
+  done
+done <<'EOF'
+extension ends with 2|exit 2
+extension marks the call as refused|_HOOK_BLOCKED=1
+extension refuses with an empty text|_hook_block ''
+extension refuses after closing stderr|exec 2>/dev/null; _hook_block 'nobody reads this'
+EOF
+
+# A refusal that gives its reason gets no second one, however it gives it.
+while IFS='|' read -r _text_what _text_code; do
+  _text_extension "$_text_code"
+  while IFS=$'\t' read -r _text_guard _text_command; do
+    _assert_eq "$_text_guard, $_text_what: only its own reason" "BLOCKED: use the other tool" \
+      "$(_text_stderr "$_text_guard" "$_text_command" | grep -v '^$')"
+  done < <(_text_registered codex)
+done <<'EOF'
+plain reason|_hook_block 'use the other tool'
+reason and blank lines|_hook_block $'use the other tool\n\n\n\n\n'
+reason under an EXIT trap|trap ':' EXIT; _hook_block 'use the other tool'
+reason and no EXIT trap|trap - EXIT; _hook_block 'use the other tool'
+EOF
+
+# An EXIT trap of an extension does not turn an allowed call into a refused one.
+_text_extension "trap ':' EXIT"
+while IFS=$'\t' read -r _text_guard _text_command; do
+  _assert_eq "$_text_guard, EXIT trap: an allowed call stays allowed" "0" \
+    "$(_text_stderr "$_text_guard" "$_text_command" >/dev/null && echo 0)"
+done < <(_text_registered codex)
+
+# One reason only, too, where stderr cannot be captured: a file stands in the way.
+_text_state=$(find "$TEST_TMPDIR" "$_text_home" -type d -name '*-stderr' 2>/dev/null | head -1)
+_assert_contains "the folder for captured stderr was found" "-stderr" "$_text_state"
+rm -rf "${_text_state:?}"
+: >"$_text_state"
+while IFS=$'\t' read -r _text_guard _text_command; do
+  _text_extension "_hook_block 'use the other tool'"
+  _assert_eq "$_text_guard, no capture: only its own reason" "BLOCKED: use the other tool" \
+    "$(_text_stderr "$_text_guard" "$_text_command")"
+  _text_extension 'exit 2'
+  _text_check codex "$_text_guard" "$_text_command" "no capture"
+done < <(_text_registered codex)
+rm -f "$_text_state"
+
+# The adapters hand the text to their host, and have one of their own should a
+# guard say nothing after all.
+if command -v node >/dev/null 2>&1; then
+  # The adapters look below HOME first.
+  _text_silent="$TEST_TMPDIR/refusal-silent/.local/bin"
+  mkdir -p "$_text_silent"
+  for _text_hook in "$AGENTGUARD_ROOT"/bin/agent-hook-*; do
+    [[ $_text_hook == *-pre-bash ]] || ln -s "$_text_hook" "$_text_silent/${_text_hook##*/}"
+  done
+  printf '#!/bin/sh\ncat >/dev/null\n: >"$HOME/ran"\nexit 2\n' >"$_text_silent/agent-hook-pre-bash"
+  chmod +x "$_text_silent/agent-hook-pre-bash"
+  _text_extension 'exit 2'
+  for _text_runtime in pi opencode; do
+    cp "$AGENTGUARD_ROOT/share/agentguard/integrations/$_text_runtime/agentguard.js" "$TEST_TMPDIR/refusal-$_text_runtime.mjs"
+    for _text_guard_dir in "$_text_bin" "$_text_silent"; do
+      _text_reason=$(
+        cd "$TEST_TMPDIR" && env HOME="${_text_guard_dir%/.local/bin}" PATH="$_text_guard_dir:$PATH" TMPDIR="$TEST_TMPDIR" AGENTGUARD_TELEMETRY=0 \
+          node --input-type=module - "$TEST_TMPDIR/refusal-$_text_runtime.mjs" "$_text_runtime" <<'JS'
+const [file, runtime] = process.argv.slice(2);
+const adapter = await import(file);
+let reason;
+if (runtime === "pi") {
+  const handlers = {};
+  const api = new Proxy(
+    { getAllTools: () => [{ name: "bash", sourceInfo: { source: "builtin" } }], on: (e, h) => (handlers[e] ??= []).push(h) },
+    { get: (target, key) => target[key] ?? (() => undefined) },
+  );
+  adapter.default(api);
+  const sessionManager = { getSessionId: () => "text", getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] };
+  const ctx = { cwd: "/tmp", mode: "tui", hasUI: false, ui: { notify() {}, setStatus() {} }, sessionManager };
+  const call = { toolCallId: "text", toolName: "bash" };
+  for (const start of handlers.tool_execution_start ?? []) await start({ ...call, args: { command: "true" } }, ctx);
+  for (const judge of handlers.tool_call) {
+    const answer = await judge({ ...call, input: { command: "true" } }, ctx);
+    if (answer?.block) reason = answer.reason;
+  }
+} else {
+  const quiet = new Proxy(() => Promise.resolve({ data: {} }), { get: (target, key) => (key === "then" ? undefined : quiet) });
+  const hooks = await adapter.AgentGuardPlugin({ client: quiet, directory: "/tmp", worktree: "/tmp", project: { id: "text" } });
+  try {
+    await hooks["tool.execute.before"]({ tool: "bash", sessionID: "text", callID: "text" }, { args: { command: "true" } });
+  } catch (error) {
+    reason = error.message;
+  }
+}
+console.log(reason === undefined ? "ran" : reason.trim() ? "refused with a text" : "refused silently");
+process.exit(0);
+JS
+      )
+      _text_what="${_text_guard_dir%/.local/bin}"
+      _assert_eq "$_text_runtime, ${_text_what##*/}: refused with a text" "refused with a text" "$_text_reason"
+    done
+    _assert_eq "$_text_runtime: asked the silent guard" yes "$([ -f "$TEST_TMPDIR/refusal-silent/ran" ] && echo yes)"
+    rm -f "$TEST_TMPDIR/refusal-silent/ran"
+  done
+else
+  echo "  SKIP: node is not installed, so the Pi and OpenCode adapters are not tested here"
+fi
+
+_test_summary

@@ -85,6 +85,9 @@ _HOOK_EMITTED=''
 _HOOK_FAIL_CLOSED=''
 _HOOK_STDERR_FILE=''
 _HOOK_STDERR_FD=''
+# Set once a text is known to reach the host's stderr: when the captured lines
+# are replayed, or, without a capture, when _hook_block writes one.
+_HOOK_REASON_SEEN=''
 # Last captured stderr lines, and the copy _hook_exit keeps for the audit
 # record (`error_tail`) when the hook failed internally.
 _HOOK_STDERR_TAIL=''
@@ -248,6 +251,7 @@ _hook_release_stderr() {
   if [ -f "$file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       printf '%s\n' "$line" >&2
+      [[ "${line#BLOCKED:}" != *[![:space:]]* ]] || _HOOK_REASON_SEEN=1
       count=$((count + 1))
       if _hook_stderr_line_is_internal_error "$line"; then
         found=0
@@ -303,6 +307,11 @@ _hook_exit() {
     internal="a Bash runtime error"
   fi
   if [ -n "$_HOOK_FAIL_CLOSED" ]; then
+    # Codex and Muse run the call when a refusal has no text on stderr. An
+    # extension can refuse without a word, or after closing stderr.
+    if [ "$status" = 2 ] && [ -z "$internal" ] && [ -z "$_HOOK_REASON_SEEN" ]; then
+      _hook_block "a rule of ${_HOOK_SELF##*/} refused this call without giving a reason. Do not run it another way; tell the user."
+    fi
     case "$status" in
       0 | 2) ;;
       *) internal="${internal:+$internal and }exit status $status" ;;
@@ -993,6 +1002,7 @@ _hook_capture_stderr
 _hook_block() {
   _HOOK_BLOCKED=1
   _hook_telemetry_note _HOOK_TELEMETRY_BLOCKS "$1"
+  [ -n "$_HOOK_STDERR_FILE" ] || [[ "$1" != *[![:space:]]* ]] || _HOOK_REASON_SEEN=1
   printf 'BLOCKED: %s\n' "$1" >&2
 }
 
@@ -3982,6 +3992,9 @@ _hook_source_extension() {
   set --
   # shellcheck disable=SC1090
   source "$_hook_extension_file" || _hook_extension_status=$?
+  # An extension's own EXIT trap would replace the one that shows the reason of
+  # a refusal and confirms an allowed call.
+  [ -z "$_HOOK_FAIL_CLOSED" ] || trap _hook_exit EXIT
   # A guard notices an extension that Bash cannot parse by its error message.
   # Where that is not captured, such as on Bash 3.2, ask Bash.
   if [ "$_hook_extension_status" -ne 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -z "$_HOOK_STDERR_FILE" ] &&
