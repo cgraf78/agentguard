@@ -2305,12 +2305,12 @@ await check("V2 disposes prior registrations when setup partially fails", async 
   assert.equal(disposed, 1);
 });
 
-await check("V2 respects the session's directory and subpath", async () => {
+await check("V2 runs hooks in the session's directory below the project root", async () => {
   clearLog();
   const directory = path.join(root, "nested-project");
   fs.mkdirSync(directory);
   const callbacks = new Map();
-  const host = await v2({ session: { hook: async (name, callback) => { callbacks.set(`session.${name}`, callback); return { dispose: async () => {} }; }, get: async () => ({ agent: "build", location: { directory: root }, subpath: "nested-project" }) } });
+  const host = await v2({ session: { hook: async (name, callback) => { callbacks.set(`session.${name}`, callback); return { dispose: async () => {} }; }, get: async () => ({ agent: "build", location: { directory }, subpath: "nested-project" }) } });
   await host.registered.get("tool.execute.before")({ tool: "shell", sessionID: "nested", id: "nested", input: { command: "pwd" } });
   // macOS exposes temporary roots as /var while child cwd resolves /private/var.
   assert.equal(fs.realpathSync(logs().find((item) => item.hook === "agent-hook-pre-bash").cwd), fs.realpathSync(directory));
@@ -2378,7 +2378,7 @@ await check("V2 lifecycle envelopes drain Stop and SessionEnd once", async () =>
     }
   } }) } });
   await host.registered.get("session.prompt")({ sessionID: "life-v2", prompt: { text: "task" } });
-  for (const type of ["session.idle", "session.idle", "session.deleted"]) messages.push({ type, data: { sessionID: "life-v2" } });
+  for (const type of ["session.execution.succeeded", "session.execution.succeeded", "session.deleted"]) messages.push({ type, data: { sessionID: "life-v2" } });
   publish();
   const deadline = Date.now() + 3000;
   while (!logs().some((item) => item.hook === "agent-hook-session-end") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -2386,6 +2386,46 @@ await check("V2 lifecycle envelopes drain Stop and SessionEnd once", async () =>
   assert.equal(logs().filter((item) => item.hook === "agent-hook-stop").length, 1);
   assert.equal(logs().filter((item) => item.hook === "agent-hook-session-end").length, 1);
 });
+
+for (const [name, order] of [
+  // An automation, a goal, or a background result starts a turn by itself.
+  ["a turn that starts without a prompt", ["prompt", "started", "succeeded", "started", "succeeded"]],
+  // The next prompt is handled before the running turn's end arrives.
+  ["a turn whose prompt came before the last one ended", ["prompt", "started", "prompt", "succeeded", "started", "succeeded"]],
+]) {
+  await check(`V2 runs Stop once more for ${name}`, async () => {
+    clearLog();
+    const sessionID = "stop-per-turn";
+    const waiting = [];
+    let wake = () => {};
+    const host = await v2({ event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() {
+      signal.addEventListener("abort", () => wake(), { once: true });
+      while (!signal.aborted) {
+        if (waiting.length) yield waiting.shift();
+        else await new Promise((resolve) => { wake = resolve; });
+      }
+    } }) } });
+    const stops = () => logs().filter((item) => item.hook === "agent-hook-stop").length;
+    try {
+      for (const step of order) {
+        if (step === "prompt") {
+          await host.registered.get("session.prompt")({ sessionID, prompt: { text: "task" } });
+          continue;
+        }
+        waiting.push({ type: `session.execution.${step}`, data: { sessionID } });
+        wake();
+        if (step !== "succeeded") continue;
+        const wanted = stops() + 1;
+        const deadline = Date.now() + 5000;
+        while (stops() < wanted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(stops(), 2);
+    } finally {
+      await host.dispose();
+    }
+    assert.equal(stops(), 2);
+  });
+}
 
 await check("V2 delayed session lookup cannot start hooks after unload", async () => {
   clearLog();
@@ -2880,7 +2920,6 @@ await check("a V2 interrupted execution records Interrupt in place of Stop", asy
     await host.registered.get("session.prompt")({ sessionID, prompt: { text: "task" } });
     messages.push(
       { type: "session.execution.interrupted", data: { sessionID, reason: "user" } },
-      { type: "session.idle", data: { sessionID } },
       { type: "session.deleted", data: { sessionID } },
     );
     publish();
@@ -3043,7 +3082,7 @@ await check("a V2 superseded turn does not suppress the next turn's Stop", async
     await host.registered.get("session.prompt")({ sessionID, prompt: { text: "second" } });
     messages.push(
       { type: "session.execution.interrupted", data: { sessionID, reason: "superseded" } },
-      { type: "session.idle", data: { sessionID } },
+      { type: "session.execution.succeeded", data: { sessionID } },
       { type: "session.deleted", data: { sessionID } },
     );
     publish();
@@ -3210,6 +3249,47 @@ await check("V2 subagent activity is filed under its parent session", async () =
     removeRecorder();
   }
 });
+
+for (const [ending, data] of [
+  ["succeeded", {}], ["failed", { error: { type: "provider" } }], ["interrupted", { reason: "user" }],
+]) {
+  await check(`V2 closes a subagent whose turn ${ending} without waiting for unload`, async () => {
+    clearLog();
+    installRecorder();
+    const parent = `v2-parent-${ending}`;
+    const child = `v2-child-${ending}`;
+    const callbacks = new Map();
+    let publish;
+    const host = await v2({
+      session: {
+        hook: async (name, callback) => {
+          callbacks.set(name, callback);
+          return { dispose: async () => {} };
+        },
+        get: async ({ sessionID }) => ({
+          agent: "build",
+          location: { directory: sourceDirectory },
+          ...(sessionID === child ? { parentID: parent } : {}),
+        }),
+      },
+      event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() {
+        await new Promise((resolve) => { publish = resolve; signal.addEventListener("abort", resolve, { once: true }); });
+        if (!signal.aborted) yield { type: `session.execution.${ending}`, data: { sessionID: child, ...data } };
+      } }) },
+    });
+    try {
+      await callbacks.get("prompt")({ sessionID: parent, prompt: { text: "delegate" } });
+      await callbacks.get("prompt")({ sessionID: child, prompt: { text: "task" } });
+      publish();
+      const stop = await waitForAudit(parent, "SubagentStop");
+      assert.equal(stop.payload.agent_id, child);
+      assert.ok(!logs().some((record) => record.hook === "agent-hook-stop"));
+    } finally {
+      await host.dispose();
+      removeRecorder();
+    }
+  });
+}
 
 await check("a subagent leaves one telemetry session with the real hooks", async () => {
   // End to end through the real launchers: their EXIT traps write a decision
@@ -3707,7 +3787,6 @@ await check("V2 skips the stop guard for a failed turn", async () => {
     await host.registered.get("session.prompt")({ sessionID, prompt: { text: "task" } });
     messages.push(
       { type: "session.execution.failed", data: { sessionID, error: { type: "provider" } } },
-      { type: "session.idle", data: { sessionID } },
       { type: "session.deleted", data: { sessionID } },
     );
     publish();
@@ -4196,10 +4275,17 @@ if opencode_cli=$(type -P opencode); then
       OPENCODE_*) unset "$name" ;;
     esac
   done < <(compgen -e)
+  # The scripted model below is all these runs need.
+  export OPENCODE_DISABLE_MODELS_FETCH=1
   load_home="$test_root/load-home"
   load_plugins="$load_home/.config/opencode/plugins"
   load_marker="$test_root/global-plugin-loaded"
-  mkdir -p "$load_plugins" "$load_home/data" "$load_home/state" "$load_home/cache" "$load_home/tmp"
+  # A session that starts below the project's root, as in a package folder.
+  load_project="$load_home/project/package"
+  mkdir -p "$load_plugins" "$load_home/data" "$load_home/state" "$load_home/cache" "$load_home/tmp" \
+    "$load_home/.local" "$load_project"
+  git init -q "$load_home/project" || exit 1
+  ln -s "$fixture_bin" "$load_home/.local/bin"
   # Supporting modules stay outside discovery so the real runtime initializes
   # exactly one adapter instance through the characterization entrypoint.
   cp "$root/share/agentguard/integrations/opencode/agentguard.js" \
@@ -4208,6 +4294,35 @@ if opencode_cli=$(type -P opencode); then
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import AgentGuard from "../agentguard.mjs";
+
+// One turn of a scripted model: a shell call, then the end. Everything here comes
+// from the real runtime: the session's directory, the tool's name and input, and
+// the event that ends the turn.
+async function turn(ctx) {
+  const hooks = (sessionID) => {
+    const log = process.env.AGENTGUARD_TEST_HOOK_LOG;
+    if (!fs.existsSync(log)) return [];
+    return fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      .filter((record) => record.session === sessionID);
+  };
+  const session = await ctx.session.create({
+    model: { providerID: "scripted", id: "m" },
+    permissions: [{ action: "*", resource: "*", effect: "allow" }],
+  });
+  await ctx.session.prompt({ sessionID: session.id, text: "run pwd", prompt: { text: "run pwd" } });
+  const deadline = Date.now() + 20_000;
+  while (!hooks(session.id).some((record) => record.hook === "agent-hook-stop")) {
+    if (Date.now() > deadline) {
+      throw new Error(`no Stop hook after the turn; hooks: ${JSON.stringify(hooks(session.id))}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const seen = hooks(session.id);
+  const guard = seen.find((record) => record.hook === "agent-hook-pre-bash");
+  assert.equal(guard?.payload.tool_input.command, "pwd");
+  assert.equal(fs.realpathSync(guard.cwd), fs.realpathSync(process.env.AGENTGUARD_TEST_PROJECT));
+  assert.ok(seen.some((record) => record.hook === "agent-hook-post-bash"));
+}
 
 export default {
   id: "agentguard.characterization",
@@ -4246,8 +4361,12 @@ export default {
         assert.equal(result.output.output, `identity=opencode:${sessions[index].id}\n`);
       });
       await Promise.all(sessions.map((session) => ctx.session.remove({ sessionID: session.id })));
-      // This marker follows registration and actual concurrent shell execution.
-      fs.writeFileSync(marker, "configured");
+      // The runtime starts no turn before its plugins are set up. The marker
+      // follows registration, concurrent shell execution, and that turn.
+      turn(ctx).then(
+        () => fs.writeFileSync(marker, "configured"),
+        (error) => fs.writeFileSync(marker + ".error", String(error?.stack ?? error)),
+      );
       return dispose;
     } catch (error) {
       // The TUI can keep running after a plugin failure. Surface the cause
@@ -4274,8 +4393,13 @@ LOAD_PLUGIN
     2.*)
       # V2 inventory reads do not activate plugins. Exercise the normal TUI
       # startup under an owned terminal, with bounded process-group cleanup.
-      if ! python3 - "$load_home" "$load_marker" "$opencode_cli" <<'LOAD_V2'
+      if ! AGENTGUARD_TEST_PROJECT="$load_project" \
+        AGENTGUARD_TEST_HOOK_LOG="$test_root/native-hooks.jsonl" \
+        AGENTGUARD_TEST_HOOK_BEHAVIOR_DIR="$test_root/native-behaviors" \
+        python3 - "$load_home" "$load_marker" "$opencode_cli" <<'LOAD_V2'
 import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import pty
@@ -4283,9 +4407,52 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 home, marker, executable = sys.argv[1:]
+
+
+class Model(BaseHTTPRequestHandler):
+    """An OpenAI-compatible model that calls the shell once, then stops."""
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        called = any(message["role"] == "tool" for message in request["messages"])
+        if request.get("tools") and not called:
+            arguments = json.dumps({"command": "pwd", "description": "Print the directory"})
+            call = {"name": "shell", "arguments": arguments}
+            delta = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": call}]}
+            reason = "tool_calls"
+        else:
+            delta, reason = {"content": "done"}, "stop"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for part, finish in (({"role": "assistant", **delta}, None), ({}, reason)):
+            chunk = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                     "choices": [{"index": 0, "delta": part, "finish_reason": finish}]}
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+threading.Thread(target=model.serve_forever, daemon=True).start()
+Path(home, ".config/opencode/opencode.json").write_text(json.dumps({
+    "model": "scripted/m",
+    "update": "disable",
+    "share": "disabled",
+    "providers": {"scripted": {
+        "name": "scripted",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": f"http://127.0.0.1:{model.server_port}/v1", "apiKey": "none"},
+        "models": {"m": {"name": "m", "limit": {"context": 100000, "output": 1000},
+                         "capabilities": {"tools": True}}},
+    }},
+}))
 registration_error = Path(marker + ".error")
 env = os.environ.copy()
 env["TERM"] = "xterm-256color"
@@ -4293,11 +4460,11 @@ master, slave = pty.openpty()
 child = None
 capture = bytearray()
 try:
-    child = subprocess.Popen([executable, "--standalone"], cwd=home, env=env,
+    child = subprocess.Popen([executable, "--standalone"], cwd=env["AGENTGUARD_TEST_PROJECT"], env=env,
                              stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
     slave = None
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
     while not Path(marker).exists():
         if registration_error.is_file():
             detail = registration_error.read_text(errors="replace")

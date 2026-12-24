@@ -120,10 +120,10 @@ recorder's payload cap.
 | `session.compacted` / V2 `session.compaction.ended` | `PostCompact` |
 | `session.error` / V2 `session.execution.failed` | `StopFailure` |
 | `session.error` with `MessageAbortedError` / V2 `session.execution.interrupted` | `Interrupt` |
-| `session.idle` | `Stop`, unless that turn already recorded `StopFailure` or `Interrupt` |
+| `session.idle` / V2 `session.execution.succeeded` | `Stop`, unless that turn already recorded `StopFailure` or `Interrupt` |
 | `session.deleted` or unload | `SessionEnd` |
 | subagent prompt (child session) | `SubagentStart` on the parent |
-| subagent `session.idle`, or deletion mid-turn | `SubagentStop` on the parent |
+| end of a subagent's turn, however it ended, or deletion mid-turn | `SubagentStop` on the parent |
 
 Lifecycle records follow the guard lifecycle, so internal title, summary, and
 compaction sessions record no prompts or lifecycle events. An interrupted turn
@@ -131,7 +131,7 @@ is an `Interrupt`, not a failure, matching the runtimes that expose that event
 natively; it keeps the V1 native error or the V2 `reason`. `StopFailure` and
 `Interrupt` each end their turn in place of its `Stop` record, and, as in
 Claude Code, the stop guard does not run for that turn. A V2 `superseded`
-interruption names no turn and its turn never goes idle, so it is recorded
+interruption hands over to the next turn, which ends later, so it is recorded
 without suppressing the replacing turn's `Stop`. A failed MCP call reaches its
 post guard as `PostToolUseFailure`, matching its audit record, with the
 explicit error flag as well. A V2 background shell admitted as `running`
@@ -198,10 +198,9 @@ MCP permission failures in an opaque `Tool.Error`; without that cause, the
 adapter conservatively reports a failed MCP invocation, never a success.
 
 Prompt and lifecycle guidance enters typed model system parts, without changing
-user prompt text. Session locations and subpaths determine hook working
-directories. The server event stream uses V2 data envelopes for Stop and
-SessionEnd; unloading aborts the subscription, removes registrations, and drains
-started session lifecycles.
+user prompt text. Hooks run in the session's own directory. The server event
+stream uses V2 data envelopes for Stop and SessionEnd; unloading aborts the
+subscription, removes registrations, and drains started session lifecycles.
 
 A native background shell result marked `running` is admission, not completed
 execution. Its pre-hook runs normally, but the adapter does not run a completion
