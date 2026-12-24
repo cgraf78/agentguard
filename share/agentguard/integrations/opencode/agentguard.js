@@ -56,6 +56,15 @@ const V2_AUDIT_EVENTS = new Map([
   // Interrupt, and Claude reports no StopFailure for it, so keep the two apart.
   ["session.execution.interrupted", (data) => ["Interrupt", { reason: data.reason }]],
 ]);
+// V2 declares `session.idle` but never sends it: one of these ends a turn. They
+// are read as the V1 idle event, after the record above.
+const V2_TURN_ENDS = new Set([
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+]);
+// V2 events that the core handles under their own names.
+const V2_CORE_EVENTS = new Set(["session.created", "session.execution.started", "session.deleted"]);
 // Either event ends its turn abnormally and takes the place of that turn's
 // Stop record, on V1 and V2 alike.
 const ABNORMAL_TURN_ENDS = new Set(["StopFailure", "Interrupt"]);
@@ -1697,7 +1706,17 @@ export const AgentGuardPlugin = async ({
       if (!record) return Promise.resolve();
       record.touched = Date.now();
 
-      if (event.type === "session.idle") {
+      if (event.type === "session.execution.started") {
+        // V2 also starts a turn without a prompt, for an automation, a goal, or
+        // a background result. And a prompt can arrive before the turn ahead of
+        // it has ended, whose Stop then counts for the new one. Either way a
+        // generation that already had its Stop belongs to an earlier turn.
+        queue(record, async () => {
+          if (record.stoppedGeneration === record.generation && !isSubagent(sessionID)) {
+            record.generation += 1;
+          }
+        });
+      } else if (event.type === "session.idle") {
         queue(record, async () => {
           // OpenCode may emit duplicate idle events. Generation ownership makes
           // Stop exactly once without suppressing it after the next message.
@@ -1795,11 +1814,13 @@ export default {
       let record = sessions.get(sessionID);
       if (!record) {
         // Session location can differ from plugin location (worktrees/subpaths).
+        // Its directory is complete; `subpath` only repeats the part below the
+        // project's root.
         // Resolve once per session, not per tool, and share its core across calls.
         record = (async () => {
           const info = await ctx.session.get({ sessionID });
           lineage.learn(sessionID, info.parentID);
-          const directory = path.resolve(info.location.directory, info.subpath ?? ".");
+          const directory = info.location.directory;
           const record = { context: "" };
           record.hooks = await AgentGuardPlugin({
             directory,
@@ -1967,12 +1988,9 @@ export default {
           // so a child's first prompt already resolves to its parent.
           if (event.type === "session.created") lineage.learn(sessionID, event.data?.parentID);
           const translate = V2_AUDIT_EVENTS.get(event.type);
-          if (
-            !sessionID ||
-            (!translate &&
-              !["session.created", "session.idle", "session.deleted"].includes(event.type))
-          )
-            continue;
+          // A superseded turn hands over to the next one, which ends later.
+          const ended = V2_TURN_ENDS.has(event.type) && event.data.reason !== "superseded";
+          if (!sessionID || (!translate && !ended && !V2_CORE_EVENTS.has(event.type))) continue;
           // Do not lazily start lifecycles for unrelated sessions merely because
           // the server event stream observes them. Prompt/tool callbacks own it.
           const pending = sessions.get(sessionID);
@@ -1981,9 +1999,10 @@ export default {
           if (disposed) break;
           if (translate) {
             record.hooks[OBSERVE](sessionID, ...translate(event.data));
-            continue;
+            if (!ended) continue;
           }
-          await record.hooks.event({ event: { type: event.type, properties: { sessionID } } });
+          const type = ended ? "session.idle" : event.type;
+          await record.hooks.event({ event: { type, properties: { sessionID } } });
           if (event.type === "session.deleted") {
             await record.hooks.dispose();
             sessions.delete(sessionID);
