@@ -1,6 +1,5 @@
 // agentguard-managed:opencode-plugin
 
-import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { existsSync, constants as fsConstants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
@@ -39,6 +38,9 @@ const RESOURCE_TOOLS = new Map([
 ]);
 const CALL_TTL = 6 * 60 * 60 * 1_000;
 const MAX_CALLS = 1_024;
+// OpenCode starts an allowed command at once. A claim that no shell took by then
+// belongs to a call that something else stopped without telling the adapter.
+const SHELL_CLAIM_TTL = 10_000;
 const MCP_STATUS_TTL = 5_000;
 const MCP_STATUS_TIMEOUT = 1_000;
 // Bounds the one V1 parent lookup per session; past it the session stays
@@ -1794,6 +1796,50 @@ export const AgentGuardPlugin = async ({
   };
 };
 
+// V2's shell hook names a command but no session. Each shell call therefore
+// opens a claim, puts its command there once its guards allowed it, and the
+// shell that starts next with exactly that command takes the claim. Wrapping the
+// tools to carry the session instead would run them outside OpenCode's own call
+// context, which breaks its approvals and its handling of interrupted commands.
+function createShellClaims(lineage) {
+  let claims = [];
+  return {
+    // Open it before the guards run: a turn can end meanwhile, and the claim of
+    // its call must end with it instead of appearing afterwards.
+    open(sessionID, callID) {
+      const claim = { sessionID, callID };
+      claims.push(claim);
+      if (claims.length > MAX_CALLS) claims.shift();
+      return claim;
+    },
+    allow(claim, command) {
+      claim.command = command;
+      claim.expires = Date.now() + SHELL_CLAIM_TTL;
+    },
+    // Providers may number calls per conversation, so a call ID alone is not
+    // unique. Without one, all of the session's claims go: an interrupted call
+    // reports no end of its own, but its turn does.
+    release(sessionID, callID) {
+      claims = claims.filter(
+        (claim) =>
+          claim.sessionID !== sessionID || (callID !== undefined && claim.callID !== callID),
+      );
+    },
+    // The top-level session that started `command`, or "" when that is unknown
+    // or two sessions asked for the same command: no identity beats a wrong one,
+    // so neither of the two keeps its claim then.
+    take(command) {
+      const matches = claims.filter(
+        (claim) => claim.command === command && claim.expires > Date.now(),
+      );
+      const roots = new Set(matches.map((claim) => lineage.root(claim.sessionID)));
+      const taken = roots.size === 1 ? matches.slice(0, 1) : matches;
+      claims = claims.filter((claim) => !taken.includes(claim));
+      return roots.size === 1 ? [...roots][0] : "";
+    },
+  };
+}
+
 // V2 moved extension points into domains. Both hosts use the same guard and
 // lifecycle core; this boundary only translates the published 2.0.22 shapes.
 // Plugin.define is an identity function, so a local JS asset needs no SDK import.
@@ -1801,13 +1847,13 @@ export default {
   id: "agentguard",
   server: AgentGuardPlugin,
   async setup(ctx) {
-    const execution = new AsyncLocalStorage();
     const sessions = new Map();
     const registrations = [];
     const controller = new AbortController();
     // V2 gives each session its own core, so subagent links live here, shared
     // by every core, where a child's core can resolve its parent's session.
     const lineage = createLineage();
+    const shellClaims = createShellClaims(lineage);
     let disposed = false;
     const client = {
       mcp: {
@@ -1869,25 +1915,12 @@ export default {
     }
     try {
       registrations.push(
-        await ctx.tool.transform((editor) => {
-          // The shell domain omits session identity. Async scope must follow the
-          // executor, never the last observed pre-hook, because tools overlap.
-          for (const tool of editor.list()) {
-            editor.update(tool.id, (definition) => {
-              const execute = definition.execute;
-              definition.execute = function (input, context) {
-                return execution.run(context, () => execute.call(this, input, context));
-              };
-            });
-          }
-        }),
-      );
-      registrations.push(
         await ctx.shell.hook("create.before", (event) => {
           if (disposed) throw new Error("AgentGuard plugin is unloaded");
           event.env.AGENTGUARD_NAME = agentName();
-          const sessionID = execution.getStore()?.sessionID;
-          event.env.AGENTGUARD_SESSION_ID = sessionID ? lineage.root(sessionID) : "";
+          // Commands outside a tool call, such as a stored automation or the
+          // user's own, get an empty ID that masks an outer agent's identity.
+          event.env.AGENTGUARD_SESSION_ID = shellClaims.take(event.command);
         }),
       );
       registrations.push(
@@ -1927,12 +1960,20 @@ export default {
           // `automation.create` or `server.tool`, and reports that name here.
           // Guards know tools by their ID, which spells it with underscores.
           const tool = sanitizeMcpName(event.tool);
-          await record.hooks["tool.execute.before"]({ ...event, tool, callID: event.id }, output);
+          const claim = tool === "shell" && shellClaims.open(event.sessionID, event.id);
+          try {
+            await record.hooks["tool.execute.before"]({ ...event, tool, callID: event.id }, output);
+          } catch (error) {
+            if (claim) shellClaims.release(event.sessionID, event.id);
+            throw error;
+          }
           event.input = output.args;
+          if (claim) shellClaims.allow(claim, event.input?.command);
         }),
       );
       registrations.push(
         await ctx.tool.hook("execute.after", async (event) => {
+          shellClaims.release(event.sessionID, event.id);
           const record = await session(event.sessionID);
           const output =
             event.status === "completed"
@@ -2002,6 +2043,7 @@ export default {
           // Learn subagent links even for sessions no callback has touched yet,
           // so a child's first prompt already resolves to its parent.
           if (event.type === "session.created") lineage.learn(sessionID, event.data?.parentID);
+          if (V2_TURN_ENDS.has(event.type)) shellClaims.release(sessionID);
           const translate = V2_AUDIT_EVENTS.get(event.type);
           // A superseded turn hands over to the next one, which ends later.
           const ended = V2_TURN_ENDS.has(event.type) && event.data.reason !== "superseded";
