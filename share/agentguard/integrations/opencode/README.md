@@ -207,6 +207,12 @@ execution. Its pre-hook runs normally, but the adapter does not run a completion
 post-hook for that partial result. Later output from `shell_read`/`shell_wait` is
 not currently forwarded to the shell post-hook.
 
+An automation (`automation_create`, `automation_update`) can store a shell
+command that OpenCode runs later, outside any tool call. The shell guard judges
+the command when it is stored, and a refusal stops that call. The records keep
+the automation's own tool name, and the later runs have neither a guard nor a
+record. OpenCode's `automations` setting turns automations off.
+
 ## Configuration
 
 - `AGENTGUARD_OPENCODE_NAME` overrides the default `opencode` runtime identity

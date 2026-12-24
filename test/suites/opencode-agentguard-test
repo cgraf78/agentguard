@@ -2171,6 +2171,57 @@ await check("V2 discovers dynamically registered MCP servers", async () => {
   await host.dispose();
 });
 
+for (const tool of ["automation_create", "automation_update"]) {
+  await check(`V2 ${tool} passes a shell action to the shell guard`, async () => {
+    clearLog();
+    installRecorder();
+    const host = await v2();
+    try {
+      const before = host.registered.get("tool.execute.before");
+      const sessionID = `stored-${tool}`;
+      const call = (id, action) => ({ tool, sessionID, id, input: { name: "n", action } });
+      const shell = { type: "shell", command: "echo later" };
+      await before(call("allowed", shell));
+      await host.registered.get("tool.execute.after")({ ...call("allowed", shell), status: "completed", result: { output: "stored", metadata: {} } });
+      const guarded = logs().find((item) => item.hook === "agent-hook-pre-bash").payload;
+      assert.equal(guarded.tool_input.command, "echo later");
+      // Only stored so far: the record keeps the tool, and no hook sees a run.
+      const post = await waitForAudit(sessionID, "PostToolUse");
+      assert.equal(post.payload.tool_name, tool);
+      assert.equal(post.payload.tool_input.action.command, "echo later");
+      assert.ok(!logs().some((item) => item.hook === "agent-hook-post-bash"));
+      behavior("agent-hook-pre-bash", { exit: 2, stderr: "stored command denied" });
+      await assert.rejects(before(call("denied", shell)), /stored command denied/);
+      // A prompt, a script, and an update of another field store no command.
+      for (const action of [{ type: "prompt", prompt: "x" }, { type: "code", code: "1" }, undefined]) {
+        await before(call(`other-${action?.type}`, action));
+      }
+    } finally {
+      clearBehavior("agent-hook-pre-bash");
+      await host.dispose();
+      removeRecorder();
+    }
+  });
+}
+
+await check("V2 guards a tool called by its qualified name", async () => {
+  clearLog();
+  const host = await v2();
+  const before = host.registered.get("tool.execute.before");
+  const automation = { name: "n", action: { type: "shell", command: "echo later" } };
+  behavior("agent-hook-pre-bash", { exit: 2, stderr: "stored command denied" });
+  behavior("agent-hook-pre-mcp", { exit: 2, stderr: "server denied" });
+  try {
+    await assert.rejects(before({ tool: "automation.create", sessionID: "v2", id: "dotted-1", input: automation }), /stored command denied/);
+    await assert.rejects(before({ tool: "dynamic.query", sessionID: "v2", id: "dotted-2", input: {} }), /server denied/);
+    assert.equal(logs().find((item) => item.hook === "agent-hook-pre-mcp").payload.tool_name, "mcp__dynamic__query");
+  } finally {
+    clearBehavior("agent-hook-pre-bash");
+    clearBehavior("agent-hook-pre-mcp");
+    await host.dispose();
+  }
+});
+
 await check("V2 rejects unknown MCP tools when native inventory fails", async () => {
   const host = await v2({ mcp: { list: async () => { throw new Error("inventory offline"); } } });
   await assert.rejects(host.registered.get("tool.execute.before")({ tool: "dynamic_query", sessionID: "v2", id: "mcp", input: {} }), /inventory unavailable/);

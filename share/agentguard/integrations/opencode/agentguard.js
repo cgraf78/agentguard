@@ -19,6 +19,9 @@ const OBSERVE = Symbol("agentguard.observe");
 
 const INTERNAL_AGENTS = new Set(["title", "summary", "compaction"]);
 
+// V2 tools that store an action to run later.
+const AUTOMATION_TOOLS = new Set(["automation_create", "automation_update"]);
+
 // OpenCode's generic MCP helpers use different names from the server-prefixed
 // tools it synthesizes. Keep that vocabulary in one table so pre/post mapping
 // cannot silently drift between resource operations.
@@ -821,6 +824,11 @@ function directTarget(tool, args) {
   if (tool === "bash" || tool === "shell") {
     return { kind: "bash", name: "Bash", input: canonicalToolInput(tool, args) };
   }
+  // A V2 automation runs its shell command later, outside any tool call, so the
+  // moment it is stored is the only one at which a guard can refuse it.
+  if (AUTOMATION_TOOLS.has(tool) && args?.action?.type === "shell") {
+    return { kind: "bash", name: "Bash", input: { command: args.action.command }, stored: true };
+  }
   if (tool === "edit") {
     return { kind: "edit", name: "Edit", input: canonicalToolInput(tool, args) };
   }
@@ -896,8 +904,9 @@ function couldBeDynamicMcpTool(tool) {
 function auditTarget(tool, args, targets, directory) {
   // The audit trail holds one event per OpenCode call, not one per guard. A
   // single guarded identity keeps the canonical name its guard records carry;
-  // unguarded tools and multi-server fan-out keep OpenCode's native name.
-  if (targets?.length === 1) return targets[0];
+  // unguarded tools and multi-server fan-out keep OpenCode's native name, and so
+  // does a call that only stores a command: nothing has run yet.
+  if (targets?.length === 1 && !targets[0].stored) return targets[0];
   let direct;
   try {
     direct = directTarget(tool, args ?? {});
@@ -905,7 +914,7 @@ function auditTarget(tool, args, targets, directory) {
     // Arguments too malformed to normalize are kept verbatim: the request
     // still belongs in the trail even though its guard will refuse it.
   }
-  return direct
+  return direct && !direct.stored
     ? { ...direct, cwd: targetCwd(direct, directory) }
     : { kind: targets?.[0]?.kind, name: tool, input: args, cwd: directory };
 }
@@ -1364,6 +1373,8 @@ export const AgentGuardPlugin = async ({
   async function runPostHooks(sessionID, call, output, eventName = "PostToolUse") {
     const contexts = [...call.contexts];
     for (const target of call.targets) {
+      // The result of storing a command says nothing about running it.
+      if (target.stored) continue;
       const result = await advisory(
         rootOf(sessionID),
         hookFor(target.kind, "post"),
@@ -1912,7 +1923,11 @@ export default {
         await ctx.tool.hook("execute.before", async (event) => {
           const record = await session(event.sessionID);
           const output = { args: event.input };
-          await record.hooks["tool.execute.before"]({ ...event, callID: event.id }, output);
+          // OpenCode also runs a tool called by its qualified name, such as
+          // `automation.create` or `server.tool`, and reports that name here.
+          // Guards know tools by their ID, which spells it with underscores.
+          const tool = sanitizeMcpName(event.tool);
+          await record.hooks["tool.execute.before"]({ ...event, tool, callID: event.id }, output);
           event.input = output.args;
         }),
       );
@@ -1965,7 +1980,7 @@ export default {
             return;
           }
           await record.hooks["tool.execute.after"](
-            { ...event, callID: event.id, args: event.input },
+            { ...event, tool: sanitizeMcpName(event.tool), callID: event.id, args: event.input },
             output,
           );
           // isError is the legacy bridge's machine field, not part of Tool.Result.
