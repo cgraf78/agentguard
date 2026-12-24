@@ -36,7 +36,7 @@ is opinionated, so read it before you install.
 | **Block** | `rm -rf` on `/`, `~`, `$HOME`, its parent, `.`, or `..`; `sudo` and `doas`; `git reset --hard`; `git clean -f`; `git push --force` (`--force-with-lease` stays allowed), `--mirror`, and `--prune`; `chmod 777`; `kill` of PID 1, 0, or -1; interactive commands such as editors, `man`, `top`-style monitors, debuggers, and `watch`; [commands that would print a credential](#printed-credentials), such as a bare `env`; edits to `.env`, SSH keys, `*.pem`, `.netrc`, and credential files |
 | **Block (opinionated)** | `grep -r` (use `rg`), tree-walking `find` (use `fd`), and raw `git absorb` (use [`git absorb-and-rebase`](https://github.com/cgraf78/git-tools)) |
 | **Warn** | other `rm -rf`, `kill -9`, `killall`, `pkill`, world-writable `chmod`, a foreground `sleep` of 60 seconds or more (suggests `wait-until`, which ships with AgentGuard), credentials in command output, and repeated edits to one file (blocked after 10) |
-| **Remind** | review the diff before committing; commit-message format and public-repo leak checks on `git commit`; after a push or `gh pr create`, the pull request is not done until its checks pass (suggests [`git pr-watch`](https://github.com/cgraf78/git-tools) when it is installed) |
+| **Remind** | check for private details on `git commit`, in case the repository is public; after a push or `gh pr create`, the pull request is not done until its checks pass (suggests [`git pr-watch`](https://github.com/cgraf78/git-tools) when it is installed) |
 | **After edits** | format and lint edited files with sley and return findings to the agent; lint (without formatting) files a shell command rewrote in place with `sed -i`, `perl -i`, or a Python write (`AGENTGUARD_POST_EDIT_LINT=0` turns lint off; `AGENTGUARD_POST_EDIT_LINT_TIMEOUT`, default 20 s, caps lint per edit) |
 | **Record** | every hook event in the [audit log](#audit-telemetry) (`AGENTGUARD_TELEMETRY=0` turns it off) |
 | **Approve (opt-in)** | Claude Code's Bash and Monitor permission prompts in a `bypassPermissions` session, such as one for an `rm` whose target Claude cannot rule out (`AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` turns it on) |
@@ -774,10 +774,9 @@ To add a new managed agent runtime:
   It also blocks `kill` targeting PID `1`, `0`, or `-1`,
   `chmod 777`, Git or Sapling commit-authoring commands inside command
   substitutions, and the protected bare-Git scans described above. It warns on
-  `kill -9`/SIGKILL, `killall`, `pkill`, and world-writable `chmod` modes. It
-  reminds agents to run a review/simplify pass and inspect the final diff
-  before commit-class commands (metadata-only changes skip that reminder), and
-  adds commit-message format and public-repo leak reminders for `git commit`.
+  `kill -9`/SIGKILL, `killall`, `pkill`, and world-writable `chmod` modes. On
+  `git commit` it reminds agents to keep private details out of a public
+  repository.
   It warns, never blocks, on a foreground `sleep` totalling 60 seconds or more
   (GNU operands such as `300`, `5m`, `1h`, or `1.5m`, summed), pointing at
   `wait-until` or the runtime's background execution: a fixed sleep holds the
@@ -866,11 +865,8 @@ To add a new managed agent runtime:
 
 - `agent-hook-pre-edit` parses edited paths, blocks edits to secret and
   credential files (such as `.env`, SSH keys, `*.pem`, `credentials`, and
-  `.netrc`), reminds once per user prompt on
-  code/config edits to apply AGENTS.md design/workflow/code-style guidance plus
-  any loaded language-specific rule fragments, warns or blocks repeated edits to
-  the same file within the churn window unless bypassed
-  (`agentguard-churn-bypass on`, or
+  `.netrc`), warns or blocks repeated edits to the same file within the churn
+  window unless bypassed (`agentguard-churn-bypass on`, or
   `AGENTGUARD_EDIT_CHURN_BYPASS` in the hook environment), and leaves
   room for environment-specific generated-file or readonly-file guards.
 

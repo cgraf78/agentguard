@@ -429,7 +429,7 @@ else
   _hook_finish
 fi
 
-# --- Commit-review nudge helpers ---
+# --- Commit-authoring helpers ---
 
 _sl_amend_message_option_fragment() {
   local fragment="$1"
@@ -504,14 +504,6 @@ _sl_rewrites_commit_fragment() {
   fi
 
   return 1
-}
-
-# AgentGuard owns the generic safety reminder, while consumers own their
-# rule IDs, playbook routes, and naming conventions. Describe the behavior
-# to apply so this reusable hook cannot become coupled to one consumer's
-# generated-rule schema or require synchronized identifier renames.
-_commit_review_nudge() {
-  _hook_remind 'Consider running /review or /simplify on your changes before committing. For non-trivial work, follow the configured fresh-eyes review guidance. Review the final diff for correctness, scope, stale docs/tests, edge cases, and accidental unrelated changes.'
 }
 
 _vcs_authoring_fragment() {
@@ -659,7 +651,6 @@ _hook_run_guards() {
   _GUARD_GIT_PUSH_PRUNE=0
   _GUARD_TTY_REQUIRED=0
   _GUARD_GIT_COMMIT=0
-  _GUARD_SL_COMMIT=0
   _GUARD_VCS_AUTHORING_IN_EXPANSION=0
   _GUARD_RM_RF=""
   _GUARD_KILL=""
@@ -840,7 +831,7 @@ _hook_run_guards() {
             ((i++))
           done
         fi
-        # Detect git commit for review and public-repo reminders.
+        # Detect git commit for the public-repo reminder.
         [ "$_GUARD_GIT_COMMIT" -eq 0 ] &&
           _git_subcommand_is "$frag" "commit" && _GUARD_GIT_COMMIT=1
         ;;
@@ -848,16 +839,6 @@ _hook_run_guards() {
       # Standalone git-absorb binary (same policy as `git absorb` subcommand).
       git-absorb | */git-absorb)
         _GUARD_GIT_ABSORB=1
-        ;;
-
-      # Sapling commit detection for the review nudge. Native VCS hooks own
-      # readiness gates so human and agent workflows share one path.
-      # Matches commands that can create or rewrite submitted commits while
-      # excluding metadata-only and abort/preview operations.
-      sl | */sl)
-        if [ "$_GUARD_SL_COMMIT" -eq 0 ]; then
-          _sl_rewrites_commit_fragment "$frag" && _GUARD_SL_COMMIT=1
-        fi
         ;;
 
       # Block rm -rf on dangerous paths (/ ~ $HOME . ..), warn on all other rm -rf.
@@ -1052,17 +1033,14 @@ case "$_GUARD_RM_RF" in
     ;;
 esac
 
-# Native Git and Sapling hooks own the Sley readiness gate so humans and agents
-# run the same commit path. Agentguard only keeps the review nudge here.
-[ "$_GUARD_GIT_COMMIT" -eq 1 ] && _commit_review_nudge
-[ "$_GUARD_SL_COMMIT" -eq 1 ] && _commit_review_nudge
-
 if [ "$_GUARD_VCS_AUTHORING_IN_EXPANSION" -eq 1 ]; then
   _hook_block 'VCS commit-authoring commands inside command substitutions are not allowed. Put literal backticks in single-quoted data, or assign the title/body in a safely quoted script variable before invoking the outer command.'
 fi
 
+# Published private details cannot be taken back, so this reminder stays here.
+# General guidance on reviews, commit messages, and code style belongs to the
+# agent's own rules, and readiness checks to the native Git and Sapling hooks.
 if [ "$_GUARD_GIT_COMMIT" -eq 1 ]; then
-  _hook_remind 'This command is authoring a Git commit message. Follow the configured commit-message format.'
   _hook_remind 'If this commit targets a public repo, verify no private or environment-specific details leak into staged code, comments, tests, generated files, docs, or the commit message.'
 fi
 
