@@ -219,6 +219,12 @@ _hook_capture_stderr() {
   if { exec {capture_fd}>"$file"; } 2>/dev/null; then
     exec 2>&"$capture_fd" {capture_fd}>&-
     _HOOK_STDERR_FILE="$file"
+    # The time limit's copy of the real stderr (guard-limit.sh) would keep the
+    # agent waiting for a program that an extension left running.
+    if [ -n "${_HOOK_LIMIT_STDERR:-}" ]; then
+      exec {_HOOK_LIMIT_STDERR}>&-
+      _HOOK_LIMIT_STDERR=''
+    fi
   else
     exec {_HOOK_STDERR_FD}>&-
     _HOOK_STDERR_FD=''
@@ -351,6 +357,8 @@ _hook_exit() {
   if declare -F _hook_load_record >/dev/null && _agentguard_telemetry_enabled 2>/dev/null; then
     (_hook_load_record && _hook_telemetry_exit "$status") 2>/dev/null || :
   fi
+  # Last, because the steps above can hang as well.
+  ! declare -F _hook_limit_end >/dev/null || _hook_limit_end
   if [ "$status" = 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -n "$_HOOK_CONFIRM_ALLOW" ]; then
     exit 10
   fi

@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# agent-hook-time-limit-test — a guard that is stuck refuses the call.
+#
+# Most agents run the call when its guard takes longer than they wait. So every
+# guard has to answer before that, whatever keeps it: a program that hangs, a
+# loop, or an extension.
+
+# shellcheck disable=SC1090,SC1091,SC2016 # dynamic helper path; literal shell text.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+echo ""
+echo "=== guards end in time ==="
+
+_limit_home="$TEST_TMPDIR/time-limit"
+_limit_bin="$_limit_home/.local/bin"
+_limit_guards=(agent-hook-pre-bash agent-hook-pre-edit agent-hook-pre-mcp agent-hook-pre-search)
+mkdir -p "$_limit_bin" "$_limit_home/slow"
+for _limit_guard in "${_limit_guards[@]}"; do
+  ln -s "$AGENTGUARD_ROOT/bin/$_limit_guard" "$_limit_bin/$_limit_guard"
+done
+
+# A guard without a limit may not stop this suite. macOS has no `timeout`; an
+# alarm set by Perl stays with the program that replaces it.
+if command -v timeout >/dev/null 2>&1; then
+  _limit_wall=(timeout 60)
+else
+  _limit_wall=(perl -e 'alarm 60; exec @ARGV or exit 127')
+fi
+
+_limit_extension() { # CODE
+  local guard
+  for guard in "${_limit_guards[@]}"; do printf '%s\n' "$1" >"$_limit_bin/$guard-work"; done
+}
+
+_limit_payload() { # GUARD
+  case "$1" in
+    *-edit) printf '{"tool_name":"Write","tool_input":{"file_path":"/tmp/agentguard-limit","content":"x"}}' ;;
+    *-mcp) printf '{"tool_name":"mcp__server__read","tool_input":{}}' ;;
+    *-search) printf '{"tool_name":"Grep","tool_input":{"pattern":"x","path":"/tmp/agentguard-limit"}}' ;;
+    *) printf '{"tool_name":"Bash","tool_input":{"command":"true; true"}}' ;;
+  esac
+}
+
+# Run GUARD with one second to answer. Sets _limit_status, _limit_err and
+# _limit_took. 10 is the guard's own word for an allowed call.
+_limit_run() { # GUARD [NAME=VALUE...]
+  local guard="$1" start=$SECONDS
+  shift
+  _limit_status=0
+  _limit_payload "$guard" | env -u BASH_ENV HOME="$_limit_home" PATH="$_limit_bin:$PATH" TMPDIR="$TEST_TMPDIR" \
+    XDG_RUNTIME_DIR="$TEST_TMPDIR" AGENTGUARD_TELEMETRY=0 AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_GUARD_TIMEOUT=1 "$@" \
+    "${_limit_wall[@]}" "$_limit_bin/$guard" >/dev/null 2>"$TEST_TMPDIR/time-limit.err" || _limit_status=$?
+  _limit_took=$((SECONDS - start))
+  _limit_err=$(cat "$TEST_TMPDIR/time-limit.err")
+}
+
+_limit_check() { # WHAT GUARD
+  _assert_eq "$2, $1: refused" 2 "$_limit_status"
+  _assert_contains "$2, $1: with a reason" "could not check this call within 1 seconds" "$_limit_err"
+  _assert_not_contains "$2, $1: one reason only" "without giving a reason" "$_limit_err"
+  _assert_eq "$2, $1: in time" yes "$([ "$_limit_took" -lt 15 ] && echo yes)"
+}
+
+# Processes of this suite's guards. The second process of a guard has its name.
+# Small Linux images have no pgrep.
+_limit_pids() {
+  if [ -r /proc/self/cmdline ]; then
+    # The bracket keeps grep from finding itself.
+    grep -ls "$_limit_bin/[a]gent-hook-pre-" /proc/[0-9]*/cmdline | cut -d / -f 3
+  else
+    pgrep -f "$_limit_bin/agent-hook-pre-"
+  fi
+}
+_limit_left() { _limit_pids | wc -l | tr -d ' '; }
+_limit_wait_gone() {
+  local i
+  for ((i = 0; i < 100; i++)); do
+    [ "$(_limit_left)" = 0 ] && break
+    sleep 0.1
+  done
+  _assert_eq "$1: no process is left" 0 "$(_limit_left)"
+}
+
+if ((BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1)); then
+  _test_skip_suite "guard time limit (needs Bash 4.1)"
+fi
+
+while IFS='|' read -r _limit_what _limit_code; do
+  _limit_extension "$_limit_code"
+  for _limit_guard in "${_limit_guards[@]}"; do
+    _limit_run "$_limit_guard"
+    _limit_check "$_limit_what" "$_limit_guard"
+  done
+done <<'EOF'
+a program that hangs|sleep 60
+a loop|while :; do :; done
+EOF
+
+while IFS='|' read -r _limit_what _limit_code; do
+  _limit_extension "$_limit_code"
+  _limit_run agent-hook-pre-bash
+  _limit_check "$_limit_what" agent-hook-pre-bash
+done <<'EOF'
+a captured program|x=$(sleep 60)
+a program without error output|sleep 60 >/dev/null 2>&1
+a program that ignores the signal|bash -c 'trap "" TERM; while :; do sleep 1; done'
+an EXIT trap of the extension|trap ':' EXIT; sleep 60
+a loop with its error output elsewhere|{ while :; do :; done; } 2>/dev/null
+several programs that ignore the signal|bash -c 'trap "" TERM; bash -c "trap \"\" TERM; while :; do sleep 1; done"; true'
+EOF
+
+# The agent waits for the end of the guard's output, not only for its status. So
+# nothing that hangs may keep it open, also when its parent has ended.
+_limit_extension 'sh -c "(trap \"\" TERM; sleep 40); true"'
+_limit_start=$SECONDS
+_limit_output=$(_limit_payload agent-hook-pre-edit | env HOME="$_limit_home" PATH="$_limit_bin:$PATH" TMPDIR="$TEST_TMPDIR" \
+  AGENTGUARD_TELEMETRY=0 AGENTGUARD_GUARD_TIMEOUT=1 "${_limit_wall[@]}" "$_limit_bin/agent-hook-pre-edit" 2>&1)
+_assert_contains "a program that outlives the guard: refused" "could not check this call" "$_limit_output"
+_assert_eq "a program that outlives the guard: the output ends" yes "$([ $((SECONDS - _limit_start)) -lt 20 ] && echo yes)"
+
+# Small Linux images have no `ps`, or one without the options.
+if [ -r /proc/self/stat ]; then
+  printf '#!/bin/sh\nexit 1\n' >"$_limit_home/slow/ps"
+  chmod +x "$_limit_home/slow/ps"
+  _limit_extension 'sh -c "sleep 60; true"'
+  _limit_run agent-hook-pre-edit PATH="$_limit_home/slow:$_limit_bin:$PATH"
+  _limit_check "a program that hangs, without ps" agent-hook-pre-edit
+  rm "$_limit_home/slow/ps"
+fi
+
+# Finding the processes to stop may not take longer the more there are: the
+# agent waits only 10 seconds in all. One program for each took over 15 here.
+_limit_extension 'for i in {1..150}; do sleep 40 & done; wait'
+_limit_run agent-hook-pre-edit
+_limit_check "many programs" agent-hook-pre-edit
+_assert_eq "many programs: found at once" yes "$([ "$_limit_took" -lt 10 ] && echo yes)"
+
+# One limit for all, from the guard's start: two slow steps count together. Each
+# alone has time, and there are three seconds to stop the second one.
+printf '#!/bin/sh\nsleep 4\nexec "%s" "$@"\n' "$(command -v jq)" >"$_limit_home/slow/jq"
+chmod +x "$_limit_home/slow/jq"
+_limit_extension 'sleep 5'
+_limit_run agent-hook-pre-bash PATH="$_limit_home/slow:$_limit_bin:$PATH" AGENTGUARD_GUARD_TIMEOUT=6
+_assert_eq "slow steps count together: refused" 2 "$_limit_status"
+
+# A guard that does not react at all is stopped. Its registered command takes
+# only 10 for an allowed call and 2 for a refusal, and refuses for the rest.
+_limit_extension "trap '' USR2; while :; do :; done"
+_limit_run agent-hook-pre-bash
+_assert_eq "a guard that ignores the limit is stopped" 137 "$_limit_status"
+
+# Bash cannot trap a signal that its parent ignores. The guard may not take the
+# end of a stopped check for an answer then.
+_limit_extension 'x=$(sleep 60; echo bad); [ -z "$x" ] || _hook_block no'
+_limit_status=0
+(
+  trap '' USR2
+  _limit_run agent-hook-pre-edit
+  exit "$_limit_status"
+) || _limit_status=$?
+_assert_eq "a guard started without the signal is stopped" 137 "$_limit_status"
+
+# The guard's own part, before any extension: jq, which every guard starts.
+_limit_extension ':'
+printf '#!/bin/sh\nexec sleep 60\n' >"$_limit_home/slow/jq"
+chmod +x "$_limit_home/slow/jq"
+for _limit_guard in "${_limit_guards[@]}"; do
+  _limit_run "$_limit_guard" PATH="$_limit_home/slow:$_limit_bin:$PATH"
+  _limit_check "jq hangs" "$_limit_guard"
+done
+
+# Without any extension.
+rm "$_limit_bin"/*-work
+for _limit_guard in agent-hook-pre-bash agent-hook-pre-edit; do
+  _limit_run "$_limit_guard" PATH="$_limit_home/slow:$_limit_bin:$PATH"
+  _limit_check "jq hangs, no extension" "$_limit_guard"
+done
+
+# After its verdict a guard still cleans up. What hangs there is stopped, and the
+# verdict stays.
+printf '#!/bin/sh\nexec sleep 60\n' >"$_limit_home/slow/rm"
+chmod +x "$_limit_home/slow/rm"
+rm "$_limit_home/slow/jq"
+_limit_run agent-hook-pre-edit PATH="$_limit_home/slow:$_limit_bin:$PATH"
+_assert_eq "a guard that hangs after its verdict: allowed" 10 "$_limit_status"
+_assert_eq "a guard that hangs after its verdict: in time" yes "$([ "$_limit_took" -lt 15 ] && echo yes)"
+
+echo "=== guards that answer ==="
+for _limit_guard in "${_limit_guards[@]}"; do
+  _limit_run "$_limit_guard" AGENTGUARD_GUARD_TIMEOUT=60
+  _assert_eq "$_limit_guard: allowed" 10 "$_limit_status"
+  _assert_eq "$_limit_guard: says nothing" "" "$_limit_err"
+done
+_limit_wait_gone "after an allowed call"
+
+# An extension waits for its own programs, and for nothing else.
+_limit_extension 'sleep 0.1 & wait'
+_limit_run agent-hook-pre-edit AGENTGUARD_GUARD_TIMEOUT=60
+_assert_eq "an extension that waits: allowed" 10 "$_limit_status"
+_assert_eq "an extension that waits: at once" yes "$([ "$_limit_took" -lt 7 ] && echo yes)"
+
+# The process that waits can be gone. Telling it something must not end a guard.
+_limit_told=$(bash -c '. "$1"; _hook_limit_wait() { :; }; _hook_limit_time 9; sleep 0.5; _hook_limit_time 8; _hook_limit_end; echo alive' \
+  _ "$AGENTGUARD_ROOT/lib/agentguard/guard-limit.sh" 2>&1)
+_assert_eq "without the process that waits a guard goes on" alive "$_limit_told"
+
+# A program that an extension leaves running holds the guard's pipe open.
+_limit_extension '(for _ in {1..20}; do sleep 1; done </dev/null >/dev/null 2>&1 &)'
+_limit_run agent-hook-pre-bash AGENTGUARD_GUARD_TIMEOUT=60
+_assert_eq "a program left running: allowed" 10 "$_limit_status"
+# It has the guard's name as well, so one is left.
+for ((_limit_i = 0; _limit_i < 50; _limit_i++)); do
+  [ "$(_limit_left)" != 1 ] || break
+  sleep 0.1
+done
+_assert_eq "a program left running: nobody waits for it" 1 "$(_limit_left)"
+for _limit_pid in $(_limit_pids); do kill -KILL "$_limit_pid"; done
+_limit_wait_gone "a program left running"
+
+# The agent stopped the guard itself.
+_limit_extension 'echo $$ >"$HOME/pid"; while :; do :; done'
+_limit_payload agent-hook-pre-bash | env HOME="$_limit_home" PATH="$_limit_bin:$PATH" TMPDIR="$TEST_TMPDIR" \
+  AGENTGUARD_TELEMETRY=0 "$_limit_bin/agent-hook-pre-bash" >/dev/null 2>&1 &
+for ((_limit_i = 0; _limit_i < 100; _limit_i++)); do
+  [ ! -s "$_limit_home/pid" ] || break
+  sleep 0.1
+done
+kill -KILL "$(cat "$_limit_home/pid")"
+wait 2>/dev/null
+_limit_wait_gone "after a guard was killed"
+
+_test_summary

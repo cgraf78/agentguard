@@ -8,6 +8,11 @@
 
 # The library caches the payload here; an inherited value is not this call's.
 unset _HOOK_INPUT
+# shellcheck source=guard-limit.sh
+source "$_HOOK_BIN_DIR/../lib/agentguard/guard-limit.sh" ||
+  _agentguard_cannot_start 'cannot load guard-limit.sh'
+# Agents give this guard 10 seconds.
+_hook_limit_time 8
 # shellcheck source=hook-helpers.sh
 source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" ||
   _agentguard_cannot_start 'cannot load AgentGuard hook helpers'

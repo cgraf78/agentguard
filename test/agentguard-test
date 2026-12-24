@@ -40,6 +40,7 @@ runtime_shell_files=(
   "$root/lib/agentguard/guard-bash.sh"
   "$root/lib/agentguard/guard-credential-print.sh"
   "$root/lib/agentguard/guard-edit.sh"
+  "$root/lib/agentguard/guard-limit.sh"
   "$root/lib/agentguard/guard-mcp.sh"
   "$root/lib/agentguard/guard-search.sh"
   "$root/lib/agentguard/hook-command-classifier.sh"

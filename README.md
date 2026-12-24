@@ -216,6 +216,13 @@ if you use it.
   `AGENTGUARD_CLASSIFY_TIMEOUT` seconds (default 30, maximum 3600). Like the
   other `AGENTGUARD_*` settings, the timeout is read from the hook
   environment, which an agent's tool shell cannot change.
+- Every guard refuses the call when it is stuck, for example because a program
+  that it uses hangs: `agent-hook-pre-bash` 75 seconds after its start, or 540
+  once its extensions run, the other guards after 8 seconds, since agents wait
+  only 10 for them. `AGENTGUARD_GUARD_TIMEOUT` (whole seconds, 1 to 99) can lower
+  this limit. It needs Bash 4.1, and an extension must not use the signal `USR2`.
+  A process of its own keeps the time and ends just after its guard. In a
+  container, run an init process (`docker run --init`), which collects it.
 - `agent-hook-pre-bash` can guard a broad bare-Git work tree when an integration
   sets `AGENTGUARD_PROTECTED_BARE_GIT_DIR`. Optional companion settings are
   `AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE` (defaults to `$HOME`),
