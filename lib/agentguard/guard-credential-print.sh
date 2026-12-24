@@ -113,17 +113,23 @@ _credential_samples() {
 
 # Split stage $1 into _STAGE_WORDS (unquoted), _STAGE_OPAQUE (1 where the word
 # holds an expansion), _STAGE_MARKED (the word with each dollar sign that is
-# plain text still marked), _STAGE_IN, and _STAGE_OUT.
+# plain text still marked), _STAGE_SCRIPT (the word with its line breaks, which
+# are spaces in the others), _STAGE_IN, and _STAGE_OUT.
 _credential_stage_load() {
-  local item plain
+  local item plain script
   local -a items=()
-  _STAGE_MARKED=() _STAGE_WORDS=() _STAGE_OPAQUE=() _STAGE_IN='' _STAGE_OUT=''
+  _STAGE_SCRIPT=() _STAGE_MARKED=() _STAGE_WORDS=() _STAGE_OPAQUE=() _STAGE_IN='' _STAGE_OUT=''
   # `read` splits in linear time; `${text%%...}` does not, and a word can hold
   # a whole script.
   IFS=$'\037' read -r -a items <<<"$1"
   for item in ${items[@]+"${items[@]}"}; do
     plain="${item:1}"
     [[ "$plain" != *$'\034'* ]] || plain="${plain//$'\034'/\$}"
+    script="$plain"
+    if [[ "$item" == *$'\2'* ]]; then
+      script="${plain//$'\2'/$'\n'}" plain="${plain//$'\2'/ }" item="${item//$'\2'/ }"
+    fi
+    case "$item" in w* | v*) _STAGE_SCRIPT+=("$script") ;; esac
     case "$item" in
       w*) _STAGE_WORDS+=("$plain") _STAGE_OPAQUE+=(0) _STAGE_MARKED+=('') ;;
       v*) _STAGE_WORDS+=("$plain") _STAGE_OPAQUE+=(1) _STAGE_MARKED+=("${item:1}") ;;
@@ -924,15 +930,9 @@ _credential_scan() {
           for ((j = _STAGE_AT + 1; j < ${#_STAGE_WORDS[@]}; j++)); do _credential_drop "${_STAGE_WORDS[j]}"; done
           continue
           ;;
-        eval) nested="${_STAGE_WORDS[*]:_STAGE_AT+1}" ;;
-        bash | sh | zsh | dash)
-          for ((j = _STAGE_AT + 1; j < ${#_STAGE_WORDS[@]}; j++)); do
-            case "${_STAGE_WORDS[j]}" in
-              -*c*) nested="${_STAGE_WORDS[j + 1]-}" && break ;;
-              -*) ;;
-              *) break ;;
-            esac
-          done
+        eval) nested="${_STAGE_SCRIPT[*]:_STAGE_AT+1}" ;;
+        bash | sh | zsh | dash | ksh)
+          ! _shell_script_index "$_STAGE_AT" "${_STAGE_WORDS[@]}" || nested="${_STAGE_SCRIPT[_SHELL_SCRIPT_INDEX]}"
           ;;
       esac
       if [ -n "$nested" ]; then
