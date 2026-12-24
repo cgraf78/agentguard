@@ -84,6 +84,8 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `AGENTGUARD_POST_EDIT_LINT` switch) and `_hook_shell_edit_prefilter` (that
   builtin match) stay in `hook-helpers.sh` so hooks check them before loading
   anything.
+- `guard-limit.sh` (`_hook_limit_time`, which refuses the call when a guard is
+  not done in time) is internal to the `guard-*.sh` files.
 - `runners.sh` (`_agentguard_is_runner`, which reads the user's list of
   commands that run other commands) is internal to
   `hook-command-classifier.sh` and `guard-bash.sh`.

@@ -33,6 +33,7 @@ program	lib/agentguard/detect.sh
 program	lib/agentguard/guard-bash.sh
 program	lib/agentguard/guard-credential-print.sh
 program	lib/agentguard/guard-edit.sh
+program	lib/agentguard/guard-limit.sh
 program	lib/agentguard/guard-mcp.sh
 program	lib/agentguard/guard-search.sh
 program	lib/agentguard/hook-command-classifier.sh
@@ -103,6 +104,7 @@ program	test/suites/agent-hook-permission-request-test
 program	test/suites/agent-hook-session-test
 program	test/suites/agent-hook-search-test
 program	test/suites/agent-hook-refusal-text-test
+program	test/suites/agent-hook-time-limit-test
 program	test/suites/agent-hook-start-test
 program	test/suites/agent-hook-telemetry-store-test
 program	test/suites/agent-hook-telemetry-test

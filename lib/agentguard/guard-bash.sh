@@ -7,6 +7,10 @@
 
 # The library caches the payload here; an inherited value is not this call's.
 unset _HOOK_INPUT
+# shellcheck source=guard-limit.sh
+source "$_HOOK_BIN_DIR/../lib/agentguard/guard-limit.sh" ||
+  _agentguard_cannot_start 'cannot load guard-limit.sh'
+_hook_limit_time 75
 # shellcheck source=hook-helpers.sh
 source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" ||
   _agentguard_cannot_start 'cannot load AgentGuard hook helpers'
@@ -396,6 +400,9 @@ if _pre_bash_needs_classifier "$AGENTGUARD_CMD_TRIMMED"; then
     source "$_HOOK_BIN_DIR/../lib/agentguard/hook-command-classifier.sh" ||
     _hook_fail_closed 'cannot load hook-command-classifier.sh'
   _pre_bash_limit "${AGENTGUARD_CLASSIFY_TIMEOUT:-}" 30 3600 _PRE_BASH_CLASSIFY_TIMEOUT
+  # A user who gives the classification more time gives it to the guard.
+  [ "$_PRE_BASH_CLASSIFY_TIMEOUT" -le 30 ] ||
+    _hook_limit_time "$((_PRE_BASH_CLASSIFY_TIMEOUT < 495 ? _PRE_BASH_CLASSIFY_TIMEOUT + 45 : 540))"
   _AGENTGUARD_DEADLINE=$((SECONDS + _PRE_BASH_CLASSIFY_TIMEOUT))
   _hook_cache_executable_fragments "$AGENTGUARD_CMD_TRIMMED"
   _pre_bash_check_deadline
@@ -417,6 +424,7 @@ else
       fi
       ;;
   esac
+  _hook_limit_time 540
   _hook_source_extensions
   _hook_finish
 fi
@@ -1177,5 +1185,7 @@ esac
 _pre_bash_check_deadline
 unset _AGENTGUARD_DEADLINE
 
+# Agents give this guard 600 seconds.
+_hook_limit_time 540
 _hook_source_extensions
 _hook_finish

@@ -18,7 +18,9 @@
 #
 # The filters' arguments come from the agent, so nothing here may run a
 # program, open a file, or take long because of them. Hence no sed or awk, and
-# the limits below; past a limit the command is allowed.
+# the limits below. An argument or pipeline past its limit counts as not
+# understood. A command that takes too many steps or too long is refused: its
+# rest was not read.
 #
 # This prevents accidents, not intent. A program that reads the environment
 # itself (python, node), a remote shell, and anything not understood are
@@ -33,8 +35,8 @@ _CREDENTIAL_SECRET=$_CREDENTIAL_MARKER$_CREDENTIAL_MARKER$_CREDENTIAL_MARKER$_CR
 _CREDENTIAL_ARGUMENT_MAX=200
 _CREDENTIAL_STAGES_MAX=12
 # Texts parsed plus pipelines tried, and seconds, for one command.
-_CREDENTIAL_STEPS_MAX=40
-_CREDENTIAL_SECONDS_MAX=2
+_CREDENTIAL_STEPS_MAX=400
+_CREDENTIAL_SECONDS_MAX=20
 
 # Print a stand-in for credential value $1: its real first four characters,
 # which only name the format (`ghp_`), then the marker.
@@ -869,6 +871,8 @@ _credential_survives() {
 
 _credential_in_time() { [ "$((SECONDS - _CREDENTIAL_START))" -le "$_CREDENTIAL_SECONDS_MAX" ]; }
 
+# Whether there is time and are steps left. If not, _credential_print_block
+# finds that out again and refuses.
 _credential_step() {
   _CREDENTIAL_STEPS=$((_CREDENTIAL_STEPS + 1))
   [ "$_CREDENTIAL_STEPS" -le "$_CREDENTIAL_STEPS_MAX" ] && _credential_in_time
@@ -954,7 +958,11 @@ _credential_scan() {
 _credential_print_block() {
   local why instead names
   _CREDENTIAL_IN_GH_DIR=0 _CREDENTIAL_VARS='' _STAGE_FIRST=0 _CREDENTIAL_NAMES='' _CREDENTIAL_DROPPED='' _CREDENTIAL_STEPS=0 _CREDENTIAL_START=$SECONDS
-  _credential_scan "$1" 0 || return 0
+  if ! _credential_scan "$1" 0; then
+    [ "$_CREDENTIAL_STEPS" -gt "$_CREDENTIAL_STEPS_MAX" ] || ! _credential_in_time || return 0
+    # Ends the guard: the other checks would only take more time.
+    _pre_bash_block_unbounded 'whether it prints a credential could not be found out in time'
+  fi
   # shellcheck disable=SC2016 # The examples are literal.
   case "$_CREDENTIAL_KIND" in
     env | names)
