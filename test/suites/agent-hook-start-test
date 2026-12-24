@@ -116,10 +116,16 @@ for runtime in ("claude", "codex", "grok", "muse"):
                     status, errors = run(shell, command)
                     check(f"{label}: without a repair text: {status} {errors}",
                           status == 2 and errors.count(GENERIC) == 1)
+                elif " & }" in command:
+                    # Nobody waits for it, so nobody hears of a failure either.
+                    # The same recorder reports it before the next call.
+                    check(f"{label}: must not fail, got {status}", status == 0)
                 else:
                     check(f"{label}: must not block, got {status}",
                           status != 2 if what in silent else status not in (0, 2))
                     check(f"{label}: said {errors}", not any(REFUSED in line for line in errors))
+        if " & }" in command:
+            continue  # It passes on nothing; agent-hook-grok-test runs it whole.
         # A verdict passes through unchanged, and the hook learns which process
         # runs it, although the command keeps a shell in between.
         for verdict in (0, 2):

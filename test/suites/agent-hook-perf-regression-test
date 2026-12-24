@@ -835,14 +835,14 @@ _tool_payload=$(jq -cn --arg s "$TEST_SID-per-tool" \
   '{session_id:$s,prompt_id:"p1",hook_event_name:"PreToolUse",tool_name:"Read"}')
 _tool_flag="$XDG_RUNTIME_DIR/agentguard/hook-state/$TEST_SID-per-tool/attention-sticky"
 _assert_eq "attention: a root tool without a flag keeps its jq/mark budget" \
-  "jq=4 mark=1 attention=1" "$(_tool_attention_cost first "$_tool_payload")"
+  "jq=2 mark=1 attention=1" "$(_tool_attention_cost first "$_tool_payload")"
 _assert_eq "attention: a cached busy turn costs the same, no mark" \
-  "jq=4 mark=0 attention=1" "$(_tool_attention_cost cached "$_tool_payload")"
+  "jq=2 mark=0 attention=1" "$(_tool_attention_cost cached "$_tool_payload")"
 _assert_path_missing "attention: the check creates no flag" "$_tool_flag"
 printf 'waiting root\n' >"$_tool_flag"
 _tool_flagged=$(_tool_attention_cost flagged "$_tool_payload")
 _assert_eq "attention: a flagged root tool adds only the clear" \
-  "jq=4 mark=1" "${_tool_flagged% *}"
+  "jq=2 mark=1" "${_tool_flagged% *}"
 _assert_path_missing "attention: the flagged tool removed the flag" "$_tool_flag"
 # A tool result asks the same question for the prompt it may have answered.
 _tool_result=$(jq -cn --arg s "$TEST_SID-per-tool" \
@@ -873,11 +873,11 @@ _muse_env=(AGENTGUARD_NAME=muse AGENTGUARD_SESSION_ID="$_muse_sid" MUSE_SESSION_
 _muse_tool=$(jq -cn --arg s "$_muse_sid" \
   '{session_id:$s,turn_id:"t1",transcript_path:null,hook_event_name:"PreToolUse",tool_name:"bash"}')
 _assert_eq "attention: a Muse root tool keeps its jq/mark budget" \
-  "jq=4 mark=1 attention=1" "$(_tool_attention_cost muse-root "$_muse_tool" "${_muse_env[@]}")"
+  "jq=2 mark=1 attention=1" "$(_tool_attention_cost muse-root "$_muse_tool" "${_muse_env[@]}")"
 _muse_side=$(jq -cn \
   '{session_id:"side-1",turn_id:"side-1",transcript_path:null,hook_event_name:"PreToolUse",tool_name:"submit_reminder_decision"}')
 _assert_eq "attention: a Muse side session's tool marks nothing" \
-  "jq=3 mark=0 attention=1" "$(_tool_attention_cost muse-side "$_muse_side" "${_muse_env[@]}")"
+  "jq=1 mark=0 attention=1" "$(_tool_attention_cost muse-side "$_muse_side" "${_muse_env[@]}")"
 
 echo "=== perf-regression: churn window reads the clock without date(1) ==="
 

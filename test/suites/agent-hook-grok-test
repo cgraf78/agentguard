@@ -44,6 +44,52 @@ _assert_eq "grok: a shortened write passes" "0" "$HOOK_EXIT"
 _run_hook_grok "$PRE_EDIT" '{"toolName":"Delete","toolInputTruncated":true,"toolInput":{"path":"/w/./././ 1a2b [truncated]"}}'
 _assert_eq "grok: a shortened path is refused" "2" "$HOOK_EXIT"
 
+# Grok waits for every hook, so the recorder after a call must not hold it up: the
+# registered command returns while its recorder still runs, which then still has
+# the whole payload and knows the host process.
+grok_bg=$(_tmpdir)
+mkdir -p "$grok_bg/.local/bin"
+cat >"$grok_bg/.local/bin/agent-hook-telemetry" <<'STUB'
+#!/bin/sh
+cat >"$HOME/payload"
+for _ in $(seq 200); do
+  [ -e "$HOME/continue" ] && break
+  sleep 0.05
+done
+echo "$AGENTGUARD_HOST_PID" >"$HOME/host.tmp"
+mv "$HOME/host.tmp" "$HOME/host"
+STUB
+chmod +x "$grok_bg/.local/bin/agent-hook-telemetry"
+jq -nc '{toolName: "read_file", toolResult: ("x" * 300000)}' >"$grok_bg/sent"
+# Shells differ in the input that they give to a background command.
+for grok_shell in sh dash bash zsh; do
+  command -v "$grok_shell" >/dev/null || continue
+  for grok_event in PostToolUse PostToolUseFailure; do
+    grok_case="grok: $grok_event recorder via $grok_shell"
+    rm -f "$grok_bg/payload" "$grok_bg/continue" "$grok_bg/host"
+    grok_command=$(jq -r --arg event "$grok_event" \
+      '.hooks[$event][].hooks[].command | select(contains("agent-hook-telemetry"))' \
+      "$AGENTGUARD_ROOT/share/agentguard/integrations/grok/hooks.json")
+    # The substitution also waits for the output, as Grok does.
+    grok_output=$(
+      sh -c 'echo "$PPID"' >"$grok_bg/caller"
+      HOME="$grok_bg" PATH=/usr/bin:/bin "$(command -v "$grok_shell")" -c "$grok_command" \
+        <"$grok_bg/sent" 2>&1
+    )
+    _assert_eq "$grok_case returns at once" "0 absent" \
+      "$? $([ -e "$grok_bg/host" ] && echo present || echo absent)"
+    _assert_eq "$grok_case answers nothing" "" "$grok_output"
+    : >"$grok_bg/continue"
+    for _ in $(seq 200); do
+      [ -e "$grok_bg/host" ] && break
+      sleep 0.05
+    done
+    _assert_eq "$grok_case has the whole payload" \
+      "$(cksum <"$grok_bg/sent")" "$(cksum <"$grok_bg/payload")"
+    _assert_eq "$grok_case knows the host" "$(cat "$grok_bg/caller")" "$(cat "$grok_bg/host" 2>/dev/null)"
+  done
+done
+
 # session-start emits Claude-compatible dual context under Grok
 MOCK_GROK_GIT=$(_tmpdir)
 _install_hook_fixture "$MOCK_GROK_GIT" agent-hook-session-start

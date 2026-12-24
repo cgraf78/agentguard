@@ -61,10 +61,19 @@ _hook_read_input || true
 if ! _hook_hm_backend; then
   case "${_HOOK_INPUT:-}" in
     *PreToolUse* | *SubagentStart* | *SubagentStop* | *StopFailure* | *idle_prompt* | *PermissionRequest*)
-      _busy_event=$(printf '%s' "$_HOOK_INPUT" | jq -r '.hook_event_name // .hookEventName // empty' 2>/dev/null)
+      # Hosts wait for this hook before every tool, so spare the common call a
+      # jq: the state refresh read the event name, and most payloads name no child.
+      _busy_event=$_HOOK_INPUT_EVENT
+      [ -n "$_busy_event" ] ||
+        _busy_event=$(printf '%s' "$_HOOK_INPUT" | jq -r '.hook_event_name // .hookEventName // empty' 2>/dev/null)
       case "$_busy_event" in
         PreToolUse)
-          _busy_child=$(printf '%s' "$_HOOK_INPUT" | jq -r '.agent_id // .agentId // empty' 2>/dev/null)
+          _busy_child=''
+          case "$_HOOK_INPUT" in
+            *agent_id* | *agentId* | *\\u*)
+              _busy_child=$(printf '%s' "$_HOOK_INPUT" | jq -r '.agent_id // .agentId // empty' 2>/dev/null)
+              ;;
+          esac
           if [ -z "$_busy_child" ] && [ "${AGENTGUARD_NAME:-}" = muse ] &&
             [ -e "$_HOOK_STATE_DIR/muse-child-session" ]; then
             _busy_sid=$(printf '%s' "$_HOOK_INPUT" | jq -r '(.session_id | strings) // empty' 2>/dev/null)
