@@ -589,8 +589,16 @@ because its policy would be lost silently. It waits up to a second first: an
 update may be replacing the target. No file at all means that there is no such
 extension. Other hooks skip a broken extension.
 
-An extension must not replace the `EXIT` trap or `exec` another program: the
-guard could then not confirm that it allows a call, and every call is refused.
+An extension refuses a call with `_hook_block 'reason'`. Codex and Muse run a call
+whose refusal has no text, so a guard that ends with 2 without one adds a general
+reason.
+
+A guard's extension must not use an `EXIT` trap, because the guard sets its own
+again once it has read the extension. It must not `exec` another program either:
+the guard can then neither confirm that it allows a call, so the call is refused,
+nor add a reason, so Codex and Muse run it if that program ends with 2 silently.
+The same goes for an extension that sets or removes the trap and then ends the
+guard itself.
 
 Neither kind sees a Codex code-mode `exec` call, except one whose program
 mentions `write_stdin`: the shell hooks allow the others before extensions

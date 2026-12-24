@@ -102,6 +102,7 @@ program	test/suites/agent-hook-performance-test
 program	test/suites/agent-hook-permission-request-test
 program	test/suites/agent-hook-session-test
 program	test/suites/agent-hook-search-test
+program	test/suites/agent-hook-refusal-text-test
 program	test/suites/agent-hook-start-test
 program	test/suites/agent-hook-telemetry-store-test
 program	test/suites/agent-hook-telemetry-test
