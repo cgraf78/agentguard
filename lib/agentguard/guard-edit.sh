@@ -22,57 +22,6 @@ if _hook_edit_paths_cut; then
 fi
 [ -z "$AGENTGUARD_EDIT_FILES" ] && [ -z "$_HOOK_BLOCKED" ] && exit 0
 
-_pre_edit_code_file() {
-  local fp="$1" base
-  # Strip one trailing slash first so `${fp##*/}` matches `basename`
-  # (`.env/` → `.env`, not empty).
-  base="${fp%/}"
-  base="${base##*/}"
-  case "$base" in
-    AGENTS.md | CLAUDE.md | GEMINI.md | \
-      Makefile | Dockerfile | Containerfile | Rakefile | Gemfile | Brewfile | justfile | Justfile)
-      return 0
-      ;;
-  esac
-  case "$fp" in
-    */.config/agent-rules/*.md)
-      return 0
-      ;;
-  esac
-  # Keep this list as a cheap hook-side reminder trigger. Agent rule loading
-  # owns the exact fragment set; the pre-edit hook only decides whether an edit
-  # is likely to need the global/code/language policy reminder.
-  case "$fp" in
-    *.c | *.cc | *.cpp | *.cxx | *.h | *.hh | *.hpp | *.hxx | \
-      *.m | *.mm | *.rs | *.go | *.zig | *.java | *.kt | *.kts | *.scala | \
-      *.js | *.jsx | *.ts | *.tsx | *.mjs | *.cjs | *.vue | *.svelte | \
-      *.py | *.rb | *.php | *.lua | *.vim | *.el | *.ex | *.exs | *.erl | *.hrl | \
-      *.sh | *.bash | *.zsh | *.fish | *.ps1 | *.awk | *.pl | *.pm | \
-      *.sql | *.tf | *.nix | *.yaml | *.yml | *.toml | *.jsonnet)
-      return 0
-      ;;
-  esac
-  return 1
-}
-
-_pre_edit_comment_reminder() {
-  local fp reminder
-  reminder="Code edit: apply AGENTS.md > Design Principles, Engineering Workflow, Code Style, and any loaded language-specific rule fragments before editing. Keep ownership clear, scope tight, and use small code/test/review/fix cycles. Add comments for why: invariants, tradeoffs, edge cases, and cross-system assumptions; avoid comments that restate obvious code."
-  while IFS= read -r fp; do
-    [ -n "$fp" ] || continue
-    _pre_edit_code_file "$fp" || continue
-    # This is deliberately a reminder, not a lint. The durable rule text lives
-    # in the agent-agnostic AGENTS.md. Emit it once per user prompt so it stays
-    # near the first code edit without becoming repetitive hook noise during a
-    # multi-file refactor.
-    _hook_once_per_prompt "code-edit-reminder" || return 0
-    # _hook_remind handles both human-visible stderr and model-visible hook
-    # context, so callers do not need to duplicate those channels.
-    _hook_remind "$reminder"
-    return 0
-  done <<<"$AGENTGUARD_EDIT_FILES"
-}
-
 # Edit churn guard: counts each file's edits in the last
 # AGENTGUARD_EDIT_CHURN_WINDOW_MIN minutes (see _hook_edit_churn_scan). The
 # bypass is a session marker file (see agentguard-churn-bypass) or the
@@ -143,7 +92,4 @@ while IFS= read -r _fp; do
 done <<<"$AGENTGUARD_EDIT_FILES"
 
 _hook_source_extensions
-# Broad guidance should reinforce allowed code edits, not consume the
-# once-per-prompt marker on an edit that another guard already blocked.
-[ -z "$_HOOK_BLOCKED" ] && _pre_edit_comment_reminder
 _hook_finish

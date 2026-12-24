@@ -271,10 +271,15 @@ _assert_eq "block: no duplicated payload" "false" "$(jq 'has("payload")' <<<"$re
 _fresh_root
 _run_hook "$PRE_EDIT" '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/w/a.py"}}'
 rec=$(_records)
+_assert_eq "edit: outcome ok" "ok" "$(jq -r .outcome <<<"$rec")"
+_assert_eq "edit: file recorded" '["/w/a.py"]' "$(jq -c .edit_files <<<"$rec")"
+
+_fresh_root
+_run_hook "$PRE_BASH" '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git commit -m x"}}'
+rec=$(_records)
 _assert_eq "reminder: outcome ok" "ok" "$(jq -r .outcome <<<"$rec")"
-_assert_eq "reminder: edit file recorded" '["/w/a.py"]' "$(jq -c .edit_files <<<"$rec")"
-_assert_contains "reminder: reminder recorded" "Code edit" "$(jq -r '.reminders[0]' <<<"$rec")"
-_assert_contains "reminder: injected context recorded" "Code edit" "$(jq -r .context <<<"$rec")"
+_assert_contains "reminder: reminder recorded" "public repo" "$(jq -r '.reminders[0]' <<<"$rec")"
+_assert_contains "reminder: injected context recorded" "public repo" "$(jq -r .context <<<"$rec")"
 
 # Early no-op exits (no edit target) still leave an audit record.
 _fresh_root

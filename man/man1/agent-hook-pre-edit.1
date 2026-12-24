@@ -6,9 +6,7 @@ agent-hook-pre-edit \- guard agent file edits before they are applied
 .SH DESCRIPTION
 .B agent-hook-pre-edit
 reads an agent edit hook JSON payload from standard input, extracts target
-paths, blocks edits to secret-like files, tracks repeated edit churn, and
-reminds the agent to apply the loaded design, workflow, code-style, and
-language-specific rule fragments before changing code or configuration.
+paths, blocks edits to secret-like files, and tracks repeated edit churn.
 .PP
 The churn guard warns after
 .B AGENTGUARD_EDIT_CHURN_WARN

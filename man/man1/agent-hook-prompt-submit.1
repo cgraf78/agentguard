@@ -8,8 +8,8 @@ agent-hook-prompt-submit \- handle prompt-time agent context refresh
 reads a prompt-submit hook JSON payload from standard input and delegates
 memory-intent reminders and prompt-time context refresh policy to
 .BR "hm hook prompt-submit" .
-It then resets once-per-prompt AgentGuard state used by edit and command
-guidance. Unless an extension blocks the prompt, a prompt with text also marks
+It then resets the once-per-prompt AgentGuard state used by pull request
+reminders and extensions. Unless an extension blocks the prompt, a prompt with text also marks
 the agent's tmux pane busy with
 .BR "term-pane-mark set busy" ,
 when that command is installed. It changes the mark only while the agent
