@@ -91,9 +91,13 @@ expected = {
     "grok": {
         "Notification": [("", "agent-hook-notification", None)],
         "PostToolUseFailure": [
+            ("", "agent-hook-context start PostToolUseFailure", 10),
+            ("", "agent-hook-context prompt PostToolUseFailure", 10),
             ("mcp__|.+__", "agent-hook-post-mcp", 10),
         ],
         "PostToolUse": [
+            ("", "agent-hook-context start", 10),
+            ("", "agent-hook-context prompt", 10),
             (GROK_EDIT, "agent-hook-post-edit", 60),
             (GROK_SHELL, "agent-hook-post-bash", 120),
             ("mcp__|.+__", "agent-hook-post-mcp", 10),
@@ -105,6 +109,8 @@ expected = {
         ],
         "SessionEnd": [(None, "agent-hook-session-end", 30)],
         "SessionStart": [(None, "agent-hook-session-start", 10)],
+        "PreCompact": [(None, "agent-hook-compact", 10)],
+        "PostCompact": [(None, "agent-hook-session-start", 10)],
         "SubagentStart": [(None, "agent-hook-session-start", 10)],
         "Stop": [("", "agent-hook-stop", None)],
         "SubagentStop": [("", "agent-hook-stop", None)],
@@ -230,7 +236,9 @@ for runtime, path in paths.items():
             command = commands[0]
             if command.get("type") != "command":
                 raise AssertionError(f"{runtime} {event} contains a non-command hook")
-            executable = re.search(r" (agent-hook-[a-z-]+)", command["command"])[1]
+            executable, arguments = re.search(
+                r" (agent-hook-[a-z-]+)((?: [A-Za-z]+)*)", command["command"]
+            ).groups()
             # Grok refuses a whole command over one plain variable it does not
             # know, even inside an untaken `${...:+...}`. Keep every runtime on
             # the same safe form. `$PPID` is set by the shell itself, so other
@@ -255,12 +263,12 @@ for runtime, path in paths.items():
             elif background:
                 invocation = 'AGENTGUARD_HOST_PID="${PPID:-}" ' + executable
             else:
-                invocation = executable
+                invocation = executable + arguments
             if command["command"] != before + identity_prefixes[runtime] + invocation + after:
                 raise AssertionError(f"{runtime} {event} does not set canonical identity")
             if not (root / "bin" / executable).is_file():
                 raise AssertionError(f"{runtime} {event} references missing {executable}")
-            actual_groups.append((group.get("matcher"), executable, command.get("timeout")))
+            actual_groups.append((group.get("matcher"), executable + arguments, command.get("timeout")))
             # Muse admits only asynchronous (observation-only) Interrupt
             # handlers and silently skips synchronous ones.
             if runtime == "muse" and event == "Interrupt" and command.get("async") is not True:

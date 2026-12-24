@@ -1,5 +1,6 @@
 # type<TAB>repository-relative path
 program	bin/agent-hook-compact
+program	bin/agent-hook-context
 program	bin/agent-hook-notification
 program	bin/agent-hook-permission-request
 program	bin/agent-hook-permission-request-claude

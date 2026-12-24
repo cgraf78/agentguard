@@ -246,6 +246,10 @@ _hook_hm_note_once() {
 #     whole, until compaction. The adapter runs the compact hook then, and also
 #     when the user moves to an earlier point of the session (/tree), which can
 #     be before the memory was given. /new, /fork and /clone have new ids.
+#   - Grok (1.0.116, 2026-12-23) keeps the context of a tool call or a subagent's
+#     start in the conversation until compaction, and cuts it at 10,000
+#     characters. It takes none from SessionStart and UserPromptSubmit, so
+#     _hook_defer_context hands theirs over after a tool call.
 # Other runtimes stay untracked.
 
 # Whether this hook belongs to the context window the hm session key names.
@@ -307,6 +311,11 @@ _hook_hm_delivery_policy() {
       esac
       _HOOK_HM_LIMIT_KIND=stdout
       _HOOK_HM_LIMIT=16384
+      ;;
+    grok)
+      _HOOK_HM_LIFETIME=persistent
+      _HOOK_HM_LIMIT_KIND=context
+      _HOOK_HM_LIMIT=10000
       ;;
     pi) _HOOK_HM_LIFETIME=persistent ;;
     *) return 1 ;;
@@ -562,6 +571,9 @@ _hook_hm_session_start() {
           source=''
         ;;
     esac
+    # Grok sends no new SessionStart after a compaction, so this runs for its
+    # PostCompact, which names no source.
+    case "$_HOOK_INPUT_EVENT" in PostCompact | post_compact) source=compact ;; esac
     # Compaction, clear, and resume can remove earlier context from the
     # model's view, so they start a new epoch and re-inject past the marker.
     # The first SessionStart for a key resets too: a reused session key must

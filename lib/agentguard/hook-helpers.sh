@@ -3590,6 +3590,7 @@ _hook_hm_project_hint() { _hook_lazy_call _hook_load_hive_memory _hook_hm_projec
 _hook_hm_session_start() { _hook_lazy_call _hook_load_hive_memory _hook_hm_session_start; }
 _hook_hm_prompt_submit() { _hook_lazy_call _hook_load_hive_memory _hook_hm_prompt_submit; }
 _hook_hm_context_reset() { _hook_lazy_call _hook_load_hive_memory _hook_hm_context_reset; }
+_hook_hm_mark_dirty() { _hook_lazy_call _hook_load_hive_memory _hook_hm_mark_dirty; }
 _hook_hm_finalize_delivery() {
   [ -n "$_HOOK_HM_TRACKED" ] || return 0
   _hook_lazy_call _hook_load_hive_memory _hook_hm_finalize_delivery
@@ -3998,6 +3999,12 @@ _hook_source_extensions() {
   _hook_source_work
 }
 
+# Whether this hook runs for a subagent that starts. Grok's own spelling comes
+# alone when a payload lacks the Claude-compatible name.
+_hook_starts_subagent() {
+  case "$_HOOK_INPUT_EVENT" in SubagentStart | subagent_start) return 0 ;; *) return 1 ;; esac
+}
+
 # Prints the response event name, or stores it in the variable named by $1
 # (no `$(...)` fork on the per-call path).
 _hook_event_name() {
@@ -4006,7 +4013,12 @@ _hook_event_name() {
   local _event_hook_name="${_HOOK_SELF:-$0}" _event_name
   _event_hook_name="${_event_hook_name##*/}"
   case "$_event_hook_name" in
-    agent-hook-session-start*) _event_name="SessionStart" ;;
+    agent-hook-session-start*)
+      # Grok starts a subagent with the same hook, and drops a reply that names
+      # another event.
+      _event_name="SessionStart"
+      ! _hook_starts_subagent || _event_name="SubagentStart"
+      ;;
     agent-hook-prompt-submit*) _event_name="UserPromptSubmit" ;;
     agent-hook-pre-*) _event_name="PreToolUse" ;;
     agent-hook-post-*)
@@ -4064,6 +4076,75 @@ _hook_strict_output_agent() {
     codex | muse) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# Store in the variable named by $1 where this session's context waits for
+# agent-hook-context, without the part's suffix. Fails for every host but Grok.
+# The path must match that program's.
+_hook_pending_context() {
+  local _pending_agent
+  _hook_agent_name _pending_agent
+  [ "$_pending_agent" = grok ] || return 1
+  case "${AGENTGUARD_SESSION_ID:-}" in .*) return 1 ;; esac
+  _hook_session_key_safe "${AGENTGUARD_SESSION_ID:-}" || return 1
+  local _pending_state="${HOME:-}/.local/state"
+  case "${XDG_STATE_HOME:-}" in /*) _pending_state="$XDG_STATE_HOME" ;; esac
+  printf -v "$1" '%s' "$_pending_state/agentguard/pending-context/$AGENTGUARD_SESSION_ID"
+}
+
+# Drop the parts "$@" (start, prompt) of this session's context that no tool call
+# picked up. `hm` counted their memory as seen, so call this before it is asked
+# for more: it then sends that memory again.
+_hook_drop_pending_context() {
+  local pending part
+  # A subagent's start has nothing to do with what waits for its parent.
+  ! _hook_starts_subagent || return 0
+  _hook_pending_context pending || return 0
+  for part in "$@"; do
+    [ -e "$pending.$part" ] || continue
+    rm -f "$pending.$part" 2>/dev/null
+    _hook_hm_mark_dirty
+    [ "$part" != start ] ||
+      rm -f "$_HOOK_STATE_DIR/hm-session-start-context-emitted" 2>/dev/null
+  done
+}
+
+# Grok reads no context from SessionStart and UserPromptSubmit. Leave it for
+# agent-hook-context, which returns it after the session's next tool call. Fails
+# when this response is to carry the context itself.
+_hook_defer_context() {
+  local pending file days="${AGENTGUARD_STATE_PRUNE_DAYS:-30}"
+  case "${_HOOK_SELF##*/}" in
+    agent-hook-session-start* | agent-hook-prompt-submit*) ;;
+    *) return 1 ;;
+  esac
+  # A subagent's start does carry it.
+  ! _hook_starts_subagent || return 1
+  _hook_pending_context pending || return 1
+  case "${_HOOK_SELF##*/}" in
+    agent-hook-session-start*) file="$pending.start" ;;
+    *) file="$pending.prompt" ;;
+  esac
+  [ -n "$_HOOK_CTX" ] || return 1
+  if [ "$file" = "$pending.start" ] && [ -d "${pending%/*}" ]; then
+    # A session that was killed leaves its files behind.
+    case "$days" in
+      '' | *[!0-9]* | 0*) ;;
+      *) find "${pending%/*}" -type f -mtime +"$days" -exec rm -f {} + 2>/dev/null ;;
+    esac
+  fi
+  if ! (
+    umask 077
+    mkdir -p "${pending%/*}" &&
+      printf '%s' "$_HOOK_CTX" | jq -nc --rawfile ctx /dev/stdin '$ctx' >"$file.$$" &&
+      mv -f "$file.$$" "$file"
+  ) 2>/dev/null; then
+    rm -f "$file.$$" 2>/dev/null
+    _hook_hm_mark_dirty
+    _hook_telemetry_note _HOOK_TELEMETRY_WARNINGS \
+      "Context dropped: ${pending%/*} cannot be written"
+    return 1
+  fi
 }
 
 # Emits one JSON response and exits. Must be the last call in every hook.
@@ -4126,7 +4207,9 @@ _hook_finish() {
 
   _hook_hm_finalize_delivery
 
-  if [ -n "$_HOOK_CTX" ]; then
+  if [ -z "$_HOOK_BLOCKED" ] && _hook_defer_context; then
+    printf '{}\n'
+  elif [ -n "$_HOOK_CTX" ]; then
     # Strict agents get hookSpecificOutput only; others also the legacy
     # `context`. Successful context-injection hooks are intentionally quiet:
     # Codex still receives additionalContext, but the transcript does not get

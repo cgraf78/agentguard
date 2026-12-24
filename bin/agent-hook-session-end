@@ -69,6 +69,9 @@ if command -v term-pane-mark >/dev/null 2>&1 && _hook_activity_is_foreground; th
   fi
 fi
 _hook_read_input || exit 0
+# Context that no tool call picked up has no reader now. The session can still
+# be resumed, and then gets it again.
+_hook_drop_pending_context start prompt
 sid=$(printf '%s' "$_HOOK_INPUT" | jq -r '.session_id // .sessionId // empty')
 tp=$(printf '%s' "$_HOOK_INPUT" | jq -r '.transcript_path // .transcriptPath // empty')
 export sid tp

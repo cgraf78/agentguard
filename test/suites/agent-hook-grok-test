@@ -90,23 +90,118 @@ for grok_shell in sh dash bash zsh; do
   done
 done
 
-# session-start emits Claude-compatible dual context under Grok
-MOCK_GROK_GIT=$(_tmpdir)
-_install_hook_fixture "$MOCK_GROK_GIT" agent-hook-session-start
-git init "$MOCK_GROK_GIT/repo" >/dev/null 2>&1
-touch "$MOCK_GROK_GIT/repo/newfile"
-grok_ss_out=$(
-  cd "$MOCK_GROK_GIT/repo" &&
-    GROK_SESSION_ID="$TEST_SID-grok" \
-      AGENTGUARD_NAME="grok" \
-      AGENTGUARD_SESSION_ID="$TEST_SID-grok" \
-      TMPDIR="$TEST_TMPDIR" \
-      "$MOCK_GROK_GIT/bin/agent-hook-session-start" </dev/null 2>/dev/null
-)
-echo "$grok_ss_out" | jq -e '.context' >/dev/null 2>&1
-_assert_eq "grok: session-start emits context" "0" "$?"
-echo "$grok_ss_out" | jq -e '.hookSpecificOutput.additionalContext' >/dev/null 2>&1
-_assert_eq "grok: session-start emits additionalContext" "0" "$?"
+echo ""
+echo "=== grok: context reaches the model after a tool call ==="
+
+# Grok ignores context from a session start or a prompt, so it waits for the next
+# tool call that ends. An extension supplies the context of a prompt here.
+grok_ctx=$(_tmpdir)
+_install_hook_fixture "$grok_ctx" agent-hook-session-start agent-hook-prompt-submit \
+  agent-hook-session-end agent-hook-context
+cat >"$grok_ctx/bin/agent-hook-prompt-submit-grok" <<'EXTENSION'
+[ -z "${TEST_PROMPT_CONTEXT:-}" ] || _hook_context "$TEST_PROMPT_CONTEXT"
+[ -z "${TEST_PROMPT_BLOCK:-}" ] || _hook_block "no"
+EXTENSION
+git init "$grok_ctx/repo" >/dev/null 2>&1
+touch "$grok_ctx/repo/newfile"
+grok_pending="$grok_ctx/state/agentguard/pending-context"
+
+# _grok_ctx_hook HOOK SESSION [EVENT] [VAR=value...]: print the hook's stdout.
+_grok_ctx_hook() {
+  local hook="$1" sid="$2" event="${3:-}"
+  shift $(($# < 3 ? $# : 3))
+  (
+    cd "$grok_ctx/repo" &&
+      jq -nc --arg sid "$sid" --arg event "$event" \
+        '{hook_event_name: $event, sessionId: $sid, prompt: "go"}' |
+      env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_CODE_CURRENT_SESSION_ID \
+        GROK_SESSION_ID="$sid" AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="$sid" \
+        XDG_STATE_HOME="$grok_ctx/state" TMPDIR="$TEST_TMPDIR" "$@" \
+        "$grok_ctx/bin/$hook" 2>/dev/null
+  )
+}
+# _grok_ctx_take SESSION PART [EVENT]: print what a tool call that ended gets.
+_grok_ctx_take() {
+  local sid="$1"
+  shift
+  env GROK_SESSION_ID="$sid" AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID="$sid" \
+    XDG_STATE_HOME="$grok_ctx/state" "$grok_ctx/bin/agent-hook-context" "$@" </dev/null
+}
+_grok_ctx_text() { jq -r '.hookSpecificOutput | "\(.hookEventName)|\(.additionalContext)"' 2>/dev/null; }
+
+_assert_eq "grok context: nothing waits, nothing is said" "" \
+  "$(_grok_ctx_take s1 start)$(_grok_ctx_take s1 prompt)"
+_assert_eq "grok context: session start itself says nothing" "{}" \
+  "$(_grok_ctx_hook agent-hook-session-start s1 SessionStart)"
+_assert_eq "grok context: a prompt itself says nothing" "{}" \
+  "$(_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT='recall "one"')"
+_assert_eq "grok context: another session gets none of it" "" \
+  "$(_grok_ctx_take s2 start)$(_grok_ctx_take s2 prompt)"
+_assert_eq "grok context: only the user can read it" "$grok_pending/s1.start" \
+  "$(find "$grok_pending/s1.start" -perm 600)"
+_assert_eq "grok context: an unknown part is none" "" "$(_grok_ctx_take s1 other)$(_grok_ctx_take s1)"
+_assert_contains "grok context: the first tool call gets the session start" \
+  "PostToolUse|Uncommitted changes:" "$(_grok_ctx_take s1 start | _grok_ctx_text)"
+_assert_eq "grok context: and the prompt's" 'PostToolUse|recall "one"' \
+  "$(_grok_ctx_take s1 prompt | _grok_ctx_text)"
+_assert_eq "grok context: the second gets nothing" "" "$(_grok_ctx_take s1 start)$(_grok_ctx_take s1 prompt)"
+_assert_eq "grok context: no file is left" "" "$(ls -A "$grok_pending")"
+
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=old >/dev/null
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=new >/dev/null
+_assert_eq "grok context: a new prompt replaces what the last one left" "PostToolUse|new" \
+  "$(_grok_ctx_take s1 prompt | _grok_ctx_text)"
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=old >/dev/null
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit >/dev/null
+_assert_eq "grok context: also when it has none of its own" "" "$(_grok_ctx_take s1 prompt)"
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=x TEST_PROMPT_BLOCK=1 >/dev/null
+_assert_eq "grok context: a blocked prompt leaves none" "" "$(_grok_ctx_take s1 prompt)"
+
+# Grok reports a failed call as another event, and drops a reply that names the wrong one.
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=x >/dev/null
+_assert_eq "grok context: a failed call gets it too" "PostToolUseFailure|x" \
+  "$(_grok_ctx_take s1 prompt PostToolUseFailure | _grok_ctx_text)"
+
+# Calls that end at the same time must not repeat it.
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=once >/dev/null
+for grok_call in 1 2 3 4 5 6 7 8; do
+  _grok_ctx_take s1 prompt >"$grok_ctx/out.$grok_call" &
+done
+wait
+_assert_eq "grok context: one of eight simultaneous calls gets it" "1" \
+  "$(cat "$grok_ctx"/out.* | grep -c once)"
+
+_assert_contains "grok context: a subagent's start carries it, under that name" \
+  "SubagentStart|Uncommitted changes:" \
+  "$(_grok_ctx_hook agent-hook-session-start s1 SubagentStart | _grok_ctx_text)"
+_assert_eq "grok context: and leaves nothing behind" "" "$(ls -A "$grok_pending")"
+
+_grok_ctx_hook agent-hook-session-start s1 SessionStart >/dev/null
+_grok_ctx_hook agent-hook-prompt-submit s1 UserPromptSubmit TEST_PROMPT_CONTEXT=x >/dev/null
+_grok_ctx_hook agent-hook-session-end s1 SessionEnd >/dev/null
+_assert_eq "grok context: the session's end removes it" "" "$(ls -A "$grok_pending")"
+
+touch -t 202001010000 "$grok_pending/killed.prompt"
+touch "$grok_pending/live.prompt"
+_grok_ctx_hook agent-hook-session-start s1 SessionStart >/dev/null
+_assert_eq "grok context: a later start removes a killed session's" "live.prompt s1.start" \
+  "$(cd "$grok_pending" && echo *)"
+
+printf 'secret' >"$grok_ctx/state/agentguard/outside.start"
+_assert_eq "grok context: a session ID cannot name another folder" "" \
+  "$(_grok_ctx_take ../outside start)"
+# Only an absolute XDG folder counts, as elsewhere; this one would be in the project.
+_grok_ctx_hook agent-hook-session-start s1 SessionStart XDG_STATE_HOME=relative HOME="$grok_ctx/home" >/dev/null
+_assert_eq "grok context: a relative state folder is not used" "$grok_ctx/home/.local/state/agentguard/pending-context/s1.start" \
+  "$(find "$grok_ctx" -name s1.start -path '*home*')$(find "$grok_ctx/repo" -name s1.start)"
+_assert_contains "grok context: nor when it is read" "Uncommitted changes:" \
+  "$(cd "$grok_ctx/repo" && XDG_STATE_HOME=relative HOME="$grok_ctx/home" AGENTGUARD_SESSION_ID=s1 \
+    "$grok_ctx/bin/agent-hook-context" start | _grok_ctx_text)"
+rm -rf "$grok_pending"
+: >"$grok_pending"
+_assert_contains "grok context: without a place to leave it, the hook still answers" \
+  "SessionStart|Uncommitted changes:" \
+  "$(_grok_ctx_hook agent-hook-session-start s1 SessionStart | _grok_ctx_text)"
 
 # Grok MCP calls use server__tool rather than mcp__server__tool. The failure
 # flag still uses the shared tool_result_is_error contract so this asserts

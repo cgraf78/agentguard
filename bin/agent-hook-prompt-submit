@@ -51,6 +51,8 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 }
 # END GENERATED LAUNCHER BOOTSTRAP
 
+_hook_hm_read_input
+_hook_drop_pending_context prompt
 _hook_hm_prompt_submit
 if [ -n "$_HOOK_PROMPT_SUBMITTED" ]; then
   _hook_muse_child_reap_turn || true

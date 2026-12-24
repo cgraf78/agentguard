@@ -14,6 +14,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 
 commands=(
   agent-hook-compact
+  agent-hook-context
   agent-hook-notification
   agent-hook-permission-request
   agent-hook-permission-request-claude

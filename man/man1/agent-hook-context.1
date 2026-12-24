@@ -1,0 +1,49 @@
+.TH AGENT-HOOK-CONTEXT 1 "2026-12-23" "agentguard" "User Commands"
+.SH NAME
+agent-hook-context \- give a host the context it ignored at session start or prompt
+.SH SYNOPSIS
+.B agent-hook-context
+.BR start | prompt
+.RI [ event ]
+.SH DESCRIPTION
+.B agent-hook-context
+is a
+.B PostToolUse
+and
+.B PostToolUseFailure
+hook for Grok, which reads no context from its
+.B SessionStart
+and
+.B UserPromptSubmit
+hooks. There,
+.BR agent-hook-session-start (1)
+and
+.BR agent-hook-prompt-submit (1)
+leave their context in a file for the session, and this hook prints it as the
+context of the next tool call that ends. The first argument selects the source;
+each is registered on its own, because Grok cuts a hook's context at 10,000
+characters. The second names the event if it is not
+.BR PostToolUse .
+It prints nothing when nothing waits.
+.PP
+A model that answers without a tool sees the context after its first later tool
+call. A new prompt replaces what an earlier one left; Hive Memory then sends its
+part again. A session's files are removed at its end, and those of a killed session at a later session start, after
+.B AGENTGUARD_STATE_PRUNE_DAYS
+days.
+.PP
+The hook never blocks, reads no input, and leaves no telemetry record of its own;
+the record of the hook that produced the context holds the text.
+.SH ENVIRONMENT
+.TP
+.B AGENTGUARD_SESSION_ID
+Session whose context to print. Without it the hook does nothing.
+.SH FILES
+.TP
+.I ${XDG_STATE_HOME:-~/.local/state}/agentguard/pending-context/
+Context that waits for a tool call, readable by the user only.
+.SH EXIT STATUS
+Always 0.
+.SH SEE ALSO
+.BR agent-hook-session-start (1),
+.BR agent-hook-prompt-submit (1)

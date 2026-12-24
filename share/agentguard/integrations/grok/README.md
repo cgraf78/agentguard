@@ -23,8 +23,22 @@ Grok runs the call when a hook times out or is killed, so each guard sets
 `failClosed`, which refuses it instead. Grok also runs an event's hooks in turn
 and stops at the first refusal, so the `PreToolUse` recorder comes before the
 guards; otherwise a refused call would leave no event record. The recorder after
-a call has nothing to decide, so it runs in the background and Grok does not wait
-for it; its record can land a moment after the next call starts.
+a call has nothing to decide, so it runs in the background. Grok waits only until
+it has read the payload; its record can land a moment after the next call starts.
+
+Grok ignores context from `SessionStart` and `UserPromptSubmit`. Their hooks
+therefore leave it for `agent-hook-context`, which runs after every tool call,
+failed ones included, and returns what waits, so the model gets it with its first
+tool result. It is registered twice, for each of the two sources, because Grok
+cuts a hook's context at 10,000 characters. A refused call never reaches it, so
+nothing is lost with it. What no call picked up before the next prompt or the
+session's end is dropped, and Hive Memory sends its part again. `SubagentStart`
+does take context. Grok starts no new session after a compaction, so `PostCompact`
+runs `agent-hook-session-start` again.
+
+The context waits in `${XDG_STATE_HOME:-~/.local/state}/agentguard/pending-context`.
+A Grok sandbox profile that makes this folder read-only keeps it from the model;
+the hook's telemetry record then says so.
 
 Grok reports failed tool calls on `PostToolUseFailure` rather than
 `PostToolUse`, so MCP circuit-breaker tracking is wired to that event as well
