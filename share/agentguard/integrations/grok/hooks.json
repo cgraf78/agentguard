@@ -35,7 +35,7 @@
       {
         "hooks": [
           {
-            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID=\"${GROK_SESSION_ID:-}\" agent-hook-telemetry",
+            "command": "{ PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID=\"${GROK_SESSION_ID:-}\" AGENTGUARD_HOST_PID=\"${PPID:-}\" agent-hook-telemetry <&3 3<&- >/dev/null 2>&1 & } 3<&0",
             "timeout": 10,
             "type": "command"
           }
@@ -77,7 +77,7 @@
       {
         "hooks": [
           {
-            "command": "PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID=\"${GROK_SESSION_ID:-}\" agent-hook-telemetry",
+            "command": "{ PATH=\"${PATH:+${PATH%:.}:}${HOME:-}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\" env -u BASH_ENV -u ENV AGENTGUARD_NAME=grok AGENTGUARD_SESSION_ID=\"${GROK_SESSION_ID:-}\" AGENTGUARD_HOST_PID=\"${PPID:-}\" agent-hook-telemetry <&3 3<&- >/dev/null 2>&1 & } 3<&0",
             "timeout": 10,
             "type": "command"
           }

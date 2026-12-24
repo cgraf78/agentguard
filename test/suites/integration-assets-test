@@ -243,9 +243,20 @@ for runtime, path in paths.items():
             # hook says otherwise. Any other event ignores the field.
             if command.get("failClosed", False) != (runtime == "grok" and guard):
                 raise AssertionError(f"{runtime} {event} {executable}: wrong failClosed")
-            if command["command"] != identity_prefixes[runtime] + (
-                'AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID="${PPID:-}" ' + executable + refusal if guard else executable
-            ):
+            # Grok waits for each hook in turn, and a finished call has nothing
+            # left to decide, so its recorder runs on without the host. It must
+            # not hold the hook's output open, and is told the host's process.
+            # A shell may take the input from a background command, even past
+            # `<&0`, so the payload arrives through another descriptor.
+            background = runtime == "grok" and executable == TELEMETRY and event.startswith("PostToolUse")
+            before, after = ("{ ", " <&3 3<&- >/dev/null 2>&1 & } 3<&0") if background else ("", "")
+            if guard:
+                invocation = 'AGENTGUARD_CONFIRM_ALLOW=1 AGENTGUARD_HOST_PID="${PPID:-}" ' + executable + refusal
+            elif background:
+                invocation = 'AGENTGUARD_HOST_PID="${PPID:-}" ' + executable
+            else:
+                invocation = executable
+            if command["command"] != before + identity_prefixes[runtime] + invocation + after:
                 raise AssertionError(f"{runtime} {event} does not set canonical identity")
             if not (root / "bin" / executable).is_file():
                 raise AssertionError(f"{runtime} {event} references missing {executable}")
@@ -371,6 +382,12 @@ with tempfile.TemporaryDirectory() as scratch:
             for hook in group["hooks"]
         })
         guard = next(command for command in commands if " agent-hook-pre-bash " in command)
+        # A command that leaves its hook in the background discards the output
+        # this check reads, so run that hook in the foreground.
+        commands = [
+            command.removeprefix("{ ").removesuffix(" <&3 3<&- >/dev/null 2>&1 & } 3<&0")
+            for command in commands
+        ]
         cases = [(["/bin/sh"], command, "") for command in commands]
         cases += [
             (shell, guard, path)

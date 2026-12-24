@@ -22,7 +22,9 @@ last file names it cannot see.
 Grok runs the call when a hook times out or is killed, so each guard sets
 `failClosed`, which refuses it instead. Grok also runs an event's hooks in turn
 and stops at the first refusal, so the `PreToolUse` recorder comes before the
-guards; otherwise a refused call would leave no event record.
+guards; otherwise a refused call would leave no event record. The recorder after
+a call has nothing to decide, so it runs in the background and Grok does not wait
+for it; its record can land a moment after the next call starts.
 
 Grok reports failed tool calls on `PostToolUseFailure` rather than
 `PostToolUse`, so MCP circuit-breaker tracking is wired to that event as well
