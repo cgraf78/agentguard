@@ -18,7 +18,9 @@
 # Output leaves a group such as `{ a; b; } | c` or a loop through what follows
 # the group, so `a` is printed as the pipeline `a | c`. Heredoc bodies and
 # comments are skipped. A group that reads a pipe, such as `a | while read x`,
-# is the stage `(group)`. This is a reader for ordinary commands and not a full
+# is the stage `(group)`. What runs in a subshell stands between a pipeline whose
+# first stage is the lone word `(` and one with `)`, since a `cd` or `unset` in
+# there ends with it. This is a reader for ordinary commands and not a full
 # parser: on odd syntax it may miss a pipeline, never fail.
 #
 # Run in the C locale with the command on standard input.
@@ -107,6 +109,7 @@ function close_level(   t, b, n, i, line) {
   end_pipeline()
   t = type[level]; b = body[level]
   level--
+  if (b != "" && t ~ /^[($`<]$/) b = "0" RS_ "w(" US RS_ "\n" b "0" RS_ "w)" US RS_ "\n"
   if (t == "$" || t == "`") {
     if (stage[level] !~ /^[wv]([^\037]*\/)?(echo|printf|print)\037/) {
       gsub(/(^|\n)0/, "&\001", b); gsub(/0\001/, "1", b)

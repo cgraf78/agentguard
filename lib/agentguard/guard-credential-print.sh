@@ -82,14 +82,16 @@ _credential_samples() {
       done
       ;;
     gh-file)
-      printf 'github.com:\n    users:\n        user:\n            oauth_token: gho_%s\n    git_protocol: https\n    oauth_token: gho_%s\n    user: user\n' \
-        "$_CREDENTIAL_SECRET" "$_CREDENTIAL_SECRET"
+      # One account for each format, as a search may name only one.
+      printf 'github.com:\n    users:\n'
+      printf '        user:\n            oauth_token: %s\n' "gho_$_CREDENTIAL_SECRET" "ghp_$_CREDENTIAL_SECRET" "github_pat_$_CREDENTIAL_SECRET"
+      printf '    git_protocol: https\n    oauth_token: gho_%s\n    user: user\n' "$_CREDENTIAL_SECRET"
       ;;
     gh-status)
       printf 'github.com\n  - Logged in to github.com account user\n  - Git operations protocol: https\n  - Token: gho_%s\n' \
         "$_CREDENTIAL_SECRET"
       ;;
-    token) printf 'ghp_%s\n' "$_CREDENTIAL_SECRET" ;;
+    token) printf '%s\n' "ghp_$_CREDENTIAL_SECRET" "gho_$_CREDENTIAL_SECRET" "github_pat_$_CREDENTIAL_SECRET" ;;
     *)
       # Another process's or tmux's environment is unknown, so assume usual
       # names besides this hook's own.
@@ -154,29 +156,102 @@ _credential_stage_command() {
   return 1
 }
 
+# Remember the assignment $1 (`NAME=value`), so that a path which starts with
+# the variable can be read. Newest first; past the limit the older value stays.
+_credential_assign() {
+  local name="${1%%=*}" value="${1#*=}"
+  [ "${#1}" -le "$_CREDENTIAL_ARGUMENT_MAX" ] && [ "${#_CREDENTIAL_VARS}" -le 4096 ] || return 0
+  case "$value$_CREDENTIAL_VARS" in
+    [~/\$]* | *$'\n'"$name="*) ;;
+    *) return 0 ;;
+  esac
+  _credential_expand "$value"
+  _CREDENTIAL_VARS=$'\n'"$name=$_CREDENTIAL_PATH$_CREDENTIAL_VARS"
+}
+
+# Set _CREDENTIAL_PATH to path $1 with a variable at its start replaced by what
+# the command assigned to it, and with single slashes.
+_credential_expand() {
+  # shellcheck disable=SC2016 # A pattern for literal text.
+  local name value re='^\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))'
+  _CREDENTIAL_PATH="$1"
+  [ "${#1}" -le 1024 ] || return 0
+  if [ -n "$_CREDENTIAL_VARS" ] && [[ "$1" =~ $re ]]; then
+    name="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+    case "$_CREDENTIAL_VARS" in
+      *$'\n'"$name="*)
+        value="${_CREDENTIAL_VARS#*$'\n'"$name="}"
+        _CREDENTIAL_PATH="${value%%$'\n'*}${1#"${BASH_REMATCH[0]}"}"
+        ;;
+    esac
+  fi
+  while [[ "$_CREDENTIAL_PATH" == *//* ]]; do _CREDENTIAL_PATH="${_CREDENTIAL_PATH//\/\///}"; done
+}
+
+# Whether directory $1 is the GitHub CLI's own: below someone's home, or where
+# its variables point. The same names below another directory, such as a test's
+# scratch home (`$tmp/.config/gh`), hold nothing real.
+_credential_is_gh_dir() {
+  local home
+  # shellcheck disable=SC2016 # Variables as the command spells them.
+  case "$1" in
+    '$GH_CONFIG_DIR' | '${GH_CONFIG_DIR}' | '${GH_CONFIG_DIR:'*'}') return 0 ;;
+    '$XDG_CONFIG_HOME/gh' | '${XDG_CONFIG_HOME}/gh' | '${XDG_CONFIG_HOME:'*'}/gh') return 0 ;;
+    .config/gh | */.config/gh) home="${1%.config/gh}" ;;
+    *) return 1 ;;
+  esac
+  # shellcheck disable=SC2016
+  case "$home" in
+    '' | ./ | "${HOME:-/root}/" | /root/ | '$HOME/' | '${HOME}/' | '${HOME:'*'}/' | /data/data/com.termux/files/home/) return 0 ;;
+    ../*) while [[ "$home" == ../* ]]; do home="${home#../}"; done && [ -z "$home" ] ;;
+    '~'*/ | /home/*/ | /Users/*/ | /var/home/*/)
+      home="${home#/var}" && home="${home#/home/}" && home="${home#/Users/}"
+      [[ "${home%/}" != */* ]]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # Whether $1 is a file that holds the GitHub CLI's token: its hosts.yml, a
-# file next to it named for a token, or its whole directory.
+# file next to or below it named for a token, or its whole directory.
 _credential_is_gh_file() {
-  local base="${1##*/}"
-  case "$1" in *.config/gh | *.config/gh/) return 0 ;; esac
+  local base="${1##*/}" dir="${1%/*}"
+  if _credential_is_gh_dir "${1%/}"; then return 0; fi
+  case "$1" in . | ./) base='*' ;; esac
   case "$base" in
     hosts.yml | '*' | '*.yml' | *token* | *-pat | *_pat | *.pat) ;;
     *) return 1 ;;
   esac
-  case "$1" in
-    *.config/gh/* | *GH_CONFIG_DIR*/* | *XDG_CONFIG_HOME*/gh/*) return 0 ;;
-    */*) [ "${1%/*}" = . ] || return 1 ;;
+  case "${1#./}" in
+    */*)
+      [[ "$dir" != *.config/gh/* ]] || dir="${dir%%.config/gh/*}.config/gh"
+      _credential_is_gh_dir "$dir"
+      return
+      ;;
   esac
-  # A bare name counts after `cd ~/.config/gh`.
-  [[ "$_CREDENTIAL_TEXT" == *.config/gh* ]]
+  # A bare name counts after `cd ~/.config/gh`, and only then: the directory's
+  # name elsewhere in the command says nothing about this word.
+  [ "$_CREDENTIAL_IN_GH_DIR" = 1 ]
+}
+
+# Follow the loaded `cd`, `pushd` or `popd` into or out of the GitHub CLI's
+# directory.
+_credential_change_dir() {
+  local i
+  _CREDENTIAL_IN_GH_DIR=0
+  for ((i = _STAGE_AT + 1; i < ${#_STAGE_WORDS[@]}; i++)); do
+    _credential_expand "${_STAGE_WORDS[i]}"
+    if _credential_is_gh_dir "${_CREDENTIAL_PATH%/}"; then _CREDENTIAL_IN_GH_DIR=1; fi
+  done
 }
 
 # Set _CREDENTIAL_KIND when path $1 holds credentials.
 _credential_path_kind() {
-  if [[ "$1" =~ ^/proc/[^/]+/(task/[^/]+/)?environ$ ]]; then
+  _credential_expand "$1"
+  if [[ "$_CREDENTIAL_PATH" =~ ^/proc/[^/]+/(task/[^/]+/)?environ$ ]]; then
     _CREDENTIAL_KIND=proc
-  elif _credential_is_gh_file "$1"; then
-    case "${1##*/}" in
+  elif _credential_is_gh_file "$_CREDENTIAL_PATH"; then
+    case "${_CREDENTIAL_PATH##*/}" in
       *token* | *pat) _CREDENTIAL_KIND=token ;;
       *) _CREDENTIAL_KIND=gh-file ;;
     esac
@@ -215,13 +290,14 @@ _credential_all_names() {
 
 # Add to _CREDENTIAL_DROPPED what the stage's first $1 words take away, by an
 # `env` option or a new plain value: `*` for everything, else names, each on
-# its own line.
+# its own line. Also remembers the values they assign.
 _credential_drop_env() {
   local i word seen=0
   for ((i = 0; i < $1; i++)); do
     word="${_STAGE_WORDS[i]}"
     if [[ "$word" == [A-Za-z_]*=* ]]; then
       [ "${_STAGE_OPAQUE[i]}" = 1 ] || _credential_drop "${word%%=*}"
+      _credential_assign "$word"
       continue
     fi
     if [ "$seen" = 0 ]; then
@@ -362,20 +438,115 @@ _credential_source_gh() {
   esac
 }
 
+# Say in _STAGE_FILES what each word of the loaded stage is to its command:
+#   1  a file it opens
+#   2  an option (with its value) that only selects files or limits the output;
+#      the filters below do not know these
+#   0  anything else. A search pattern, a sed or awk script, and an option's
+#      value can look like a token file: `rg "gh-token|failed"`.
+_credential_stage_files() {
+  # script: the first operand is no file, unless one of the options in
+  # `scripts` takes its place, also behind it (`rg FILE -e PATTERN`).
+  # values: the short options that take a value. selects: those marked 2.
+  local i word cluster ch kind ended=0 script=0 values='' scripts='' selects=''
+  local -a operands=()
+  case "$_STAGE_CMD" in
+    grep | egrep | fgrep | zgrep) script=1 values=efmABCdD scripts=ef selects=dD ;;
+    rg) script=1 values=efmABCdgtTrjME scripts=ef selects=dgtTjME ;;
+    sed) script=1 values=ef scripts=ef ;;
+    awk | gawk | mawk) script=1 values=Fvfe scripts=fe ;;
+    cut) values=bcdf ;;
+    head | tail) values=cn ;;
+  esac
+  _STAGE_FILES=()
+  for ((i = 0; i < ${#_STAGE_WORDS[@]}; i++)); do
+    _STAGE_FILES[i]=0
+    [ "$i" -gt "$_STAGE_AT" ] || continue
+    word="${_STAGE_WORDS[i]}"
+    if [ "$ended" = 1 ]; then
+      operands+=("$i")
+      continue
+    fi
+    case "$word" in
+      --) ended=1 ;;
+      --regexp | --expression | --file | --source)
+        script=0 i=$((i + 1))
+        _STAGE_FILES[i]=0
+        ;;
+      # `rg --files` lists names and takes no pattern.
+      --regexp=* | --expression=* | --file=* | --source=* | --files) script=0 ;;
+      --glob | --iglob | --type | --type-not | --max-depth | --max-columns | --threads | --encoding | \
+        --include | --exclude | --exclude-dir | --max-count)
+        _STAGE_FILES[i]=2 i=$((i + 1))
+        _STAGE_FILES[i]=2
+        ;;
+      --replace | --context | --after-context | --before-context)
+        i=$((i + 1))
+        _STAGE_FILES[i]=0
+        ;;
+      --*) ;;
+      -?*)
+        # Reading it letter by letter would take too long.
+        [ "${#word}" -le "$_CREDENTIAL_ARGUMENT_MAX" ] || continue
+        cluster="${word:1}"
+        while [ -n "$cluster" ]; do
+          ch="${cluster:0:1}" cluster="${cluster:1}"
+          [[ "$values" == *"$ch"* ]] || continue
+          [[ "$scripts" != *"$ch"* ]] || script=0
+          kind=0
+          if [[ "$selects" == *"$ch"* ]]; then
+            # Keep the letters before it: `-lg GLOB` still means `-l`.
+            kind=2 word="${word%"$ch$cluster"}"
+            if [ "$word" = - ]; then _STAGE_FILES[i]=2; else _STAGE_WORDS[i]="$word"; fi
+          fi
+          # The value is the rest of the word, or else the next word.
+          [ -n "$cluster" ] || { i=$((i + 1)) && _STAGE_FILES[i]="$kind"; }
+          break
+        done
+        ;;
+      *) operands+=("$i") ;;
+    esac
+  done
+  # It reads only its input.
+  [ "$_STAGE_CMD" != tr ] || return 0
+  for i in ${operands[@]+"${operands[@]:script}"}; do _STAGE_FILES[i]=1; done
+}
+
+# Whether the loaded search without a file reads the current directory.
+_credential_searches_dir() {
+  local word
+  case "$_STAGE_CMD" in
+    rg) return 0 ;;
+    grep | egrep | fgrep)
+      for word in "${_STAGE_WORDS[@]:_STAGE_AT+1}"; do
+        case "$word" in --recursive | --dereference-recursive) return 0 ;; --*) ;; -*[rR]*) return 0 ;; esac
+      done
+      ;;
+  esac
+  return 1
+}
+
 # Commands that print, whole or in part, the file they are given.
 _credential_source_reader() {
-  local i word
+  local i files=0
   local -a words=() opaque=()
   if [ -n "$_STAGE_IN" ]; then
     _credential_path_kind "$_STAGE_IN"
     return 0
   fi
+  _credential_stage_files
   # Without the file operand the stage is an ordinary filter.
   for ((i = 0; i < ${#_STAGE_WORDS[@]}; i++)); do
-    word="${_STAGE_WORDS[i]}"
-    if [ "$i" -gt "$_STAGE_AT" ] && _credential_path_kind "$word"; then continue; fi
-    words+=("$word") opaque+=("${_STAGE_OPAQUE[i]}")
+    case "${_STAGE_FILES[i]}" in
+      1)
+        files=1
+        if _credential_path_kind "${_STAGE_WORDS[i]}"; then continue; fi
+        ;;
+      2) continue ;;
+    esac
+    words+=("${_STAGE_WORDS[i]}") opaque+=("${_STAGE_OPAQUE[i]}")
   done
+  if [ "$files$_CREDENTIAL_IN_GH_DIR$_STAGE_FIRST" = 011 ] && _credential_searches_dir; then _CREDENTIAL_KIND=gh-file; fi
   [ -n "$_CREDENTIAL_KIND" ] || return 0
   _STAGE_WORDS=("${words[@]}") _STAGE_OPAQUE=("${opaque[@]}")
 }
@@ -418,7 +589,8 @@ _credential_filter_grep() {
     word="${_STAGE_WORDS[i]}"
     [ "${_STAGE_OPAQUE[i]}" = 0 ] || { _FILTER=(:) && return; }
     case "$word" in
-      --count | --quiet | --silent | --files-with-matches | --files-without-match) _FILTER=(:) && return ;;
+      --count | --quiet | --silent | --files-with-matches | --files-without-match | --files) _FILTER=(:) && return ;;
+      --context | --context=* | --after-context | --after-context=* | --before-context | --before-context=*) _FILTER=() && return ;;
       --only-matching) flags="${flags}o" ;;
       --ignore-case) flags="${flags}i" ;;
       --invert-match) flags="${flags}v" ;;
@@ -689,18 +861,30 @@ _credential_step() {
 }
 
 # Scan the command text a stage's shell runs. What the stage or that text
-# removes from the environment comes back afterwards.
+# changes (environment, directory, variables) comes back afterwards.
 _credential_scan_nested() {
-  local _CREDENTIAL_DROPPED="$_CREDENTIAL_DROPPED"
+  local _CREDENTIAL_DROPPED="$_CREDENTIAL_DROPPED" _CREDENTIAL_IN_GH_DIR="$_CREDENTIAL_IN_GH_DIR" _CREDENTIAL_VARS="$_CREDENTIAL_VARS"
   _credential_drop_env "$_STAGE_AT"
   _credential_scan "$1" "$2"
+}
+
+# Enter ($1 is `(`) or leave (`)`) a subshell: what it changes ends with it.
+_credential_subshell() {
+  local n="${#_SUBSHELL_DIR[@]}"
+  if [ "$1" = '(' ]; then
+    _SUBSHELL_DIR[n]="$_CREDENTIAL_IN_GH_DIR" _SUBSHELL_VARS[n]="$_CREDENTIAL_VARS" _SUBSHELL_DROPPED[n]="$_CREDENTIAL_DROPPED"
+  elif [ "$n" -gt 0 ]; then
+    n=$((n - 1))
+    _CREDENTIAL_IN_GH_DIR="${_SUBSHELL_DIR[n]}" _CREDENTIAL_VARS="${_SUBSHELL_VARS[n]}" _CREDENTIAL_DROPPED="${_SUBSHELL_DROPPED[n]}"
+    unset "_SUBSHELL_DIR[n]"
+  fi
 }
 
 # Find the first pipeline of command text $1 that prints a credential; $2 is
 # the text's nesting depth. Leaves the source in _CREDENTIAL_KIND.
 _credential_scan() {
   local text="$1" depth="$2" line i j nested
-  local -a stages=()
+  local -a stages=() _SUBSHELL_DIR=() _SUBSHELL_VARS=() _SUBSHELL_DROPPED=()
   _credential_step || return 1
   while IFS= read -r line; do
     # Captured output is used, not shown.
@@ -708,6 +892,12 @@ _credential_scan() {
     _credential_in_time || return 1
     # The first field is the flag, not a stage.
     IFS=$'\036' read -r -a stages <<<"$line"
+    case "${stages[1]-}" in
+      $'w(\037' | $'w)\037')
+        _credential_subshell "${stages[1]:1:1}"
+        continue
+        ;;
+    esac
     for ((i = 1; i < ${#stages[@]}; i++)); do
       _credential_stage_load "${stages[i]}"
       if ! _credential_stage_command; then
@@ -717,7 +907,11 @@ _credential_scan() {
       fi
       nested=''
       case "$_STAGE_CMD" in
-        export | declare | typeset) _credential_drop_env "${#_STAGE_WORDS[@]}" ;;
+        cd | pushd | popd)
+          _credential_change_dir
+          continue
+          ;;
+        export | declare | typeset | local | readonly) _credential_drop_env "${#_STAGE_WORDS[@]}" ;;
         unset)
           for ((j = _STAGE_AT + 1; j < ${#_STAGE_WORDS[@]}; j++)); do _credential_drop "${_STAGE_WORDS[j]}"; done
           continue
@@ -737,6 +931,7 @@ _credential_scan() {
         [ "$depth" -lt 3 ] && _credential_scan_nested "$nested" "$((depth + 1))" && return 0
         continue
       fi
+      _STAGE_FIRST=$((i == 1))
       _credential_stage_source || continue
       _credential_step || return 1
       _CREDENTIAL_BLOB=0
@@ -750,7 +945,7 @@ _credential_scan() {
 # Block when command text $1 would print a credential.
 _credential_print_block() {
   local why instead names
-  _CREDENTIAL_TEXT="$1" _CREDENTIAL_NAMES='' _CREDENTIAL_DROPPED='' _CREDENTIAL_STEPS=0 _CREDENTIAL_START=$SECONDS
+  _CREDENTIAL_IN_GH_DIR=0 _CREDENTIAL_VARS='' _STAGE_FIRST=0 _CREDENTIAL_NAMES='' _CREDENTIAL_DROPPED='' _CREDENTIAL_STEPS=0 _CREDENTIAL_START=$SECONDS
   _credential_scan "$1" 0 || return 0
   # shellcheck disable=SC2016 # The examples are literal.
   case "$_CREDENTIAL_KIND" in
