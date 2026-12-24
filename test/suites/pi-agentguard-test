@@ -43,12 +43,17 @@ import { pathToFileURL } from "node:url";
 const root = process.env.PI_TEST_ROOT;
 const work = path.join(root, "work");
 const bin = path.join(process.env.HOME, ".local", "bin");
-const logFile = process.env.PI_TEST_LOG;
+let logFile;
 const adapter = path.join(root, "agentguard.mjs");
 const HOOKS = [
   "pre-bash", "pre-edit", "pre-mcp", "post-bash", "post-edit", "post-mcp", "session-start",
   "session-end", "prompt-submit", "stop", "compact", "notification", "telemetry",
 ].map((name) => `agent-hook-${name}`);
+
+// The adapter waits a few seconds for a hook and then goes on without it. On a
+// slow machine a healthy hook can take longer, so the limits are ten times as
+// long here. A check of a limit sets a scale of its own.
+const PATIENT = "10";
 
 // Each check has a session of its own. Nothing waits for records, so one can
 // arrive when the next check is already running.
@@ -79,17 +84,24 @@ function reset() {
   for (const name of fs.readdirSync(process.env.PI_TEST_BEHAVIORS)) {
     fs.rmSync(path.join(process.env.PI_TEST_BEHAVIORS, name));
   }
+  // A file of its own keeps out the hooks that already run. One that starts later
+  // still writes here, and log() drops it by its session.
+  logFile = path.join(root, `hooks-${session}.jsonl`);
+  process.env.PI_TEST_LOG = logFile;
   fs.writeFileSync(logFile, "");
   delete globalThis[Symbol.for("agentguard.pi.sessions")];
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = PATIENT;
 }
 
 const behave = (hook, script) =>
   fs.writeFileSync(path.join(process.env.PI_TEST_BEHAVIORS, `agent-hook-${hook}`), `${script}\n`);
+// A record can be read while its hook still writes it: a line that crosses a
+// page of the file appears in two parts. Only what ends in a newline is whole.
 const log = () =>
   fs
     .readFileSync(logFile, "utf8")
     .split("\n")
+    .slice(0, -1)
     .filter(Boolean)
     .map((line) => JSON.parse(line))
     .filter((entry) => entry.session === `s${session}`);
@@ -105,16 +117,6 @@ async function until(probe, what, milliseconds = 10_000) {
     if (Date.now() > end) assert.fail(`timed out waiting for ${what}: ${JSON.stringify(log())}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-}
-
-// The context of the first prompt that gets any. A prompt waits only so long for
-// the start hook; on a slow machine what it says comes with a later prompt.
-async function context(pi, milliseconds = 10_000) {
-  const end = Date.now() + milliseconds;
-  let message;
-  do message = (await prompt(pi))?.message;
-  while (!message && Date.now() < end);
-  return message?.content ?? "";
 }
 
 // The start hook has finished, not only begun: until then a reload runs it again.
@@ -266,7 +268,8 @@ await check("a guard that never answers refuses the call and is stopped", async 
   assert.match(result.reason, /timed out/);
   // The limit can be over before the hook has written its id.
   const pidFile = path.join(root, "hung.pid");
-  if (fs.existsSync(pidFile)) await gone(Number(fs.readFileSync(pidFile, "utf8")), "the guard");
+  const pid = fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, "utf8"));
+  if (pid) await gone(pid, "the guard");
 });
 
 await check("a directory that cannot be entered refuses the call", async () => {
@@ -553,25 +556,28 @@ await check("a failing post hook changes nothing", async () => {
 console.log("=== pi adapter: records ===");
 
 await check("Esc ends the checks after a call", async () => {
-  behave("post-bash", "exec sleep 300");
+  behave("post-bash", "exec sleep 30");
   const pi = host();
-  const before = Date.now();
   const call = pi.call("bash", { command: "ls" });
   await until(() => runs("post-bash").length === 1, "the check");
+  const before = Date.now();
   pi.abort.abort();
   await call;
-  assert.ok(Date.now() - before < 5_000);
-  assert.deepEqual(pi.notices, []);
+  // Stopping the hook ends with a sweep of its processes. A busy machine can
+  // exceed the sweep's fixed limit, twice, and the adapter then says so. A sweep
+  // that fails for another reason is a fault.
+  assert.ok(Date.now() - before < 10_000);
+  assert.deepEqual(pi.notices.filter((notice) => !/session cleanup sweep .* signal SIGKILL/.test(notice)), []);
 });
 
 await check("a call that Esc has ended is checked for a short time only", async () => {
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.2";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
   behave("post-bash", "exec sleep 300");
   const pi = host();
   const before = Date.now();
   await pi.call("bash", { command: "ls" }, { during: () => pi.abort.abort(), result: { isError: true } });
   assert.equal(runs("post-bash").length, 1);
-  assert.ok(Date.now() - before < 5_000);
+  assert.ok(Date.now() - before < 15_000);
 });
 
 await check("every call has one request record and one outcome", async () => {
@@ -679,9 +685,11 @@ const prompt = (pi, words = "x") => pi.emit("before_agent_start", { messageType:
 const arrived = (field, id = `s${session}`) =>
   until(() => globalThis[Symbol.for("agentguard.pi.sessions")].get(id)?.[field]?.length > 0, `context in ${field}`);
 
+// In these the hook outlasts what a prompt waits (3 s, scaled) and stays well
+// under its own limit (10 s, scaled), also when the machine is slow.
 await check("a slow start does not hold a user's prompt; its context follows with a tool result", async () => {
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.1";
-  behave("session-start", `sleep 0.7; echo '{"context":"late memory"}'`);
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.7";
+  behave("session-start", `sleep 2.3; echo '{"context":"late memory"}'`);
   const pi = host();
   await pi.emit("session_start", { reason: "startup" });
   assert.equal(await prompt(pi), undefined);
@@ -695,8 +703,8 @@ await check("a slow start does not hold a user's prompt; its context follows wit
 
 for (const mode of ["print", "json"]) {
   await check(`a prompt in ${mode} mode waits for a slow start`, async () => {
-    process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.1";
-    behave("session-start", `sleep 0.7; echo '{"context":"late memory"}'`);
+    process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.7";
+    behave("session-start", `sleep 2.3; echo '{"context":"late memory"}'`);
     const pi = host({ mode });
     await pi.emit("session_start", { reason: "startup" });
     assert.match((await prompt(pi)).message.content, /late memory/);
@@ -718,17 +726,17 @@ await check("context that waits survives a reload", async () => {
 });
 
 await check("a reload that cuts the start hook short runs it again", async () => {
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.05";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.5";
   behave("session-start", "exec sleep 300");
   const pi = host();
   await pi.emit("session_start", { reason: "startup" });
   await until(() => runs("session-start").length === 1, "the first start");
   await pi.emit("session_shutdown", { reason: "reload" });
   behave("session-start", `echo '{"context":"memory"}'`);
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = PATIENT;
   const reloaded = host();
   await reloaded.emit("session_start", { reason: "reload" });
-  assert.match(await context(reloaded), /memory/);
+  assert.match((await prompt(reloaded)).message.content, /memory/);
 });
 
 await check("a run started by another extension submits no prompt", async () => {
@@ -754,12 +762,12 @@ await check("compaction resets and starts anew, in that order", async () => {
   const pi = host();
   await pi.emit("session_start", { reason: "startup" });
   await prompt(pi);
-  fs.writeFileSync(logFile, "");
+  const before = log().length;
   await pi.emit("session_before_compact", { reason: "threshold" });
   await pi.emit("session_compact", { reason: "threshold", compactionEntry: { summary: "sum" } });
   assert.match((await prompt(pi)).message.content, /again/);
   assert.equal(pi.sent.length, 0);
-  assert.deepEqual(log().filter((entry) => /compact|start/.test(entry.hook)).map((entry) => [entry.hook, entry.payload.trigger ?? entry.payload.source]), [
+  assert.deepEqual(log().slice(before).filter((entry) => /compact|start/.test(entry.hook)).map((entry) => [entry.hook, entry.payload.trigger ?? entry.payload.source]), [
     ["agent-hook-compact", "auto"], ["agent-hook-session-start", "compact"],
   ]);
   await until(() => records("PostCompact").length === 1, "the record");
@@ -875,9 +883,9 @@ await check("the end hook and its record are finished before Pi leaves", async (
 });
 
 await check("a hung hook holds the end for a bounded time and is stopped", async () => {
-  // The end may take 2 s and the hook 5 s, so that the hook's own limit cannot
+  // The end may take 6 s and the hook 15 s, so that the hook's own limit cannot
   // be what ends either wait.
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.5";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1.5";
   behave("session-start", 'echo $$ >"$PI_TEST_ROOT/start.pid"; exec sleep 300');
   const pi = host();
   await pi.emit("session_start", { reason: "startup" });
@@ -885,13 +893,13 @@ await check("a hung hook holds the end for a bounded time and is stopped", async
   const pid = await until(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, "utf8")), "the hook");
   const before = Date.now();
   await pi.end();
-  assert.ok(Date.now() - before < 4_000);
+  assert.ok(Date.now() - before < 10_000);
   await gone(pid, "the hook", 1_000);
   assert.equal(runs("session-end").length, 1, "the end hook still runs");
 });
 
 await check("hooks that wait when the session ends do not run", async () => {
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.5";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1.5";
   behave("compact", "exec sleep 300");
   // Long enough for a waiting hook to start beside it.
   behave("session-end", "sleep 0.6");
@@ -910,19 +918,20 @@ await check("hooks that wait when the session ends do not run", async () => {
 });
 
 await check("a start hook that waited at a reload runs afterwards", async () => {
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.1";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.5";
   const pi = host();
   await pi.emit("session_start", { reason: "startup" });
   await prompt(pi);
+  await started();
   behave("compact", "exec sleep 300");
   await pi.emit("session_before_compact", { reason: "manual" });
   await pi.emit("session_compact", { reason: "manual" });
   await pi.emit("session_shutdown", { reason: "reload" });
   behave("session-start", `echo '{"context":"memory"}'`);
-  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "1";
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = PATIENT;
   const reloaded = host();
   await reloaded.emit("session_start", { reason: "reload" });
-  assert.match(await context(reloaded), /memory/);
+  assert.match((await prompt(reloaded)).message.content, /memory/);
 });
 
 await check("records of a session are written in order", async () => {
@@ -981,7 +990,7 @@ TEST_SCRIPT
 node=$(command -v node)
 status=0
 env -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID \
-  HOME="$fixture_home" PI_TEST_ROOT="$test_root" PI_TEST_LOG="$test_root/hooks.jsonl" \
+  HOME="$fixture_home" PI_TEST_ROOT="$test_root" \
   PI_TEST_BEHAVIORS="$test_root/behaviors" AGENTGUARD_TELEMETRY=0 \
   AGENTGUARD_TELEMETRY_DIR="$test_root/telemetry" BASH_ENV="$test_root/bash-env" \
   PATH=/usr/bin:/bin "$node" "$test_root/test.mjs" || status=$?

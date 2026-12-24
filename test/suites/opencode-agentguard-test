@@ -287,9 +287,11 @@ function clearLog() {
   fs.writeFileSync(logPath, "");
 }
 
+// The last line can still be in the middle of being written: a line that crosses
+// a page of the file appears in two parts. Only what ends in a newline is whole.
 function logs() {
-  const raw = fs.readFileSync(logPath, "utf8").trim();
-  return raw ? raw.split("\n").map((line) => JSON.parse(line)) : [];
+  const whole = fs.readFileSync(logPath, "utf8").split("\n").slice(0, -1);
+  return whole.filter(Boolean).map((line) => JSON.parse(line));
 }
 
 const telemetryLog = process.env.AGENTGUARD_TEST_TELEMETRY_LOG;
@@ -4411,9 +4413,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import AgentGuard from "../agentguard.mjs";
 
+// Without the last line while it is still being written.
 const lines = (file) =>
   fs.existsSync(file)
-    ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    ? fs.readFileSync(file, "utf8").split("\n").slice(0, -1).filter(Boolean).map((line) => JSON.parse(line))
     : [];
 
 async function until(what, ready, detail) {
