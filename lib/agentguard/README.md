@@ -84,6 +84,9 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `AGENTGUARD_POST_EDIT_LINT` switch) and `_hook_shell_edit_prefilter` (that
   builtin match) stay in `hook-helpers.sh` so hooks check them before loading
   anything.
+- `runners.sh` (`_agentguard_is_runner`, which reads the user's list of
+  commands that run other commands) is internal to
+  `hook-command-classifier.sh` and `guard-bash.sh`.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,

@@ -10,6 +10,10 @@ unset _HOOK_INPUT
 # shellcheck source=hook-helpers.sh
 source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" ||
   _agentguard_cannot_start 'cannot load AgentGuard hook helpers'
+# The fast path below asks for the user's own command runners.
+# shellcheck source=runners.sh
+source "$_HOOK_BIN_DIR/../lib/agentguard/runners.sh" ||
+  _hook_fail_closed 'cannot load runners.sh'
 
 _hook_parse_command
 
@@ -148,7 +152,7 @@ _pre_bash_needs_classifier() {
       rm | sudo | doas | kill | pkill | killall | chmod | \
       vim | vi | nvim | view | nano | pico | joe | micro | emacs | \
       man | info | top | htop | btop | atop | gdb | lldb | watch | \
-      bash | sh | zsh | fish | env | eval | exec | \
+      bash | dash | ksh | sh | zsh | fish | env | eval | exec | \
       coproc | time | command | builtin | noglob | nocorrect | \
       nohup | nice | ionice | setsid | stdbuf | caffeinate | timeout | xargs)
       return 0
@@ -171,7 +175,7 @@ _pre_bash_needs_classifier() {
       return 1
       ;;
   esac
-  return 1
+  _agentguard_is_runner "$word"
 }
 
 # --- Classification bounds ---
@@ -540,7 +544,7 @@ _vcs_authoring_in_shell_expansions() {
 }
 
 _scan_vcs_authoring_expansions() {
-  local text="$1" depth="$2" command fragment payload
+  local text="$1" depth="$2" command marked fragment payload
 
   [ "$depth" -lt 2 ] || return 1
 
@@ -554,8 +558,9 @@ _scan_vcs_authoring_expansions() {
       done < <(_executable_expansion_payloads "$command")
     fi
 
-    while IFS= read -r fragment; do
+    while IFS= read -r marked; do
       _agentguard_deadline_ok || return 1
+      _fragment_line "$marked" fragment
       if _may_have_structural_payloads "$fragment"; then
         while IFS= read -r payload; do
           _vcs_authoring_in_shell_expansions "$payload" $((depth + 1)) &&
@@ -563,16 +568,17 @@ _scan_vcs_authoring_expansions() {
         done < <(_structural_shell_payloads "$fragment")
       fi
       while IFS= read -r payload; do
+        _payload_lines "$payload" payload
         _vcs_authoring_in_shell_expansions "$payload" $((depth + 1)) &&
           return 0
-      done < <(_nested_shell_payloads "$fragment")
+      done < <(_nested_shell_payloads "$marked")
       if _may_have_env_split_payloads "$fragment"; then
         while IFS= read -r payload; do
           _vcs_authoring_in_shell_expansions "$payload" $((depth + 1)) &&
             return 0
         done < <(_env_split_payloads "$fragment")
       fi
-    done < <(_split_command_fragments "${command//$'\n'/ }")
+    done < <(_split_command_fragments "$command")
   done < <(_hook_command_lines "$text")
 
   if [[ "$text" == *"<<"* ]]; then

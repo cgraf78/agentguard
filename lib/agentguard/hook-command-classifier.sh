@@ -16,6 +16,10 @@
 # caller's shell, callers must read BASH_REMATCH right after their own match
 # (every current one does).
 
+# The user's own command runners (runners.sh).
+declare -F _agentguard_is_runner >/dev/null ||
+  source "${BASH_SOURCE[0]%/*}/runners.sh" || return 1
+
 # Store $2 in the variable named by $1 minus trailing newlines, as `$(...)`
 # would have. One-character suffix removal and a trailing-literal match are
 # linear, unlike a `%%` over a long run.
@@ -1334,9 +1338,17 @@ _read_active_heredoc_payloads() {
 # `$'...'` is data, not an executable expansion context. It still needs a
 # distinct quote mode because `\'` is an escaped quote there, unlike normal
 # single quotes; otherwise inert test/doc strings can look like live `$()`.
+#
+# A line break inside quotes can separate the commands of a nested script
+# (`bash -c '...'`), but a fragment is one line. It is printed as \002, and any
+# other line break as a space. _fragment_line and _payload_lines turn the mark
+# back into a space or a line break.
 _split_command_fragments() {
-  local line="$1" buf="" quote="" ch next fragment escaped=0
+  local line="$1" buf="" quote="" ch next fragment escaped=0 multiline=''
   local i
+  [[ "$line" != *$'\n'* ]] || multiline=1
+  # The command's own \002 is no mark.
+  [[ "$line" != *$'\2'* ]] || line="${line//$'\2'/$'\1'}"
 
   local _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
@@ -1354,6 +1366,7 @@ _split_command_fragments() {
     fi
     if [ -n "$quote" ]; then
       if _scan_skip_quoted_inert; then
+        [ -z "$multiline" ] || _sc_run="${_sc_run//$'\n'/$'\2'}"
         buf+="$_sc_run"
         continue
       fi
@@ -1362,6 +1375,7 @@ _split_command_fragments() {
       else
         [ "$ch" = "$quote" ] && quote=""
       fi
+      [ "$ch" != $'\n' ] || ch=$'\2'
       buf+="$ch"
       continue
     fi
@@ -1381,6 +1395,7 @@ _split_command_fragments() {
         buf+="$ch"
         ;;
       ';' | '&' | '|')
+        [ -z "$multiline" ] || buf="${buf//$'\n'/ }"
         _trim_hook_fragment "$buf" fragment
         [ -n "$fragment" ] && printf '%s\n' "$fragment"
         buf=""
@@ -1400,12 +1415,32 @@ _split_command_fragments() {
 
   # Succeed when the text ends with a separator (`cmd;`, `cmd &`): callers
   # such as _hook_cd_to_target treat a failed split as unparsable.
+  [ -z "$multiline" ] || buf="${buf//$'\n'/ }"
   _trim_hook_fragment "$buf" fragment
   [ -z "$fragment" ] || printf '%s\n' "$fragment"
 }
 
+# Fragment $1 of _split_command_fragments as one line of plain text, in the
+# variable named by $2.
+_fragment_line() {
+  case "$1" in
+    *$'\2'*) printf -v "$2" '%s' "${1//$'\2'/ }" ;;
+    *) printf -v "$2" '%s' "$1" ;;
+  esac
+}
+
+# Payload $1 of _nested_shell_payloads with its own lines, in the variable
+# named by $2.
+_payload_lines() {
+  case "$1" in
+    *$'\2'*) printf -v "$2" '%s' "${1//$'\2'/$'\n'}" ;;
+    *) printf -v "$2" '%s' "$1" ;;
+  esac
+}
+
 _hook_command_fragments() {
   local text="${1:-$AGENTGUARD_CMD_TRIMMED}" command
+  # Without its line breaks, a command's fragments hold no marks for them.
   while IFS= read -r -d '' command; do
     _split_command_fragments "${command//$'\n'/ }"
   done < <(_hook_command_lines "$text")
@@ -1922,7 +1957,7 @@ _hook_print_fragments() {
 }
 
 _hook_scan_fragments() {
-  local text="$1" depth="${2:-0}" command fragment payload
+  local text="$1" depth="${2:-0}" command marked fragment payload
 
   while IFS= read -r -d '' command; do
     if _original_command_is_code "$command" "$depth"; then
@@ -1932,8 +1967,9 @@ _hook_scan_fragments() {
     # Split a normalized parent fragment for command-word classifiers, but scan
     # executable expansions from the original command so nested heredocs keep
     # their newlines and can be classified accurately.
-    while IFS= read -r fragment; do
+    while IFS= read -r marked; do
       _agentguard_deadline_ok || break
+      _fragment_line "$marked" fragment
       printf '%s\n' "$fragment"
       if [ "$depth" -lt 2 ]; then
         # A plain fragment cannot carry structural, nested-shell, or env-split
@@ -1947,12 +1983,14 @@ _hook_scan_fragments() {
         fi
         if _may_have_structural_payloads "$fragment"; then
           while IFS= read -r payload; do
+            _payload_lines "$payload" payload
             _hook_executable_fragments "$payload" $((depth + 1))
-          done < <(_structural_shell_payloads "$fragment")
+          done < <(_structural_shell_payloads "$marked")
         fi
         while IFS= read -r payload; do
+          _payload_lines "$payload" payload
           _hook_executable_fragments "$payload" $((depth + 1))
-        done < <(_nested_shell_payloads "$fragment")
+        done < <(_nested_shell_payloads "$marked")
         # Per fragment, not per line: `env -S` must be decomposed wherever it
         # runs, not only as the first command. `true; env -S 'rm -rf /'` is one
         # line but the env invocation is the second fragment. (The protected
@@ -1963,7 +2001,7 @@ _hook_scan_fragments() {
           done < <(_env_split_payloads "$fragment")
         fi
       fi
-    done < <(_split_command_fragments "${command//$'\n'/ }")
+    done < <(_split_command_fragments "$command")
 
     # Keep recursion bounded: hooks need conservative classification, not an
     # unbounded shell interpreter. Two levels catches normal agent-generated
@@ -2202,10 +2240,11 @@ _agentguard_direct_simple_fragment_command_word() {
       command | builtin | exec | time | noglob | nocorrect | \
       env | sudo | doas | nohup | nice | ionice | setsid | stdbuf | caffeinate | \
       timeout | xargs | \
-      bash | sh | zsh | fish | eval | wait-until)
+      bash | dash | ksh | sh | zsh | fish | eval | wait-until)
       return 1
       ;;
   esac
+  ! _agentguard_is_runner "$base" || return 1
 
   if [ -n "$output_name" ]; then
     printf -v "$output_name" '%s' "$word"
@@ -2244,10 +2283,11 @@ _agentguard_plain_fragment_command_word() {
         # An option of `command`, `exec` or `time`; the full walk knows those.
         return 1
         ;;
-      bash | sh | zsh | fish | eval | wait-until)
+      bash | dash | ksh | sh | zsh | fish | eval | wait-until)
         return 1
         ;;
       *)
+        ! _agentguard_is_runner "$base" || return 1
         if [ -n "$output_name" ]; then
           printf -v "$output_name" '%s' "$word"
         else
@@ -3127,7 +3167,7 @@ _word_is_shell_executable() {
   local word
   _clean_command_word "$1" word
   case "$word" in
-    bash | sh | zsh | */bash | */sh | */zsh)
+    bash | dash | ksh | sh | zsh | */bash | */dash | */ksh | */sh | */zsh)
       return 0
       ;;
   esac
@@ -4218,8 +4258,11 @@ _first_shell_word_with_remainder() {
 # only peel the first `-c`/`-lc` payload or eval argument; deeper recursion is
 # bounded by the caller so a malicious or accidental command cannot make the
 # hook spend arbitrary time parsing.
+#
+# Each payload is one line; line breaks inside it are \002 when $1 has them as
+# _split_command_fragments prints them (see _payload_lines).
 _nested_shell_payloads() {
-  local fragment="$1" command_word word suffix
+  local fragment="$1" command_word word
   local i
   local -a words=()
 
@@ -4260,42 +4303,120 @@ _nested_shell_payloads() {
     done
     return "$found"
   elif _word_is_shell_executable "$command_word"; then
-    ((i++))
-    while [ "$i" -lt "${#words[@]}" ]; do
-      _clean_command_word "${words[$i]}" word
-      case "$word" in
-        --)
-          return 1
-          ;;
-        -c)
-          ((i++))
-          [ "$i" -lt "${#words[@]}" ] || return 1
-          printf '%s\n' "${words[$i]}"
-          return 0
-          ;;
-        -*)
-          # Shells accept compact option clusters such as `bash -ec` and
-          # `zsh -fc`; treating the next token as the `-c` payload keeps
-          # wrapper spelling from bypassing the shared command classifiers.
-          if [[ "$word" == -*c* ]]; then
-            _word_after_first "$word" c suffix
-            if [ -n "$suffix" ]; then
-              printf '%s\n' "$suffix"
-            else
-              ((i++))
-              [ "$i" -lt "${#words[@]}" ] || return 1
-              printf '%s\n' "${words[$i]}"
-            fi
-            return 0
-          fi
-          ((i++))
-          ;;
-        *)
-          return 1
-          ;;
-      esac
-    done
+    _shell_script_index "$i" "${words[@]}" || return 1
+    printf '%s\n' "${words[$_SHELL_SCRIPT_INDEX]}"
+  elif _agentguard_is_runner "$command_word"; then
+    _runner_command_index "$i" "${words[@]}" || return 1
+    _fragment_text_from "$_RUNNER_COMMAND_INDEX" "$fragment"
   fi
+}
+
+# How many words the redirection takes that starts with word $1, in
+# _REDIRECTION_WORDS: 2 for `2> file`, 1 for `2>file`, 0 for any other word.
+# The word comes without its quotes, so a script such as `'>log; make'` starts
+# like a redirection too; no plain file name has what follows there.
+_count_redirection_words() {
+  local operator='^([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})[<>]+' rest
+  local script=$'[[:space:]\2;&|()]'
+  _REDIRECTION_WORDS=0
+  [[ "$1" =~ $operator ]] || return 0
+  rest="${1:${#BASH_REMATCH[0]}}"
+  [[ ! "$rest" =~ $script ]] || return 0
+  _REDIRECTION_WORDS=1
+  [ -n "$rest" ] || _REDIRECTION_WORDS=2
+}
+
+# Find the command that a listed runner (_agentguard_is_runner, called just
+# before) starts. $1 is the runner's index in the words that follow; the result
+# is stored in _RUNNER_COMMAND_INDEX. Returns 1 when there is no command.
+_runner_command_index() {
+  local i="$1" word
+  shift
+  local -a words=("$@")
+  ((i++))
+  while [ "$i" -lt "${#words[@]}" ]; do
+    _count_redirection_words "${words[$i]}"
+    if [ "$_REDIRECTION_WORDS" -gt 0 ]; then
+      i=$((i + _REDIRECTION_WORDS))
+      continue
+    fi
+    _clean_command_word "${words[$i]}" word
+    case "$word" in
+      --)
+        ((i++))
+        break
+        ;;
+      -*)
+        [[ "$_AGENTGUARD_RUNNER_VALUES" != *" $word "* ]] || ((i++))
+        ((i++))
+        ;;
+      *) break ;;
+    esac
+  done
+  [ "$i" -lt "${#words[@]}" ] || return 1
+  _RUNNER_COMMAND_INDEX="$i"
+}
+
+# Find the script among a shell's arguments: with -c it is the first word that
+# is neither an option nor an option's value, wherever the -c stands
+# (`-o pipefail -c`, `-ec`, `-c -e`). $1 is the shell's index in the words that
+# follow; the result is stored in _SHELL_SCRIPT_INDEX. Returns 1 when the shell
+# gets no script this way.
+_shell_script_index() {
+  local i="$1" word flags takes_script='' attached=''
+  shift
+  local -a words=("$@")
+  _clean_command_word "${words[$i]}" word
+  # Zsh and ksh take the rest of the word as the name (`-opipefail`), and their
+  # -O takes none.
+  case "${word##*/}" in zsh | ksh) attached=1 ;; esac
+  ((i++))
+  while [ "$i" -lt "${#words[@]}" ]; do
+    _count_redirection_words "${words[$i]}"
+    if [ "$_REDIRECTION_WORDS" -gt 0 ]; then
+      i=$((i + _REDIRECTION_WORDS))
+      continue
+    fi
+    _clean_command_word "${words[$i]}" word
+    case "$word" in
+      -- | -)
+        ((i++))
+        break
+        ;;
+      # Bash also takes its long options with one dash.
+      --rcfile | --init-file | --emulate | -rcfile | -init-file) i=$((i + 2)) ;;
+      --* | -norc | -noprofile | -noediting | -login | -posix | -restricted | -verbose) ((i++)) ;;
+      -* | +*)
+        flags="${word#?}"
+        [[ "$flags" != *c* ]] || takes_script=1
+        ((i++))
+        if [ -n "$attached" ]; then
+          [[ "$flags" != *o ]] || ((i++))
+        elif [ "${#flags}" -le 64 ]; then
+          # Each `o` takes a word: `-o NAME`, `-euo NAME`, `-oc NAME`.
+          flags="${flags//[!oO]/}"
+          i=$((i + ${#flags}))
+        fi
+        ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$takes_script" ] && [ "$i" -lt "${#words[@]}" ] || return 1
+  _SHELL_SCRIPT_INDEX="$i"
+}
+
+# Print fragment $2 from its word $1 (counted from 0) on, as written.
+_fragment_text_from() {
+  local count="$1" rest="$2" next_rest
+  while [ "$count" -gt 0 ]; do
+    _first_shell_word "$rest" || return 1
+    next_rest=$(_first_shell_word_with_remainder "$rest") || return 1
+    rest="${next_rest:${#_FIRST_SHELL_WORD}}"
+    rest="${rest# }"
+    ((count--))
+  done
+  [ -n "$rest" ] || return 1
+  printf '%s\n' "$rest"
 }
 
 # `env -S` asks env to split and run a command string. Treat that string like a
@@ -4444,6 +4565,7 @@ _fragment_runs_nested_shell() {
   _fragment_command_word "$1" command_word || return 1
 
   [ "$command_word" = "eval" ] && return 0
+  _agentguard_is_runner "$command_word" && return 0
   _word_is_shell_executable "$command_word" && return 0
   _word_is_wait_until_executable "$command_word" && return 0
 
@@ -5729,8 +5851,10 @@ _block_called_function_protected_bare_git_body() {
   _block_protected_bare_git_untracked_scans "$payload" $((depth + 1))
 }
 
+# $3 is the fragment with marks for its quoted line breaks, as
+# _split_command_fragments prints it.
 _block_protected_bare_git_fragment() {
-  local fragment="$1" depth="$2" payload
+  local fragment="$1" depth="$2" marked="${3:-$1}" payload
 
   _remember_function_definition "$fragment"
   _block_selected_case_arm_protected_bare_git_assignments "$fragment" "$depth"
@@ -5756,8 +5880,9 @@ _block_protected_bare_git_fragment() {
     _block_called_function_protected_bare_git_body "$fragment" "$depth"
     if [ "$depth" -lt 2 ] && _fragment_runs_nested_shell "$fragment"; then
       while IFS= read -r payload; do
+        _payload_lines "$payload" payload
         _protected_bare_git_scan_candidate "$payload" && _block_nested_protected_bare_git_untracked_scans "$payload" $((depth + 1))
-      done < <(_nested_shell_payloads "$fragment")
+      done < <(_nested_shell_payloads "$marked")
     fi
     if [ "$depth" -lt 2 ]; then
       if _may_have_env_split_payloads "$fragment"; then
@@ -5783,11 +5908,12 @@ _block_protected_bare_git_fragment() {
 }
 
 _block_protected_bare_git_line() {
-  local line="$1" depth="$2" fragment
-  while IFS= read -r fragment; do
+  local line="$1" depth="$2" marked fragment
+  while IFS= read -r marked; do
     _agentguard_deadline_ok || break
-    _block_protected_bare_git_fragment "$fragment" "$depth"
-  done < <(_split_command_fragments "${line//$'\n'/ }")
+    _fragment_line "$marked" fragment
+    _block_protected_bare_git_fragment "$fragment" "$depth" "$marked"
+  done < <(_split_command_fragments "$line")
 }
 
 # Main classifier entry point used by the pre-bash hook.

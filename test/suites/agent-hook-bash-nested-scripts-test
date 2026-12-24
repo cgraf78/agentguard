@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# agent-hook-bash-nested-scripts-test — commands inside a shell's script, on
+# every line of it, and behind the user's own command runners.
+#
+# `git reset --hard` stands for any refused command: nothing is executed, and
+# it would harm nothing if it were.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS"
+
+echo ""
+echo "=== pre-bash: nested scripts and runners ==="
+
+HOME=$(_tmpdir)
+export HOME
+mkdir -p "$HOME/.config/agentguard"
+# The last line has no line break.
+printf '# my runners\n\nlimit-job --timeout\t--memory\nbad/name --x\nlast-one' \
+  >"$HOME/.config/agentguard/runners"
+
+# _nested_case EXIT COMMAND — `\n` in COMMAND is a line break.
+_nested_case() {
+  local command=${2//'\n'/$'\n'}
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$command" '{tool_input:{command:$c}}')"
+  _assert_eq "exit $1: $2" "$1" "$HOOK_EXIT"
+}
+
+while IFS= read -r _nested_cmd; do
+  _nested_case 2 "$_nested_cmd"
+done <<'EOF'
+bash -o pipefail -c 'git reset --hard'
+bash -euo pipefail -c 'git reset --hard'
+bash +o posix -c 'git reset --hard'
+bash -O extglob -c 'git reset --hard'
+bash --norc -c 'git reset --hard'
+bash --rcfile /dev/null -c 'git reset --hard'
+bash -c -e 'git reset --hard'
+bash -ce 'git reset --hard'
+bash -c -- 'git reset --hard'
+dash -c 'git reset --hard'
+/bin/ksh -c 'git reset --hard'
+bash -c 'set -e\ngit reset --hard'
+bash -c 'echo a # it is\ngit reset --hard'
+bash -c $'true\ngit reset --hard'
+bash -lc "cd x\n  git reset --hard\n"
+cd x && bash -c 'true\ngit reset --hard' | tail
+( cd x\nbash -c 'true\ngit reset --hard'\n)
+timeout 5 bash -c 'if true; then\n  git reset --hard\nfi'
+eval 'true\ngit reset --hard'
+bash -c "cd \"$D\"\n(git reset --hard)"
+bash -c 'cd "$D"\n{ git reset --hard; }'
+bash -c "a\n! git reset --hard"
+bash -c "echo \"a\"\n  \\git reset --hard"
+bash -oc pipefail 'git reset --hard'
+bash -euoc pipefail 'git reset --hard'
+bash +c 'git reset --hard'
+bash -norc -c 'git reset --hard'
+bash -rcfile /dev/null -c 'git reset --hard'
+bash 2>/dev/null -c 'git reset --hard'
+bash 2> /dev/null -c 'git reset --hard'
+zsh -O -c 'git reset --hard'
+zsh -opipefail -c 'git reset --hard'
+zsh -oextendedglob -c 'git reset --hard'
+zsh -fonoglob -c 'git reset --hard'
+zsh -euo pipefail -c 'git reset --hard'
+ksh -opipefail -c 'git reset --hard'
+bash -c '>log; git reset --hard'
+bash -c '> log; git reset --hard'
+bash -c '>log\ngit reset --hard'
+limit-job bash -c '>log; git reset --hard'
+f() { bash -c 'true\ngit reset --hard'; }; f
+case x in x) bash -c 'true\ngit reset --hard' ;; esac
+limit-job git reset --hard
+limit-job --timeout 5m --memory 1G git reset --hard
+limit-job --timeout=5m -- git reset --hard
+/opt/x/limit-job -q -- git reset --hard
+limit-job -- bash -c 'true\ngit reset --hard'
+limit-job >log git reset --hard
+limit-job timeout 5 limit-job --memory 1G git reset --hard
+last-one git reset --hard
+EOF
+
+# A line break is found wherever the splitter's pieces of text end.
+for ((_nested_at = 225; _nested_at <= 245; _nested_at++)); do
+  printf -v _nested_pad '%*s' "$_nested_at" ''
+  _nested_case 2 "bash -c 'echo ${_nested_pad// /a}\n(git reset --hard)'"
+done
+
+_run_hook "$PRE_BASH" "$(jq -nc --arg c "git -C a"$'\2'"b reset --hard" '{tool_input:{command:$c}}')"
+_assert_eq "a control character in the command is no line break" "2" "$HOOK_EXIT"
+
+while IFS= read -r _nested_cmd; do
+  _nested_case 0 "$_nested_cmd"
+done <<'EOF'
+bash -c 'echo ok' 'git reset --hard'
+bash -c 'cat >f <<X\ngit reset --hard\nX'
+bash -c 'echo "\ngit reset --hard"'
+bash -c '# git reset --hard\ntrue'
+bash script.sh 'git reset --hard'
+bash - -c 'git reset --hard'
+bash -o pipefail script.sh -c 'git reset --hard'
+echo 'bash -c "true\ngit reset --hard"'
+printf '%s' 'true\ngit reset --hard'
+limit-job echo 'git reset --hard'
+limit-job --timeout 'git reset --hard'
+name git reset --hard
+other-job git reset --hard
+EOF
+
+# The credential guard looks behind a runner as well.
+_nested_case 2 'limit-job gh auth token'
+_nested_case 2 'limit-job --timeout 5 -- timeout 5 limit-job gh auth token'
+_nested_case 0 'limit-job gh auth status'
+# Many runners in a row must not use up the guard's time.
+printf -v _nested_pad 'limit-job %.0s' {1..2800}
+_nested_start=$SECONDS
+_run_hook "$PRE_BASH" "$(jq -nc --arg c "${_nested_pad}gh auth token" '{tool_input:{command:$c}}')"
+_assert_eq "2800 runners are judged in time" yes "$([ "$((SECONDS - _nested_start))" -lt 20 ] && echo yes)"
+
+# A commit inside `$(...)`, and the protected bare repository, have scans of
+# their own.
+mkdir -p "$HOME/.bare"
+export AGENTGUARD_PROTECTED_BARE_GIT_DIR="$HOME/.bare" AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE="$HOME"
+# shellcheck disable=SC2016 # Literal command text.
+for _nested_script in "git --git-dir=$HOME/.bare --work-tree=$HOME add -A" 'x=$(git commit -m x)'; do
+  _nested_case 2 "$_nested_script"
+  for _nested_cmd in "bash -c '# it is\\n$_nested_script'" "bash -o errexit -c '$_nested_script'" \
+    "bash -c 'echo \"a\"\\n($_nested_script)'" "limit-job --timeout 5 $_nested_script"; do
+    case "$_nested_cmd" in limit-job*'x=$('*) continue ;; esac
+    _nested_case 2 "$_nested_cmd"
+  done
+done
+# Text for a file, which only the line breaks tell from a command.
+_nested_case 0 "bash -c 'cat >f <<\"X\"\n\$(git commit -m x)\nX'"
+unset AGENTGUARD_PROTECTED_BARE_GIT_DIR AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE
+
+# Windows line endings, and a list that is far too long.
+printf 'limit-job -q --timeout\r\nother-job\r\n' >"$HOME/.config/agentguard/runners"
+_nested_case 2 'limit-job --timeout 5 git reset --hard'
+_nested_case 2 'other-job git reset --hard'
+{
+  printf 'limit-job --timeout\n'
+  printf 'job-%s --x\n' {1..60000}
+} >"$HOME/.config/agentguard/runners"
+_nested_case 2 'limit-job --timeout 5 git reset --hard'
+_nested_case 0 'job-60000 git reset --hard'
+
+# Without the list a runner is an ordinary command.
+rm "$HOME/.config/agentguard/runners"
+_nested_case 0 'limit-job git reset --hard'
+
+fragments=$("$BIN_DIR/agentguard-classify-command" --json -- $'bash -o errexit -c \'ruff check .\nprettier --check x\'' |
+  jq -r '.commands[].fragment')
+_assert_contains "classifier: first line of a script" $'\nruff check .\n' "$fragments"$'\n'
+_assert_contains "classifier: second line of a script" $'\nprettier --check x\n' "$fragments"$'\n'
+_assert_not_contains "classifier: no mark for a line break is left" $'\2' "$fragments"
+
+_test_summary

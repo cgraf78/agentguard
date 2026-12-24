@@ -43,6 +43,7 @@ program	lib/agentguard/hook-hive-memory.sh
 program	lib/agentguard/hook-record.sh
 program	lib/agentguard/hook-shell-edit.sh
 program	lib/agentguard/hook-timeout.sh
+program	lib/agentguard/runners.sh
 program	lib/agentguard/telemetry-due.sh
 program	lib/agentguard/telemetry-store.sh
 program	lib/agentguard/telemetry.sh
@@ -70,6 +71,7 @@ program	test/suites/agent-hook-bash-gate-test
 program	test/suites/agent-hook-bash-guards-test
 program	test/suites/agent-hook-bash-hidden-lines-test
 program	test/suites/agent-hook-bash-hostile-input-test
+program	test/suites/agent-hook-bash-nested-scripts-test
 program	test/suites/agent-hook-bash-output-scan-test
 program	test/suites/agent-hook-bash-parse-test
 program	test/suites/agent-hook-bash-pr-checks-test

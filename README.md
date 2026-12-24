@@ -598,6 +598,18 @@ run, while those take the normal path, extensions included, because Codex
 runs no hook for `write_stdin` (see
 `share/agentguard/integrations/codex/README.md`).
 
+Guards look at the command behind programs such as `timeout`, `xargs` or `env`.
+For other programs that only run another command, list them in
+`~/.config/agentguard/runners`, one per line: the name without a folder, then its
+options that take a separate value. Only the first 16384 characters are read.
+
+```text
+# comment
+limit-job --timeout --memory
+```
+
+The runner's own call is still judged as well.
+
 Each hook emits one JSON response through `_hook_finish`, except that a
 switched-off `agent-hook-permission-request` prints `{}` from the helpers'
 knob gate before anything else runs.
