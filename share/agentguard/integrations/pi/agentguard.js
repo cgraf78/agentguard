@@ -32,7 +32,7 @@ const MAX_CONTINUATIONS = 10;
 // The sessions that this process started, by id, each with the context that its
 // model has not been given yet. Kept across `/reload`, which loads this file
 // again: a reloaded session is not a new one.
-//   starting  whether a start hook has not finished
+//   starting  how many start hooks have not finished, with those that wait
 //   memory    what the start hook said, until it is handed over
 //   given     the memory that was handed over last
 //   contexts  what other hooks said
@@ -905,25 +905,28 @@ export default function agentguard(pi) {
   }
 
   // What the start hook says is kept apart: a later start replaces it.
-  async function remember(ctx, payload) {
-    const session = sessions.get(payload.session_id);
+  // `session` is what expectStart() returned for it.
+  async function remember(ctx, payload, session) {
     const context = await advise(ctx, "agent-hook-session-start", payload);
     if (!session || closed) return;
-    session.starting = false;
+    session.starting -= 1;
     if (context) session.memory = context;
   }
 
-  // Until its start hook has finished, a reload has to run it again.
+  // Until its last start hook has finished, a reload has to run it again. One can
+  // still run when a compaction asks for the next. Returns the session that waits:
+  // by the time the hook has finished, another object can stand for it.
   function expectStart(ctx) {
     const session = sessions.get(idOf(ctx));
-    if (session) session.starting = true;
+    if (session) session.starting = (session.starting ?? 0) + 1;
+    return session;
   }
 
   function restart(ctx, source) {
-    expectStart(ctx);
+    const session = expectStart(ctx);
     const payload = { ...basePayload(ctx, "SessionStart"), source };
     auditLifecycle(payload);
-    enqueue(() => remember(ctx, payload));
+    enqueue(() => remember(ctx, payload, session));
   }
 
   function begin(ctx, reason) {
@@ -1365,7 +1368,8 @@ export default function agentguard(pi) {
 
   on("session_start", (event, ctx) => {
     // `/reload` keeps the session, unless it cut its start hook short.
-    if (event.reason === "reload" && sessions.get(idOf(ctx))?.starting === false) return;
+    const session = sessions.get(idOf(ctx));
+    if (event.reason === "reload" && session && !session.starting) return;
     sessions.delete(idOf(ctx));
     begin(ctx, event.reason);
   });
@@ -1393,22 +1397,21 @@ export default function agentguard(pi) {
   // is gone, as after a compaction, and so is the memory from the start of the
   // session if the new point lies before it.
   on("session_tree", (_event, ctx) => {
-    expectStart(ctx);
     // What the model sees there, which a compaction can have shortened.
     const branch = JSON.stringify(ctx.sessionManager.buildContextEntries());
+    const session = expectStart(ctx);
     const reset = { ...basePayload(ctx, "PreCompact"), trigger: "tree" };
     const payload = { ...basePayload(ctx, "SessionStart"), source: "compact" };
     enqueue(async () => {
       await advise(ctx, "agent-hook-compact", reset);
-      const session = sessions.get(payload.session_id);
       if (!session || closed) return;
       const { memory, given } = session;
       if (memory || (given && branch.includes(JSON.stringify(given).slice(1, -1)))) {
-        session.starting = false;
+        session.starting -= 1;
         return;
       }
       auditLifecycle(payload);
-      await remember(ctx, payload);
+      await remember(ctx, payload, session);
     });
   });
 

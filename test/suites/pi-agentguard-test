@@ -122,7 +122,7 @@ async function until(probe, what, milliseconds = 10_000) {
 // The start hook has finished, not only begun: until then a reload runs it again.
 const started = () =>
   until(
-    () => globalThis[Symbol.for("agentguard.pi.sessions")].get(`s${session}`)?.starting === false,
+    () => globalThis[Symbol.for("agentguard.pi.sessions")].get(`s${session}`)?.starting === 0,
     "the start hook to finish",
   );
 
@@ -932,6 +932,47 @@ await check("a start hook that waited at a reload runs afterwards", async () => 
   const reloaded = host();
   await reloaded.emit("session_start", { reason: "reload" });
   assert.match((await prompt(reloaded)).message.content, /memory/);
+});
+
+await check("a start hook that finishes does not hide the next one from a reload", async () => {
+  // The first start still runs when a compaction asks for the second, which has to
+  // wait for the compact hook. That one hangs until the reload.
+  behave("session-start", `while [ ! -e "$PI_TEST_ROOT/compacted" ]; do sleep 0.05; done; echo '{}'`);
+  behave("compact", "exec sleep 300");
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await until(() => runs("session-start").length === 1, "the first start");
+  await pi.emit("session_before_compact", { reason: "manual" });
+  await pi.emit("session_compact", { reason: "manual" });
+  fs.writeFileSync(path.join(root, "compacted"), "");
+  await until(() => runs("compact").length === 1, "the compact hook, after the first start");
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = "0.05";
+  await pi.emit("session_shutdown", { reason: "reload" });
+  process.env.AGENTGUARD_PI_TIMEOUT_SCALE = PATIENT;
+  behave("session-start", `echo '{"context":"memory"}'`);
+  const reloaded = host();
+  await reloaded.emit("session_start", { reason: "reload" });
+  assert.match((await prompt(reloaded)).message.content, /memory/);
+});
+
+await check("a start that waited does not count for the session that replaced its own", async () => {
+  behave("session-start", `echo '{"context":"memory"}'`);
+  behave("compact", `while [ ! -e "$PI_TEST_ROOT/replaced" ]; do sleep 0.05; done`);
+  const pi = host();
+  await pi.emit("session_start", { reason: "startup" });
+  await prompt(pi);
+  await started();
+  await pi.emit("session_before_compact", { reason: "manual" });
+  await pi.emit("session_compact", { reason: "manual" });
+  await pi.emit("session_start", { reason: "resume" });
+  fs.writeFileSync(path.join(root, "replaced"), "");
+  await until(() => runs("session-start").length === 3, "the start of the new session");
+  await prompt(pi);
+  await pi.emit("session_shutdown", { reason: "reload" });
+  const reloaded = host();
+  await reloaded.emit("session_start", { reason: "reload" });
+  await prompt(reloaded);
+  assert.equal(runs("session-start").length, 3);
 });
 
 await check("records of a session are written in order", async () => {
