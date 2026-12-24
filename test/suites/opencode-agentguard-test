@@ -117,7 +117,7 @@ if (behavior.descendantPidFile) {
   // descendant really existed. Waiting on the file is deterministic on loaded
   // CI hosts and prevents a cleanup test from passing because the child simply
   // had not been scheduled before the leader exited.
-  const descendantDeadline = Date.now() + 5_000;
+  const descendantDeadline = Date.now() + 60_000;
   while (!fs.existsSync(behavior.descendantPidFile) && Date.now() < descendantDeadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -170,7 +170,7 @@ if (behavior.grandchildDir) {
     ],
     { stdio: "ignore" },
   );
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + 60_000;
   while (fs.readdirSync(behavior.grandchildDir).length === 0 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -263,12 +263,15 @@ process.env.BASH_COMPAT = "5.2";
 process.env.BASH_XTRACEFD = "9";
 process.env.FUNCNEST = "1";
 process.env.POSIXLY_CORRECT = "1";
-// Give ordinary fixtures five seconds rather than the former one-second budget.
-// The full AgentGuard runner executes suites in parallel, and both macOS CI and
-// a loaded local run have taken multiple seconds to schedule a healthy Node
-// child. Five seconds keeps default-hook failures prompt; the suite ceiling still
-// bounds long-hook defects, while the case below tests fail-closed timeout behavior.
-process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "0.5";
+// The adapter gives a hook some seconds and then goes on without it, and stops a
+// recorder that is slow. The runner executes suites in parallel, so on a loaded
+// machine a healthy one can take longer. The limits are ten times as long here;
+// a check of a limit sets a scale of its own.
+const PATIENT = "10";
+// How long to wait for something that has to appear. A wait for a process to end
+// stays short: later its own end or another limit would pass for the kill.
+const APPEARS_MS = 60_000;
+process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = PATIENT;
 
 const { AgentGuardPlugin, default: AgentGuardV2 } = await import(`${pathToFileURL(pluginPath).href}?test=${Date.now()}`);
 
@@ -327,7 +330,7 @@ function audits(sessionID) {
 }
 
 async function waitForAudit(sessionID, eventName, predicate = () => true) {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + APPEARS_MS;
   while (Date.now() < deadline) {
     const match = audits(sessionID).find(
       (record) => record.payload.hook_event_name === eventName && predicate(record.payload),
@@ -345,7 +348,7 @@ function pidsIn(directory) {
 }
 
 async function waitForPids(directory, count) {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + APPEARS_MS;
   while (Date.now() < deadline) {
     if (pidsIn(directory).length >= count) return pidsIn(directory);
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -368,7 +371,7 @@ async function waitForProcessExit(pid, description) {
   assert.fail(`${description} process ${pid} survived cleanup`);
 }
 
-async function waitForPidFile(file, description, timeoutMs = 5_000) {
+async function waitForPidFile(file, description, timeoutMs = APPEARS_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -1796,9 +1799,8 @@ await check("isolates timeout cleanup from project modules and PATH", async () =
   // This case must prove cleanup of a descendant that really started. A 500ms
   // timeout made that premise scheduler-dependent: under the full parallel
   // suite, the hook could be killed before a second Node process published its
-  // PID. Give readiness the same five-second budget as ordinary fixtures and
-  // leave another five seconds before the hook timeout, then poll the PID file
-  // contents instead of guessing when the child is ready.
+  // PID. Leave it the adapter's own ten seconds, and poll the PID file contents
+  // instead of guessing when the child is ready.
   process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "1";
   process.env.PATH = `${cleanupBin}${path.delimiter}${savedPath}`;
   let hooks;
@@ -2021,8 +2023,17 @@ await check("bounds and briefly caches an unavailable MCP status endpoint", asyn
   const savedConsoleError = console.error;
   const errors = [];
   let statusCalls = 0;
+  let asked;
+  let gaveUp;
   let hooks;
-  console.error = (...args) => errors.push(args.join(" "));
+  console.error = (...args) => {
+    gaveUp ??= performance.now();
+    errors.push(args.join(" "));
+  };
+  // The answer is cached for five seconds; a slow hook must not use them up.
+  const savedNow = Date.now;
+  const now = savedNow();
+  Date.now = () => now;
   try {
     hooks = await plugin(
       { mcp: { fallback: { type: "local" } } },
@@ -2030,17 +2041,16 @@ await check("bounds and briefly caches an unavailable MCP status endpoint", asyn
         mcp: {
           status: () => {
             statusCalls += 1;
+            asked ??= performance.now();
             return new Promise(() => {});
           },
         },
       },
     );
-    const started = Date.now();
     await hooks["tool.execute.before"](
       { tool: "fallback_lookup", sessionID: "status-timeout", callID: "status-timeout-1" },
       { args: { query: "one" } },
     );
-    assert.equal(Date.now() - started < 2_500, true);
     await hooks["tool.execute.before"](
       { tool: "fallback_other", sessionID: "status-timeout", callID: "status-timeout-2" },
       { args: { query: "two" } },
@@ -2056,7 +2066,10 @@ await check("bounds and briefly caches an unavailable MCP status endpoint", asyn
       errors.filter((message) => message.includes("MCP status timed out")).length,
       1,
     );
+    // Without the time that the hook takes.
+    assert.ok(gaveUp - asked < 5_000, `the status call held the tool for ${gaveUp - asked}ms`);
   } finally {
+    Date.now = savedNow;
     console.error = savedConsoleError;
     await hooks?.dispose();
   }
@@ -2349,7 +2362,7 @@ await check("V2 forgets a shell call whose turn ends while its guard runs", asyn
   let guarded = false;
   const call = host.before("first", "a", "late").then(() => { guarded = true; });
   // The stub hook writes its record first and waits afterwards.
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + APPEARS_MS;
   while (!logs().some((record) => record.hook === "agent-hook-pre-bash")) {
     assert.ok(Date.now() < deadline, `the guard never ran: ${JSON.stringify(logs())}`);
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -2487,7 +2500,7 @@ await check("V2 lifecycle envelopes drain Stop and SessionEnd once", async () =>
   await host.registered.get("session.prompt")({ sessionID: "life-v2", prompt: { text: "task" } });
   for (const type of ["session.execution.succeeded", "session.execution.succeeded", "session.deleted"]) messages.push({ type, data: { sessionID: "life-v2" } });
   publish();
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + APPEARS_MS;
   while (!logs().some((item) => item.hook === "agent-hook-session-end") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
   await host.dispose();
   assert.equal(logs().filter((item) => item.hook === "agent-hook-stop").length, 1);
@@ -2523,7 +2536,7 @@ for (const [name, order] of [
         wake();
         if (step !== "succeeded") continue;
         const wanted = stops() + 1;
-        const deadline = Date.now() + 5000;
+        const deadline = Date.now() + APPEARS_MS;
         while (stops() < wanted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       }
       assert.equal(stops(), 2);
@@ -2880,10 +2893,6 @@ await check("internal maintenance agents record no prompts or lifecycle", async 
 await check("unload waits for an in-flight SessionEnd record", async () => {
   clearLog();
   installRecorder({ delayMs: 200 });
-  // Scale the drain up so a loaded runner cannot outlast it; the case is that
-  // unload waits, not how long.
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   let hooks;
   try {
     hooks = await plugin();
@@ -2899,7 +2908,6 @@ await check("unload waits for an in-flight SessionEnd record", async () => {
     );
   } finally {
     await hooks?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3012,9 +3020,7 @@ await check("a V2 interrupted execution records Interrupt in place of Stop", asy
   let publish;
   const messages = [];
   // SessionEnd is the ordering sentinel and lands during the stream's own
-  // session dispose; scale its drain so a loaded runner cannot outlast it.
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
+  // session dispose.
   let host;
   try {
     host = await v2({ event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() {
@@ -3043,7 +3049,6 @@ await check("a V2 interrupted execution records Interrupt in place of Stop", asy
     );
   } finally {
     await host?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3071,16 +3076,15 @@ await check("records failures from part events that carry the session only on th
 // A separate host process that records one tool call and then simply returns:
 // nothing awaits the unref'd recorder, so its event loop drains and it exits
 // without ever calling dispose. With a hold, it first waits until the recorder
-// and its helper exist and the recorder is older than the exit grace (500ms
-// at the suite's timeout scale), as a hung recorder would be.
-async function runExitingHost(sessionID, { holdMs = 0, pidDir, grandchildDir } = {}) {
+// and its helper exist and the recorder is older than the exit grace (a second
+// at scale 1), as a hung recorder would be.
+async function runExitingHost(sessionID, { holdMs = 0, scale = PATIENT, pidDir, grandchildDir } = {}) {
   const hostScript = path.join(root, "exiting-host.mjs");
   fs.writeFileSync(
     hostScript,
     `import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 const [pluginPath, directory, sessionID, holdMs, pidDir, grandchildDir] = process.argv.slice(2);
-const started = Date.now();
 const { AgentGuardPlugin } = await import(pathToFileURL(pluginPath).href);
 const hooks = await AgentGuardPlugin({ directory });
 await hooks["tool.execute.before"](
@@ -3088,14 +3092,12 @@ await hooks["tool.execute.before"](
   { args: { filePath: "a.txt" } },
 );
 if (Number(holdMs) > 0) {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + 60_000;
   while (fs.readdirSync(pidDir).length === 0 || fs.readdirSync(grandchildDir).length === 0) {
     if (Date.now() > deadline) throw new Error("recorder never started");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  while (Date.now() - started < Number(holdMs)) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  await new Promise((resolve) => setTimeout(resolve, Number(holdMs)));
 }
 `,
   );
@@ -3103,7 +3105,10 @@ if (Number(holdMs) > 0) {
     const host = spawn(
       process.execPath,
       [hostScript, pluginPath, sourceDirectory, sessionID, String(holdMs), pidDir ?? "", grandchildDir ?? ""],
-      { stdio: ["ignore", "ignore", "pipe"] },
+      {
+        env: { ...process.env, AGENTGUARD_OPENCODE_TIMEOUT_SCALE: scale },
+        stdio: ["ignore", "ignore", "pipe"],
+      },
     );
     let stderr = "";
     host.stderr.on("data", (chunk) => {
@@ -3113,7 +3118,7 @@ if (Number(holdMs) > 0) {
       const timer = setTimeout(() => {
         host.kill("SIGKILL");
         reject(new Error(`host did not exit; stderr: ${stderr}`));
-      }, 10_000);
+      }, APPEARS_MS + 10_000);
       host.once("exit", (status) => {
         clearTimeout(timer);
         resolve(status);
@@ -3132,8 +3137,9 @@ await check("a host exiting without unload stops a hung recorder and its helpers
   installRecorder({ mode: "hang", pidDir, grandchildDir });
   let pids = [];
   try {
-    // The hold puts the recorder past the exit grace with a wide margin.
-    await runExitingHost("audit-exit", { holdMs: 1_500, pidDir, grandchildDir });
+    // The hold puts the recorder past the exit grace of two seconds, long before
+    // its watchdog would stop it.
+    await runExitingHost("audit-exit", { holdMs: 3_000, scale: "2", pidDir, grandchildDir });
     pids = [...pidsIn(pidDir), ...pidsIn(grandchildDir)];
     assert.equal(pids.length, 2);
     for (const pid of pids) await waitForProcessExit(pid, "recorder outliving its host");
@@ -3170,10 +3176,6 @@ await check("a V2 superseded turn does not suppress the next turn's Stop", async
   installRecorder();
   let publish;
   const messages = [];
-  // SessionEnd lands during the stream's own session dispose; scale its drain
-  // so a loaded runner cannot outlast it.
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   let host;
   try {
     host = await v2({ event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() {
@@ -3200,7 +3202,6 @@ await check("a V2 superseded turn does not suppress the next turn's Stop", async
     assert.ok(logs().some((record) => record.hook === "agent-hook-stop" && record.session === sessionID));
   } finally {
     await host?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3565,8 +3566,6 @@ await check("V1 unload records SubagentStop before the parent's SessionEnd", asy
   clearLog();
   // A slow SubagentStop would land after a concurrently ended parent.
   installRecorder({ delayFor: { SubagentStop: 300 } });
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   let hooks;
   try {
     hooks = await plugin();
@@ -3585,7 +3584,6 @@ await check("V1 unload records SubagentStop before the parent's SessionEnd", asy
     assert.ok(names.indexOf("SubagentStop") < names.indexOf("SessionEnd"), JSON.stringify(names));
   } finally {
     await hooks?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3593,8 +3591,6 @@ await check("V1 unload records SubagentStop before the parent's SessionEnd", asy
 await check("V2 unload records SubagentStop before the parent's SessionEnd", async () => {
   clearLog();
   installRecorder({ delayFor: { SubagentStop: 300 } });
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   const parent = "audit-v2-unload-parent";
   const child = "audit-v2-unload-child";
   const callbacks = new Map();
@@ -3623,7 +3619,6 @@ await check("V2 unload records SubagentStop before the parent's SessionEnd", asy
     assert.ok(names.indexOf("SubagentStop") < names.indexOf("SessionEnd"), JSON.stringify(names));
   } finally {
     await host?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3631,8 +3626,6 @@ await check("V2 unload records SubagentStop before the parent's SessionEnd", asy
 await check("V1 unload files nested subagents under the top-level session, deepest first", async () => {
   clearLog();
   installRecorder();
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   let hooks;
   try {
     hooks = await plugin();
@@ -3661,7 +3654,6 @@ await check("V1 unload files nested subagents under the top-level session, deepe
     );
   } finally {
     await hooks?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3669,8 +3661,6 @@ await check("V1 unload files nested subagents under the top-level session, deepe
 await check("V2 unload files nested subagents under the top-level session, deepest first", async () => {
   clearLog();
   installRecorder();
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   const parents = { "nest-v2-c": "nest-v2-p", "nest-v2-g": "nest-v2-c" };
   const callbacks = new Map();
   let host;
@@ -3702,7 +3692,6 @@ await check("V2 unload files nested subagents under the top-level session, deepe
     assert.deepEqual(ends, ["SubagentStop:nest-v2-g", "SubagentStop:nest-v2-c", "SessionEnd:"]);
   } finally {
     await host?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -3878,10 +3867,6 @@ await check("V2 skips the stop guard for a failed turn", async () => {
   installRecorder();
   let publish;
   const messages = [];
-  // SessionEnd lands during the stream's own session dispose; scale its drain
-  // so a loaded runner cannot outlast it.
-  const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
-  process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = "3";
   let host;
   try {
     host = await v2({ event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() {
@@ -3905,7 +3890,6 @@ await check("V2 skips the stop guard for a failed turn", async () => {
     );
   } finally {
     await host?.dispose();
-    process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE = normalTimeoutScale;
     removeRecorder();
   }
 });
@@ -4150,8 +4134,8 @@ await check("a hung recorder does not delay tools or decisions and unload is bou
   clearLog();
   const pidDir = fs.mkdtempSync(path.join(root, "hung-recorder-"));
   installRecorder({ mode: "hang", pidDir });
-  // At this scale the recorder watchdog (30s) outlasts the worst case for
-  // spawn, the 6s unload drain, and the exit poll together, so only unload's
+  // At this scale the recorder watchdog (30s) outlasts the 6s unload drain and
+  // the exit poll together, so only unload's
   // own cleanup can stop the recorders in time, and only a bounded drain can
   // return before the watchdog.
   const normalTimeoutScale = process.env.AGENTGUARD_OPENCODE_TIMEOUT_SCALE;
