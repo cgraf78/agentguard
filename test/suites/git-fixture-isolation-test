@@ -5,7 +5,7 @@ set -euo pipefail
 
 test_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=test/helpers.sh
-. "$test_dir/helpers.sh"
+. "$test_dir/helpers.sh" || exit 1
 
 _mock_home
 export GIT_CONFIG_NOSYSTEM=1
@@ -54,6 +54,56 @@ if [[ -e "$marker" ]]; then
 else
   _pass "fixture ignores inherited Git hook configuration"
 fi
+
+# An empty path in a fixture means the current directory. Load the helper the
+# way a suite does that starts in a repository, with its temp root below that
+# repository too, and let it make the usual changes without a path.
+mkdir "$outside/tmp"
+outside_config=$(cat "$outside/.git/config")
+outside_refs=$(git -C "$outside" for-each-ref)
+# shellcheck disable=SC2016 # the child shell expands its own parameters.
+lost_fixture='
+  . "$1" || exit 1
+  lost=""
+  plain=$(_tmpdir) || exit 1
+  for place in "cd -- \"$lost\"" "cd .." "cd -- \"$plain\""; do
+    "$BASH" -c "$place && git config core.bare true" && echo "config: $place"
+    "$BASH" -c "$place && git branch lost" && echo "branch: $place"
+    "$BASH" -c "$place && git worktree add -q \"$plain/tree\" -b lost-tree" && echo "worktree: $place"
+  done
+  git -C "$lost" config core.bare true && echo "config: git -C"
+  echo finished
+'
+printf 'export GIT_CEILING_DIRECTORIES=/\n' >"$outside/startup-file"
+for caller in plain hook startup-file; do
+  case "$caller" in
+    plain) lost_env=() ;;
+    hook) lost_env=("GIT_DIR=$outside/.git" "GIT_WORK_TREE=$outside") ;;
+    startup-file) lost_env=("BASH_ENV=$outside/startup-file") ;;
+  esac
+  lost_log=$(cd -- "$outside" &&
+    env TMPDIR="$outside/tmp" ${lost_env[@]+"${lost_env[@]}"} "$BASH" -c "$lost_fixture" _ "$test_dir/helpers.sh" 2>/dev/null) || true
+  _assert_eq "Git finds no repository without a fixture path ($caller caller)" finished "$lost_log"
+  _assert_eq "the caller's repository keeps its settings ($caller caller)" \
+    "$outside_config" "$(cat "$outside/.git/config")"
+  _assert_eq "the caller's repository keeps its branches ($caller caller)" \
+    "$outside_refs" "$(git -C "$outside" for-each-ref)"
+done
+
+# Without a helper, a suite would go on with no protection at all.
+unguarded=""
+for suite in "$test_dir"/agentguard-test "$test_dir"/helpers.sh "$test_dir"/suites/*-test "$test_dir"/suites/*.sh; do
+  loads=$(grep -E '^[[:space:]]*(\.|source) .*(_TEST_HELPERS|/helpers\.sh|/git-fixture-env\.sh)"' "$suite") || true
+  if [[ -z "$loads" ]] || grep -qv ' || exit 1$' <<<"$loads"; then
+    unguarded+=" ${suite##*/}"
+  fi
+done
+_assert_eq "every suite loads a test helper, and stops when that fails" "" "$unguarded"
+
+status=0
+output=$(cd -- "$outside" && TMPDIR=tmp "$BASH" "$test_dir/suites/install-test" 2>&1) || status=$?
+_assert_exit "fixture rejects a relative TMPDIR" 2 "$status"
+_assert_contains "fixture explains why a relative TMPDIR cannot be used" "must be an absolute path" "$output"
 
 colon_tmp="$(_tmpdir)/tmp:parent"
 mkdir "$colon_tmp"

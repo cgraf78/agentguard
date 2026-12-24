@@ -5,7 +5,7 @@
 
 # shellcheck disable=SC1090,SC1091,SC2016,SC2034 # dynamic sources, literal backticks, dynamic-scope arrays
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
-. "$AGENTGUARD_TEST_HELPERS"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
 
 # Settings a developer's environment may export for real sessions.
 unset AGENTGUARD_WATCH AGENTGUARD_WATCH_BLOCK AGENTGUARD_PR_WATCH_HINT \

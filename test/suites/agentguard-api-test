@@ -10,7 +10,7 @@ AGENTGUARD_ROOT="${TEST_DIR%/test}"
 AGENTGUARD_API="$AGENTGUARD_ROOT/lib/agentguard/agentguard.sh"
 
 # shellcheck disable=SC1091 # Runtime path is derived from the suite location.
-. "$TEST_DIR/helpers.sh"
+. "$TEST_DIR/helpers.sh" || exit 1
 
 echo "=== agentguard public session identity ==="
 

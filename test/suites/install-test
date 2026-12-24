@@ -6,7 +6,7 @@ set -euo pipefail
 test_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 root="${test_dir%/test}"
 # shellcheck source=test/helpers.sh
-. "$test_dir/helpers.sh"
+. "$test_dir/helpers.sh" || exit 1
 
 installer_wrapper="$root/install.sh"
 installer_delegate="$root/support/install-checkout.sh"

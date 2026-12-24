@@ -6,7 +6,7 @@
 
 # shellcheck disable=SC1090,SC1091,SC2016 # dynamic helper path; literal shell text.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
-. "$AGENTGUARD_TEST_HELPERS"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
 
 _lc_guards=(bash edit mcp search)
 # Guards report physical paths; on macOS the temporary directory is a link.

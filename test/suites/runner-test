@@ -7,7 +7,7 @@ export NO_COLOR=1
 AGENTGUARD_TEST_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 # shellcheck source=../helpers.sh
-. "$AGENTGUARD_TEST_DIR/helpers.sh"
+. "$AGENTGUARD_TEST_DIR/helpers.sh" || exit 1
 
 echo "=== parallel suite runner ==="
 

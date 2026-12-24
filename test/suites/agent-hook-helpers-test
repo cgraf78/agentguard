@@ -5,7 +5,7 @@
 # shellcheck disable=SC1090 # tests intentionally source hook helpers through a fixture variable.
 # shellcheck disable=SC1091 # protected bare-Git test helper lives under HOME.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
-. "$AGENTGUARD_TEST_HELPERS"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
 
 unset AGENTGUARD_SESSION_ID
 

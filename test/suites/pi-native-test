@@ -14,8 +14,12 @@ fi
 
 test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="${test_dir%/test/suites}"
+# shellcheck source=test/git-fixture-env.sh
+. "$root/test/git-fixture-env.sh" || exit 1
 test_root=$(mktemp -d 2>/dev/null || mktemp -d -t pi-native-test) || exit 1
-test_root=$(CDPATH='' cd -- "$test_root" && pwd -P)
+test_root=$(CDPATH='' cd -- "$test_root" && pwd -P) || exit 1
+# Git must not find a repository above the fixtures.
+export GIT_CEILING_DIRECTORIES="$test_root:${test_root%/*}"
 trap 'rm -rf "$test_root"' EXIT
 
 cat >"$test_root/test.mjs" <<'TEST_SCRIPT'
@@ -87,6 +91,7 @@ async function run(turns, { args = [], extensions = {}, prepare = () => {} } = {
       PATH: [at("home/.local/bin"), path.dirname(process.execPath), process.env.PI_TEST_PATH].join(":"),
       HOME: at("home"), TMPDIR: dir, XDG_RUNTIME_DIR: at("run"), LANG: "C.UTF-8", TERM: "dumb",
       AGENTGUARD_TELEMETRY_DIR: at("telemetry"), PI_CODING_AGENT_DIR: at("agent"),
+      GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES,
       PI_OFFLINE: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
     },
     stdio: ["ignore", "pipe", "pipe"],

@@ -10,9 +10,13 @@ fi
 
 test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="${test_dir%/test/suites}"
+# shellcheck source=test/git-fixture-env.sh
+. "$root/test/git-fixture-env.sh" || exit 1
 test_root=$(mktemp -d 2>/dev/null || mktemp -d -t opencode-agentguard-test) || exit 1
 # The native probe changes directories, so keep fixture paths rooted at launch.
 [[ "$test_root" == /* ]] || test_root="$PWD/$test_root"
+# Git must not find a repository above the fixtures.
+export GIT_CEILING_DIRECTORIES="$test_root:${test_root%/*}"
 # `opencode` can leave a background process that outlives the test. It is this
 # test's when its environment names the private HOME, which only Linux shows.
 stop_native_leftovers() {

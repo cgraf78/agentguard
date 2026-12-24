@@ -4,7 +4,7 @@
 # shellcheck disable=SC2154 # shared apply_patch fixture is defined by agent-hook-helpers.sh.
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
-. "$AGENTGUARD_TEST_HELPERS"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
 
 # ---------------------------------------------------------------------------
 # Tests: agent-hook-pre-edit — base guards
@@ -723,7 +723,7 @@ _scratch_tmpdir repo
   cd "$repo" || exit 1
   export GIT_CONFIG_GLOBAL="$repo/.gitconfig-test"
   : >"$GIT_CONFIG_GLOBAL"
-  git init -q
+  git init -q || exit 1
   git config user.email test@test.local
   git config user.name "Test User"
   printf 'x = 1\n' >edited.py
