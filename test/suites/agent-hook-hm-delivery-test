@@ -21,7 +21,8 @@ DELIVERY_STUB="$DELIVERY_ROOT/stub-bin"
 mkdir -p "$DELIVERY_HOME/.config/hive-memory" "$DELIVERY_STUB"
 touch "$DELIVERY_HOME/.config/hive-memory/config.toml"
 _install_hook_fixture "$DELIVERY_ROOT/fixture" \
-  agent-hook-session-start agent-hook-prompt-submit agent-hook-stop agent-hook-compact
+  agent-hook-session-start agent-hook-prompt-submit agent-hook-stop agent-hook-compact \
+  agent-hook-session-end
 
 # A prompt extension that blocks the prompt when TEST_BLOCK_PROMPT=1, the way
 # any blocking UserPromptSubmit hook would.
@@ -137,6 +138,7 @@ _run_hook() {
     HOME="$DELIVERY_HOME" \
     PATH="$DELIVERY_STUB:$PATH" \
     XDG_RUNTIME_DIR="$case_dir/run" \
+    XDG_STATE_HOME="$case_dir/state" \
     TMPDIR="$case_dir" \
     HM_LOG="$case_dir/hm.log" \
     AGENTGUARD_HIVE_MEMORY_HOOKS=1 \
@@ -222,6 +224,59 @@ _run_hook agent-hook-compact pi s-pi '{"session_id":"s-pi","hook_event_name":"Pr
 _assert_contains "pi compaction: the delivered memory counts as lost" "hook context-reset" "$(_log)"
 
 _delivery_case
+_run_hook agent-hook-prompt-submit grok s-grok "$(_prompt_payload s-grok)" >/dev/null
+_assert_contains "grok prompt: persistent, below the size of one tool reply" \
+  "--text check the deploy --delivery persistent --max-context-bytes 9999|session=s-grok" "$(_log)"
+_delivery_case
+_run_hook agent-hook-session-start grok s-grok "$(_start_payload s-grok startup)" >/dev/null
+_assert_contains "grok session-start: persistent, below the size of one tool reply" \
+  "--delivery persistent --reset --max-context-bytes 9" "$(_log)"
+_delivery_case
+_run_hook agent-hook-compact grok s-grok '{"session_id":"s-grok","hook_event_name":"PreCompact"}' >/dev/null
+_assert_contains "grok compaction: the delivered memory counts as lost" "hook context-reset" "$(_log)"
+# A compaction starts no new session, so its last event brings the start memory back.
+_delivery_case
+_respond_with_context 100
+for grok_event in '"source":"startup","hook_event_name":"SessionStart"' '"hook_event_name":"PostCompact"' \
+  '"hookEventName":"post_compact"'; do
+  : >"$case_dir/hm.log"
+  _run_hook agent-hook-session-start grok s-grok "{\"session_id\":\"s-grok\",$grok_event}" \
+    HM_RESPONSE="$case_dir/response.json" >/dev/null
+  _assert_contains "grok, $grok_event: start memory is sent" "hook session-start" "$(_log)"
+  _assert_contains "grok, $grok_event: and waits for a tool call" "Hive Memory Context" \
+    "$(cat "$case_dir/state/agentguard/pending-context/s-grok.start")"
+  rm -f "$case_dir/state/agentguard/pending-context/s-grok.start"
+done
+: >"$case_dir/hm.log"
+_run_hook agent-hook-session-start grok s-grok "$(_start_payload s-grok startup)" >/dev/null
+_assert_eq "grok session-start: seen start memory is not sent again" "" "$(_log)"
+
+# A session that ends before a tool call can be resumed. It saw neither part.
+_delivery_case
+_respond_with_context 100
+_run_hook agent-hook-session-start grok s-grok "$(_start_payload s-grok startup)" HM_RESPONSE="$case_dir/response.json" >/dev/null
+_run_hook agent-hook-session-end grok s-grok '{"session_id":"s-grok"}' >/dev/null
+_assert_file_exists "grok session end: unseen memory leaves a reset pending" "$(_state_dir s-grok)/hm-context-dirty"
+: >"$case_dir/hm.log"
+_run_hook agent-hook-session-start grok s-grok "$(_start_payload s-grok startup)" >/dev/null
+_assert_contains "grok session end: a later start sends it again" "--reset" "$(_log)"
+_delivery_case
+_run_hook agent-hook-session-end grok s-grok '{"session_id":"s-grok"}' >/dev/null
+_assert_file_missing "grok session end: without unseen memory nothing is pending" "$(_state_dir s-grok)/hm-context-dirty"
+
+# A prompt's memory that no tool call picked up was never seen. `hm` has to know
+# before it chooses for the next prompt.
+_delivery_case
+_respond_with_context 100
+_run_hook agent-hook-prompt-submit grok s-grok "$(_prompt_payload s-grok)" HM_RESPONSE="$case_dir/response.json" >/dev/null
+_assert_file_missing "grok prompt: memory that waits needs no reset yet" "$(_state_dir s-grok)/hm-context-dirty"
+_assert_not_contains "grok prompt: the first asks for no reset" "--reset" "$(_log)"
+: >"$case_dir/hm.log"
+_run_hook agent-hook-prompt-submit grok s-grok "$(_prompt_payload s-grok)" HM_RESPONSE="$case_dir/response.json" >/dev/null
+_assert_contains "grok prompt: unseen memory is sent again with the next one" "--reset" "$(_log)"
+_assert_file_missing "grok prompt: which settles it" "$(_state_dir s-grok)/hm-context-dirty"
+
+_delivery_case
 _run_hook agent-hook-prompt-submit muse s-muse "$(_prompt_payload s-muse)" >/dev/null
 _assert_contains "muse prompt: turn lifetime, exact escaped-stdout budget" \
   "--delivery turn --max-context-bytes 16300 --context-size json" "$(_log)"
@@ -248,13 +303,11 @@ budget=$(sed -n 's/.*--max-context-bytes \([0-9]*\).*/\1/p' "$case_dir/hm.log")
 _assert_eq "muse: existing context is subtracted from the stdout budget" "1" \
   "$((budget > 0 && budget < 16304))"
 
-# Runtimes without a delivery policy, one of them unknown to AgentGuard.
-for agent in grok example-agent; do
-  _delivery_case
-  _run_hook agent-hook-prompt-submit "$agent" "s-$agent" "$(_prompt_payload "s-$agent")" >/dev/null
-  _assert_contains "$agent prompt: hm still called" "--text check the deploy" "$(_log)"
-  _assert_not_contains "$agent prompt: stays untracked" "--delivery" "$(_log)"
-done
+# A runtime without a delivery policy: AgentGuard does not know it.
+_delivery_case
+_run_hook agent-hook-prompt-submit example-agent s-example-agent "$(_prompt_payload s-example-agent)" >/dev/null
+_assert_contains "example-agent prompt: hm still called" "--text check the deploy" "$(_log)"
+_assert_not_contains "example-agent prompt: stays untracked" "--delivery" "$(_log)"
 
 # --- Guards that keep a hook untracked ---
 

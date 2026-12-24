@@ -893,6 +893,10 @@ To add a new managed agent runtime:
   backend jobs, it also clears the session's edit-churn bypass marker and
   churn counts.
 
+- `agent-hook-context` gives Grok the context of the two hooks above and
+  `agent-hook-prompt-submit` after the next tool call, because Grok reads none
+  when a session starts or a prompt is sent.
+
 - `agent-hook-session-end` parses session metadata for agent-specific naming or
   sync extensions.
 
@@ -976,21 +980,22 @@ active project" rather than passing home as a project hint. Explicit file paths
 under `$HOME` still pass through, so one long-lived session can work across many
 projects without collapsing context onto the home directory itself.
 
-For Claude Code, Codex, Muse, and Pi, AgentGuard also turns on Hive Memory
+For Claude Code, Codex, Grok, Muse, and Pi, AgentGuard also turns on Hive Memory
 delivery tracking (`hm hook ... --delivery`). `hm` then skips memories the
 model can still see, for example when a session moves back to a project it
 already received context for. This is safe only because every way these hosts
 lose context is reported:
 
-- `agent-hook-compact` (PreCompact: Claude Code, Codex, Muse, and Pi) and
+- `agent-hook-compact` (PreCompact: Claude Code, Codex, Grok, Muse, and Pi) and
   SessionStart with `source` `compact`, `clear`, or `resume` start a new
   context epoch, and SessionStart re-injects. Muse compaction keeps
   session-start context and Muse prompt context never outlives its turn,
   so Muse keeps its epoch there.
-- A reset that fails leaves a marker so the next prompt resets first.
+- A reset that fails leaves a marker so the next prompt resets first. So does
+  context that waited for a Grok tool call until the next prompt replaced it.
 - AgentGuard passes each host's context lifetime (Muse drops prompt context
-  every turn) and size limit (Claude shows at most 10,000 characters of hook
-  context; Codex previews context above 2,500 approximate tokens; Muse drops
+  every turn) and size limit (Claude and Grok show at most 10,000 characters of
+  hook context; Codex previews context above 2,500 approximate tokens; Muse drops
   hook output over 16 KB; Pi has no limit). Codex's default threshold uses UTF-8 bytes divided
   by four, rounded up. Its complete tracked context is budgeted below 9,500 bytes,
   leaving 500 bytes of headroom, including any context before Hive Memory.

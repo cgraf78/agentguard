@@ -114,6 +114,7 @@ if ! _hook_hm_backend; then
   _hook_edit_churn_bypass_clear
   _hook_edit_churn_clear
   _hook_muse_child_reap
+  _hook_drop_pending_context start
 fi
 _hook_state_prune
 # Memory comes last because it fills whatever room the host's size limit

@@ -426,7 +426,7 @@ nested agent can disable recording for it.
 | --- | --- | --- |
 | Claude Code | All tools; prompts, permission requests/denials, tool failures, subagents, compaction, notifications, stop, stop failures, session start/end | yes |
 | Codex | All tools; prompts, permission requests, subagents, compaction, interrupts, stop, session start/end | yes |
-| Grok | All tools; prompts, tool failures, subagents, notifications, stop, session start/end | yes |
+| Grok | All tools; prompts, tool failures, subagents, compaction, notifications, stop, turn failures (`StopFailure`), cancelled turns (`StopCancelled`), session start/end | yes |
 | Muse | All tools; prompts, permission requests, tool failures, subagents, compaction, notifications, interrupts, stop, stop failures, session start/end | yes |
 | OpenCode | All tools; prompts, permission requests, tool failures, subagents, compaction, interrupts, turn failures (`StopFailure`), stop, session start/end | yes |
 | Pi | All tools; prompts, tool failures and refusals, compaction, notifications, interrupts, turn failures (`StopFailure`), stop, session start/end. Pi has no permission requests or subagents | yes |

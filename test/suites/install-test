@@ -21,6 +21,7 @@ _assert_contains "installer: wrapper identifies the shared generator" \
 
 commands=(
   agent-hook-compact
+  agent-hook-context
   agent-hook-notification
   agent-hook-permission-request
   agent-hook-permission-request-claude

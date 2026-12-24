@@ -1,0 +1,25 @@
+#!/bin/sh
+# agent-hook-context — tool call hook for hosts that ignore earlier context.
+# Prints what session start or the last prompt (part $1: start or prompt) left
+# for this session, as the context of the tool call that just ended. $2 names
+# the hook event if it is not PostToolUse, because a host drops a reply that
+# names another one. The two parts are registered apart: a host may cut a long
+# reply, and both have to fit. It runs after every call, so it is plain sh and
+# does nothing more when nothing waits.
+
+case "${1:-}" in start | prompt) ;; *) exit 0 ;; esac
+case "${AGENTGUARD_SESSION_ID:-}" in '' | .* | */*) exit 0 ;; esac
+# The same folder as _hook_pending_context's.
+case "${XDG_STATE_HOME:-}" in
+  /*) state="$XDG_STATE_HOME" ;;
+  *) state="${HOME:-}/.local/state" ;;
+esac
+pending="$state/agentguard/pending-context/$AGENTGUARD_SESSION_ID.$1"
+[ -f "$pending" ] || exit 0
+# Calls can end at the same time. Only one of them wins the rename.
+mv "$pending" "$pending.$$" 2>/dev/null || exit 0
+printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":' "${2:-PostToolUse}"
+cat "$pending.$$"
+printf '}}\n'
+rm -f "$pending.$$"
+exit 0
