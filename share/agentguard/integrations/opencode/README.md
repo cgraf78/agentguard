@@ -53,10 +53,11 @@ Each child otherwise inherits the caller's ordinary environment, with
 callback (V2: `shell.create.before`) exports the same generic keys into OpenCode's actual shell tool so
 other AgentGuard-aware tools can attribute child activity without the adapter
 depending on their vocabulary. V2 does not include session identity in shell
-events, so the adapter wraps registered tool executors in an asynchronous
-execution scope. Concurrent calls keep separate identities; shell processes
-launched outside a tool execution receive an empty session ID to mask any
-inherited parent-agent identity.
+events, so the adapter matches the command of a new shell with the shell calls
+its guards just allowed. It never wraps OpenCode's own tools, which would change
+how they behave. Shell processes launched outside a tool execution receive an
+empty session ID to mask any inherited parent-agent identity, and so does a
+command that two sessions start at the same moment.
 
 ## Failure Semantics
 

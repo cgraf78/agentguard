@@ -577,6 +577,15 @@ await check("translates Bash, edit, multiedit, write, patch, and MCP payloads", 
       "agent-hook-pre-edit",
       sourceDirectory,
     ],
+    // V2's name for the same tool.
+    [
+      "patch",
+      "p2",
+      { patchText: "*** Begin Patch" },
+      "Edit",
+      "agent-hook-pre-edit",
+      sourceDirectory,
+    ],
     [
       "server-name_lookup",
       "m1",
@@ -650,7 +659,7 @@ await check("translates Bash, edit, multiedit, write, patch, and MCP payloads", 
         { old_string: "before", new_string: "after", replace_all: false },
       ]);
     }
-    if (tool === "apply_patch") {
+    if (tool === "apply_patch" || tool === "patch") {
       assert.equal(pre.payload.tool_input.patch, "*** Begin Patch");
     }
   }
@@ -2120,7 +2129,7 @@ async function v2(overrides = {}) {
   const signals = [];
   const ctx = {
     location: { directory: sourceDirectory },
-    tool: { hook: hook("tool"), transform: async (edit) => { edit({ list: () => [], update() {} }); return registration(); } },
+    tool: { hook: hook("tool") },
     shell: { hook: hook("shell") },
     session: { hook: hook("session"), get: async () => ({ agent: "build", location: { directory: sourceDirectory } }) },
     permission: { hook: hook("permission") },
@@ -2141,7 +2150,7 @@ await check("V2 default export registers all domain hooks and cleans up", async 
   assert.deepEqual([...host.registered.keys()], ["shell.create.before", "session.prompt", "session.context", "permission.evaluate", "tool.execute.before", "tool.execute.after"]);
   await host.dispose();
   assert.ok(host.signals[0].aborted);
-  assert.equal(host.disposals(), 7);
+  assert.equal(host.disposals(), 6);
   await assert.rejects(host.registered.get("tool.execute.before")({ sessionID: "late" }), /unloaded/);
 });
 
@@ -2273,23 +2282,119 @@ await check("V2 masks parent shell identity outside executions", async () => {
   await host.dispose();
 });
 
-await check("V2 keeps concurrent shell execution identities separate", async () => {
-  const definition = { id: "shell", name: "shell", async execute(input, context) {
-    await input.ready;
-    const event = { env: {} };
-    host.registered.get("shell.create.before")(event);
-    return { identity: event.env.AGENTGUARD_SESSION_ID, same: this === definition, signal: context.signal };
-  } };
-  const hostHooks = new Map();
-  const host = await v2({ tool: { hook: async (name, callback) => { hostHooks.set(`tool.${name}`, callback); return { dispose: async () => {} }; }, transform: async (edit) => { edit({ list: () => [definition], update: (_id, callback) => callback(definition) }); return { dispose: async () => {} }; } } });
-  let release;
-  const ready = new Promise((resolve) => { release = resolve; });
-  const signal = new AbortController().signal;
-  const first = definition.execute({ ready }, { sessionID: "first", signal });
-  const second = await definition.execute({ ready: Promise.resolve() }, { sessionID: "second", signal });
-  release();
-  assert.deepEqual(await first, { identity: "first", same: true, signal });
-  assert.deepEqual(second, { identity: "second", same: true, signal });
+// A host whose sessions may name a parent, and whose event stream the test feeds.
+async function shellHost(parents = {}) {
+  const queue = [];
+  let wake = () => {};
+  const callbacks = new Map();
+  const host = await v2({
+    session: {
+      hook: async (name, callback) => { callbacks.set(name, callback); return { dispose: async () => {} }; },
+      get: async ({ sessionID }) => ({ agent: "build", parentID: parents[sessionID], location: { directory: sourceDirectory } }),
+    },
+    event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() {
+      signal.addEventListener("abort", () => wake(), { once: true });
+      while (!signal.aborted) {
+        if (queue.length) yield queue.shift();
+        else await new Promise((resolve) => { wake = resolve; });
+      }
+    } }) },
+  });
+  const call = (sessionID, id, command) => ({ tool: "shell", sessionID, id, input: { command } });
+  return {
+    before: (...args) => host.registered.get("tool.execute.before")(call(...args)),
+    after: (...args) => host.registered.get("tool.execute.after")({ ...call(...args), status: "completed", result: { output: {}, metadata: {} } }),
+    identity(command) {
+      const event = { command, env: { AGENTGUARD_SESSION_ID: "outer" } };
+      host.registered.get("shell.create.before")(event);
+      return event.env.AGENTGUARD_SESSION_ID;
+    },
+    // Returns once the adapter asked for the next event, so it has seen this one.
+    async send(event) {
+      queue.push(event);
+      wake();
+      while (queue.length) await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    dispose: host.dispose,
+  };
+}
+
+await check("V2 gives overlapping shells their own session, whatever the order", async () => {
+  const host = await shellHost({ child: "second" });
+  // Providers may reuse call IDs across conversations.
+  await Promise.all([host.before("first", "call_1", "one"), host.before("child", "call_1", "two")]);
+  assert.equal(host.identity("two"), "second", "a subagent's shell belongs to its parent");
+  assert.equal(host.identity("one"), "first");
+  assert.equal(host.identity("one"), "", "one call starts one shell");
+  await host.dispose();
+});
+
+await check("V2 names no session for a command two sessions start at once", async () => {
+  const host = await shellHost();
+  await host.before("first", "a", "same");
+  await host.before("second", "b", "same");
+  assert.deepEqual([host.identity("same"), host.identity("same")], ["", ""]);
+  await host.after("second", "b", "same");
+  assert.equal(host.identity("same"), "", "nor for a later one while the first call runs");
+  await host.dispose();
+});
+
+await check("V2 forgets a shell call whose turn ends while its guard runs", async () => {
+  clearLog();
+  const host = await shellHost();
+  behavior("agent-hook-pre-bash", { delayMs: 1_500 });
+  let guarded = false;
+  const call = host.before("first", "a", "late").then(() => { guarded = true; });
+  // The stub hook writes its record first and waits afterwards.
+  const deadline = Date.now() + 5_000;
+  while (!logs().some((record) => record.hook === "agent-hook-pre-bash")) {
+    assert.ok(Date.now() < deadline, `the guard never ran: ${JSON.stringify(logs())}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await host.send({ type: "session.execution.interrupted", data: { sessionID: "first", reason: "user" } });
+  assert.equal(guarded, false, "the turn ended before the guard did");
+  await call;
+  clearBehavior("agent-hook-pre-bash");
+  assert.equal(host.identity("late"), "");
+  await host.dispose();
+});
+
+await check("V2 forgets an allowed shell call that never starts", async () => {
+  const host = await shellHost();
+  await host.before("first", "a", "stopped elsewhere");
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 60_000;
+    assert.equal(host.identity("stopped elsewhere"), "");
+  } finally {
+    Date.now = now;
+  }
+  await host.dispose();
+});
+
+await check("V2 recognizes the same command twice in one session", async () => {
+  const host = await shellHost();
+  await host.before("first", "a", "same");
+  await host.before("first", "b", "same");
+  assert.deepEqual([host.identity("same"), host.identity("same"), host.identity("same")], ["first", "first", ""]);
+  await host.dispose();
+});
+
+await check("V2 forgets a shell call that was refused, ended or interrupted", async () => {
+  const host = await shellHost();
+  behavior("agent-hook-pre-bash", { exit: 2, stderr: "refused" });
+  await assert.rejects(host.before("first", "a", "refused"), /refused/);
+  clearBehavior("agent-hook-pre-bash");
+  assert.equal(host.identity("refused"), "");
+  await host.before("first", "b", "ended");
+  await host.after("first", "b", "ended");
+  assert.equal(host.identity("ended"), "");
+  await host.before("first", "c", "interrupted");
+  await host.before("second", "d", "still open");
+  await host.send({ type: "session.execution.interrupted", data: { sessionID: "first", reason: "user" } });
+  assert.equal(host.identity("interrupted"), "");
+  assert.equal(host.identity("still open"), "second");
   await host.dispose();
 });
 
@@ -2297,8 +2402,8 @@ await check("V2 disposes prior registrations when setup partially fails", async 
   let disposed = 0;
   const ctx = {
     location: { directory: sourceDirectory },
-    tool: { transform: async () => ({ dispose: async () => { disposed += 1; } }) },
-    shell: { hook: async () => { throw new Error("registration failed"); } },
+    shell: { hook: async () => ({ dispose: async () => { disposed += 1; } }) },
+    session: { hook: async () => { throw new Error("registration failed"); } },
     mcp: {},
   };
   await assert.rejects(AgentGuardV2.setup(ctx), /registration failed/);
@@ -4266,7 +4371,18 @@ mkdir -p "$test_root/workspace"
     node "$test_root/test.mjs"
 ) || exit 1
 
-if opencode_cli=$(type -P opencode); then
+# A machine-wide OpenCode configuration outranks the private one below, so the
+# runs would use its model, servers and plugins. Such an install is skipped
+# unless the caller names a program to use.
+opencode_cli=${AGENTGUARD_TEST_OPENCODE:-}
+if [[ -z "$opencode_cli" ]]; then
+  if [[ -e /etc/opencode || -e "/Library/Application Support/opencode" ]]; then
+    echo "SKIP: this machine configures OpenCode for all users; set AGENTGUARD_TEST_OPENCODE to run it"
+  else
+    opencode_cli=$(type -P opencode)
+  fi
+fi
+if [[ -n "$opencode_cli" ]]; then
   [[ "$opencode_cli" == /* ]] || opencode_cli="$PWD/$opencode_cli"
   # Both native versions must use this suite's configuration. OpenCode
   # environment overrides can otherwise take precedence over its private HOME.
@@ -4295,33 +4411,63 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import AgentGuard from "../agentguard.mjs";
 
-// One turn of a scripted model: a shell call, then the end. Everything here comes
-// from the real runtime: the session's directory, the tool's name and input, and
-// the event that ends the turn.
-async function turn(ctx) {
-  const hooks = (sessionID) => {
-    const log = process.env.AGENTGUARD_TEST_HOOK_LOG;
-    if (!fs.existsSync(log)) return [];
-    return fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
-      .filter((record) => record.session === sessionID);
-  };
+const lines = (file) =>
+  fs.existsSync(file)
+    ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    : [];
+
+async function until(what, ready, detail) {
+  const deadline = Date.now() + 20_000;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(detail())}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+const hooksOf = (sessionID) =>
+  lines(process.env.AGENTGUARD_TEST_HOOK_LOG).filter((record) => record.session === sessionID);
+// What the model was told about its calls: the prompts it saw with each result.
+const resultFor = (prompt) =>
+  lines(process.env.AGENTGUARD_TEST_TOOL_RESULTS).find((entry) => entry.prompt === prompt)?.result;
+
+async function start(ctx, command) {
   const session = await ctx.session.create({
     model: { providerID: "scripted", id: "m" },
     permissions: [{ action: "*", resource: "*", effect: "allow" }],
   });
-  await ctx.session.prompt({ sessionID: session.id, text: "run pwd", prompt: { text: "run pwd" } });
-  const deadline = Date.now() + 20_000;
-  while (!hooks(session.id).some((record) => record.hook === "agent-hook-stop")) {
-    if (Date.now() > deadline) {
-      throw new Error(`no Stop hook after the turn; hooks: ${JSON.stringify(hooks(session.id))}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  const seen = hooks(session.id);
+  const say = (text) => ctx.session.prompt({ sessionID: session.id, text, prompt: { text } });
+  await say(command);
+  return { id: session.id, say };
+}
+
+// Real turns of a scripted model, which runs each prompt as a shell command.
+// Everything here comes from the real runtime: the session's directory, the
+// tool's name and input, the shell's environment, and the events that end a turn.
+async function turn(ctx, name) {
+  const command = `pwd; printf 'identity=%s:%s\\n' "$AGENTGUARD_NAME" "$AGENTGUARD_SESSION_ID" # ${name}`;
+  const session = await start(ctx, command);
+  await until("the Stop hook", () => hooksOf(session.id).some((record) => record.hook === "agent-hook-stop"),
+    () => hooksOf(session.id));
+  const seen = hooksOf(session.id);
   const guard = seen.find((record) => record.hook === "agent-hook-pre-bash");
-  assert.equal(guard?.payload.tool_input.command, "pwd");
+  assert.equal(guard?.payload.tool_input.command, command);
   assert.equal(fs.realpathSync(guard.cwd), fs.realpathSync(process.env.AGENTGUARD_TEST_PROJECT));
   assert.ok(seen.some((record) => record.hook === "agent-hook-post-bash"));
+  assert.match(resultFor(command), new RegExp(`identity=opencode:${session.id}\\b`));
+}
+
+// OpenCode keeps what a command printed before the user stopped it. It can only
+// do so while the tool runs in OpenCode's own call context.
+async function interruptedTurn(ctx) {
+  const started = `${process.env.TMPDIR}/started`;
+  const command = `echo printed-before-stop; touch '${started}'; sleep 30`;
+  const session = await start(ctx, command);
+  await until("the command to start", () => fs.existsSync(started), () => hooksOf(session.id));
+  await ctx.session.interrupt({ sessionID: session.id });
+  await session.say("true");
+  await until("the interrupted call's result", () => resultFor(command) !== undefined,
+    () => lines(process.env.AGENTGUARD_TEST_TOOL_RESULTS));
+  assert.match(resultFor(command), /printed-before-stop/);
 }
 
 export default {
@@ -4341,29 +4487,11 @@ export default {
     let dispose;
     try {
       dispose = await AgentGuard.setup(ctx);
-      // Exercise the native Promise -> Effect -> shell boundary: a direct mock
-      // would miss async-local identity loss inside the host's executor.
-      const shell = (await ctx.tool.list()).find((tool) => tool.id === "shell");
-      assert.ok(shell, "native shell tool is registered");
-      const command = 'printf "identity=%s:%s\\n" "$AGENTGUARD_NAME" "$AGENTGUARD_SESSION_ID"';
-      const sessions = await Promise.all([0, 1].map(() => ctx.session.create({
-        permissions: [{ action: "shell", resource: command, effect: "allow" }],
-      })));
-      const results = await Promise.all(sessions.map((session, index) => shell.execute(
-        { command, cwd: ctx.location.directory, description: "Fixture identity probe" },
-        { sessionID: session.id, agent: "build", messageID: "msg_probe", id: `call_probe_${index}`,
-          signal: new AbortController().signal, progress: async () => {} },
-      )));
-      results.forEach((result, index) => {
-        // OpenCode renamed the shell output field from exit to exitCode.
-        // The tool result metadata reports the exit code in both runtimes.
-        assert.equal(result.metadata.exit, 0);
-        assert.equal(result.output.output, `identity=opencode:${sessions[index].id}\n`);
-      });
-      await Promise.all(sessions.map((session) => ctx.session.remove({ sessionID: session.id })));
       // The runtime starts no turn before its plugins are set up. The marker
-      // follows registration, concurrent shell execution, and that turn.
-      turn(ctx).then(
+      // follows registration and these turns, two of them at the same time.
+      const turns = [turn(ctx, "one"), turn(ctx, "two")];
+      if (process.env.AGENTGUARD_TEST_KEEPS_INTERRUPTED === "1") turns.push(interruptedTurn(ctx));
+      Promise.all(turns).then(
         () => fs.writeFileSync(marker, "configured"),
         (error) => fs.writeFileSync(marker + ".error", String(error?.stack ?? error)),
       );
@@ -4393,7 +4521,12 @@ LOAD_PLUGIN
     2.*)
       # V2 inventory reads do not activate plugins. Exercise the normal TUI
       # startup under an owned terminal, with bounded process-group cleanup.
+      # From 2.6 on, a stopped command keeps the output it had printed.
+      keeps_interrupted=0
+      [[ "$native_version" =~ ^2\.([0-5])\. ]] || keeps_interrupted=1
       if ! AGENTGUARD_TEST_PROJECT="$load_project" \
+        AGENTGUARD_TEST_KEEPS_INTERRUPTED="$keeps_interrupted" \
+        AGENTGUARD_TEST_TOOL_RESULTS="$test_root/native-tool-results.jsonl" \
         AGENTGUARD_TEST_HOOK_LOG="$test_root/native-hooks.jsonl" \
         AGENTGUARD_TEST_HOOK_BEHAVIOR_DIR="$test_root/native-behaviors" \
         python3 - "$load_home" "$load_marker" "$opencode_cli" <<'LOAD_V2'
@@ -4414,16 +4547,25 @@ home, marker, executable = sys.argv[1:]
 
 
 class Model(BaseHTTPRequestHandler):
-    """An OpenAI-compatible model that calls the shell once, then stops."""
+    """An OpenAI-compatible model that runs each prompt as a shell command."""
 
     def log_message(self, *_args):
         pass
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        called = any(message["role"] == "tool" for message in request["messages"])
-        if request.get("tools") and not called:
-            arguments = json.dumps({"command": "pwd", "description": "Print the directory"})
+        prompt = None
+        for message in request["messages"]:
+            text = message.get("content") or ""
+            if not isinstance(text, str):
+                text = "\n".join(part.get("text", "") for part in text)
+            if message["role"] == "user":
+                prompt = text
+            elif message["role"] == "tool":
+                with open(env["AGENTGUARD_TEST_TOOL_RESULTS"], "a") as results:
+                    results.write(json.dumps({"prompt": prompt, "result": text}) + "\n")
+        if request.get("tools") and request["messages"][-1]["role"] == "user":
+            arguments = json.dumps({"command": prompt, "description": "Run the prompt"})
             call = {"name": "shell", "arguments": arguments}
             delta = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": call}]}
             reason = "tool_calls"
