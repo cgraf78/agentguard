@@ -7,7 +7,7 @@ test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="${test_dir%/test/suites}"
 
 # shellcheck source=../helpers.sh
-. "$root/test/helpers.sh"
+. "$root/test/helpers.sh" || exit 1
 
 echo ""
 echo "=== native integration assets ==="

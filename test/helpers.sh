@@ -5,13 +5,13 @@
 # temp directory management, and a summary reporter.
 #
 # Usage:
-#   . "./test/helpers.sh"
+#   . "./test/helpers.sh" || exit 1
 #   _assert_eq "description" "expected" "actual"
 #   ...
 #   _test_summary  # prints results, exits 0 or 1
 
 # shellcheck source=test/git-fixture-env.sh
-. "$(dirname -- "${BASH_SOURCE[0]}")/git-fixture-env.sh"
+. "$(dirname -- "${BASH_SOURCE[0]}")/git-fixture-env.sh" || exit 1
 
 PASS=0
 FAIL=0
@@ -217,6 +217,11 @@ case "${TMPDIR:-/tmp}" in
     printf '%s\n' "agentguard test TMPDIR must not contain ':' for mock PATH entries" >&2
     exit 2
     ;;
+  /*) ;;
+  *)
+    printf '%s\n' "agentguard test TMPDIR must be an absolute path: suites leave the current directory" >&2
+    exit 2
+    ;;
 esac
 _TEST_TMP_ROOT=$(mktemp -d) || {
   echo "failed to create test temp root" >&2
@@ -242,11 +247,24 @@ _tmpdir() {
 }
 
 _cleanup() {
+  # The start directory below goes too.
+  cd / || return
   for d in "${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}"; do
     rm -rf "$d"
   done
 }
 trap _cleanup EXIT
+
+# An empty path in a fixture means the current directory: `cd ""` stays there,
+# and so does `git -C ""`. Start every suite in an empty directory, and let Git
+# search neither the temp root nor anything above it, so such a mistake finds
+# no repository instead of changing the checkout the suite was started in.
+if ! mkdir "$_TEST_TMP_ROOT/start" || ! cd "$_TEST_TMP_ROOT/start"; then
+  echo "failed to enter the test start directory" >&2
+  exit 1
+fi
+unset OLDPWD
+export GIT_CEILING_DIRECTORIES="$_TEST_TMP_ROOT:${_TEST_TMP_ROOT%/*}"
 
 # Hooks record audit telemetry under the user's state home by default. Point
 # every suite, and every hook it spawns, at a private directory so test runs

@@ -7,7 +7,7 @@ test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="${test_dir%/test}"
 
 # shellcheck source=test/git-fixture-env.sh
-. "$test_dir/git-fixture-env.sh"
+. "$test_dir/git-fixture-env.sh" || exit 1
 
 # Keep runtime entry points explicit so additions require a lint review.
 runtime_shell_files=(

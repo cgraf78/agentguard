@@ -8,7 +8,7 @@ AGENTGUARD_TEST_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &&
 AGENTGUARD_REPO_ROOT="$(cd -- "$AGENTGUARD_TEST_DIR/.." && pwd -P)"
 
 # shellcheck source=../helpers.sh
-. "$AGENTGUARD_TEST_DIR/helpers.sh"
+. "$AGENTGUARD_TEST_DIR/helpers.sh" || exit 1
 
 WAIT_UNTIL="$AGENTGUARD_REPO_ROOT/bin/wait-until"
 WORK=$(_tmpdir)

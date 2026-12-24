@@ -73,7 +73,9 @@ BIN_DIR="$AGENTGUARD_ROOT/bin"
 HELPERS="$AGENTGUARD_ROOT/lib/agentguard/hook-helpers.sh"
 
 # shellcheck source=../helpers.sh
-. "$AGENTGUARD_TEST_DIR/helpers.sh"
+. "$AGENTGUARD_TEST_DIR/helpers.sh" || exit 1
+# _scratch_tmpdir makes its folders in the checkout, which Git must not find.
+export GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES:$AGENTGUARD_TEST_DIR"
 
 # ---------------------------------------------------------------------------
 # Setup

@@ -4,7 +4,7 @@
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
 # shellcheck disable=SC2016 # command fixtures hold literal substitutions.
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
-. "$AGENTGUARD_TEST_HELPERS"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
 
 # ---------------------------------------------------------------------------
 # Tests: agent-hook-pre-bash — find/grep guards
