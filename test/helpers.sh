@@ -269,8 +269,30 @@ export GIT_CEILING_DIRECTORIES="$_TEST_TMP_ROOT:${_TEST_TMP_ROOT%/*}"
 # Hooks record audit telemetry under the user's state home by default. Point
 # every suite, and every hook it spawns, at a private directory so test runs
 # never write into real audit records. Telemetry suites read this path.
+# A suite that sets another folder has to set this one again, not unset it;
+# _check_real_records finds one that did not.
 AGENTGUARD_TELEMETRY_DIR="$(_tmpdir)/telemetry"
 export AGENTGUARD_TELEMETRY_DIR
+_TEST_REAL_RECORDS="$HOME/.local/state/agentguard/telemetry/sessions"
+: >"$_TEST_TMP_ROOT/started" || exit 1
+
+# Fail when a hook of this suite wrote into the audit records of whoever runs it.
+# Real agents write there at the same time, and can name a path of this suite in a
+# command. So look at where the hook ran, which is the directory that every suite
+# starts in, or at the session that the hook suites use (TEST_SID).
+_check_real_records() {
+  local session record mark="$_TEST_TMP_ROOT/started"
+  for session in "$_TEST_REAL_RECORDS"/*/*/; do
+    [[ -d "$session" && ! "$mark" -nt "$session" ]] || continue
+    for record in "$session"*; do
+      [[ -f "$record" && ! "$mark" -nt "$record" ]] || continue
+      if [[ "$session" == */agent-hook-test-$$* ]] ||
+        grep -qE "\"cwd\": *\"[^\"]*/${_TEST_TMP_ROOT##*/}/" "$record" 2>/dev/null; then
+        _fail "a hook of this suite wrote into the real audit records: $record"
+      fi
+    done
+  done
+}
 # The notes that tell a command whose shell it runs in are in the home directory,
 # which not every suite replaces.
 _AGENTGUARD_ASK_DIR="$(_tmpdir)/asks"
@@ -539,6 +561,7 @@ _require_compatible_libc() {
 # ---------------------------------------------------------------------------
 
 _test_summary() {
+  _check_real_records
   echo ""
   if $_TEST_PRETTY; then
     local summary_color=green
