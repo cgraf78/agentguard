@@ -114,6 +114,7 @@ program	test/suites/agent-hook-telemetry-test
 program	test/suites/agent-hook-watch-test
 program	test/suites/agentguard-api-test
 program	test/suites/bootstrap-test
+program	test/suites/ci-halves-test
 program	test/suites/examples-test
 program	test/suites/integration-assets-test
 program	test/suites/git-fixture-isolation-test

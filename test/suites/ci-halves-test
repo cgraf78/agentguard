@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# ci-halves-test - every platform in CI runs every suite, once.
+#
+# Some platforms divide the suites between two jobs. A suite in no half would
+# never run there, and nothing else would notice.
+
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+# shellcheck source=agent-hook-helpers.sh
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+runner="$AGENTGUARD_TEST_DIR/agentguard-test"
+
+# From the files, not from the runner: it must not be its own proof.
+all_suites=$(for suite in "$AGENTGUARD_TEST_DIR"/suites/*-test; do printf '%s\n' "${suite##*/}"; done | LC_ALL=C sort)
+
+_listed() { "$runner" "$@" --list | LC_ALL=C sort; }
+
+echo "=== halves ==="
+_assert_eq "without a half: every suite once" "$all_suites" "$(_listed)"
+_assert_eq "both halves: every suite once" "$all_suites" \
+  "$({
+    _listed --half 1
+    _listed --half 2
+  } | LC_ALL=C sort)"
+for arguments in '--half' '--half 0' '--half 3' '--half 1/2' '--quick' 'agent-hook-mcp-test'; do
+  status=0
+  # shellcheck disable=SC2086 # several arguments
+  "$runner" $arguments --list >/dev/null 2>&1 || status=$?
+  _assert_exit "refused: $arguments" 2 "$status"
+done
+
+echo "=== what CI runs ==="
+# The commands of the workflow, exactly as written there, each with the platform
+# it runs on: those that a part names, Termux, and the others, which run
+# test-command. They run in a copy of the checkout whose suites do nothing but
+# write down their name. So this sees what starts, not what is promised.
+_commands() {
+  python3 - "$AGENTGUARD_ROOT/.github/workflows/test.yml" <<'PYTHON'
+import json, sys
+
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+# A second call would start every suite again.
+(_,) = [line for line in lines if "/shell-ci.yml@" in line]
+
+
+def indent(line):
+    return len(line) - len(line.lstrip())
+
+
+def block(lines, header):
+    """The lines below the only `header`, as far as they are indented more."""
+    (start,) = [n for n, line in enumerate(lines) if line.strip() == header]
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or indent(lines[end]) > indent(lines[start])):
+        end += 1
+    return lines[start + 1 : end]
+
+
+job = block(lines, "shell:")
+key = "test-command: "
+(command,) = [line.strip()[len(key) :] for line in job if line.strip().startswith(key)]
+# YAML would add lines that are indented more to the command.
+if any(line.strip() for line in block(job, key + command)):
+    raise SystemExit("test-command is not a single line")
+print("others", command, sep="\t")
+for part in json.loads("\n".join(block(job, "test-shards: |-"))):
+    # Without platforms a part would run everywhere, beside no test-command.
+    for platform in part["platforms"]:
+        print(platform, part["command"], sep="\t")
+for part in json.loads("\n".join(block(job, "termux-shards: |-"))):
+    print("Termux", part["command"], sep="\t")
+PYTHON
+}
+status=0
+_commands >"$TEST_TMPDIR/commands" || status=$?
+_assert_exit "the workflow is readable" 0 "$status"
+platforms=$(cut -f 1 "$TEST_TMPDIR/commands" | LC_ALL=C sort -u)
+_assert_eq "platforms" $'Termux\nmacOS\nothers' "$platforms"
+
+copy="$TEST_TMPDIR/copy"
+_test_checkout_files "$AGENTGUARD_ROOT" >"$TEST_TMPDIR/files"
+python3 - "$AGENTGUARD_ROOT" "$copy" "$TEST_TMPDIR/files" <<'PYTHON'
+import shutil, sys
+from pathlib import Path
+
+root, copy, names = map(Path, sys.argv[1:])
+for name in filter(None, names.read_text(encoding="utf-8").split("\0")):
+    if (root / name).is_file():
+        (copy / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, copy / name)
+PYTHON
+# From the list of files on disk: a suite that is not committed yet counts too.
+for suite in $all_suites; do
+  # shellcheck disable=SC2016 # the suite's own name, not this one's
+  printf '#!/bin/sh\necho "${0##*/}" >>"%s"\n[ ! -e "%s" ]\n' "$copy/started" "$copy/fail" >"$copy/test/suites/$suite"
+  chmod +x "$copy/test/suites/$suite"
+done
+# The real runs check the generated launchers; here that only takes time.
+printf '#!/bin/sh\nexit 0\n' >"$copy/support/sync-hook-bootstrap"
+git -C "$copy" init -q
+# Forced, or a personal ignore file could leave out a part of the checkout.
+git -C "$copy" add -Af
+
+_run_command() {
+  (cd "$copy" && bash -c "$command") </dev/null >"$TEST_TMPDIR/log" 2>&1
+}
+# Platforms share commands, and each needs to run only once here.
+declare -A started=()
+while IFS= read -r command; do
+  : >"$copy/started"
+  status=0
+  _run_command || status=$?
+  _assert_exit "$command" 0 "$status"
+  [[ "$status" == 0 ]] || sed 's/^/    /' "$TEST_TMPDIR/log"
+  started[$command]=$(<"$copy/started")
+  # A command that hides a failed suite would keep CI green.
+  : >"$copy/fail"
+  status=0
+  _run_command || status=$?
+  _assert_exit "with failing suites: $command" 1 "$status"
+  rm -f -- "$copy/fail"
+done < <(cut -f 2- "$TEST_TMPDIR/commands" | LC_ALL=C sort -u)
+for platform in $platforms; do
+  _assert_eq "$platform: every suite starts once" "$all_suites" \
+    "$(while IFS=$'\t' read -r name command; do
+      [[ "$name" != "$platform" ]] || printf '%s\n' "${started[$command]}"
+    done <"$TEST_TMPDIR/commands" | LC_ALL=C sort)"
+done
+
+_test_summary
