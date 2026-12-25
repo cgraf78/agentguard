@@ -46,7 +46,7 @@ one timeline and can be matched to the runtime's own transcript:
 
 AgentGuard's guard state is keyed per live process instead (Muse without an id
 by its pid, Grok subagents by a per-child key), which is right for state wiped at
-logout but would merge or split sessions over a 90-day retention window. Where
+logout but would merge or split sessions over a 30-day retention window. Where
 the two differ, each record carries the guard key as `state_key`, and a
 launcher id that differs from both (a Codex subagent's thread id) as
 `launcher_key`. A record only falls back to the guard key when the runtime
@@ -304,9 +304,9 @@ agentguard-telemetry show all --json |
 | --- | --- | --- |
 | `AGENTGUARD_TELEMETRY` | `1` | `0`, `false`, `no`, or `off` disables recording. Lifecycle tracking and attention handling continue. |
 | `AGENTGUARD_TELEMETRY_DIR` | XDG state path above | Absolute root override. Hooks ignore a relative value; the CLI rejects it (exit 2) rather than reading or pruning the default root. |
-| `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `90` | Event records (`agent-hook-telemetry`'s payload records) older than this are deleted, one by one, even inside a session that is still active; `0` keeps events of any age. |
+| `AGENTGUARD_TELEMETRY_RETENTION_DAYS` | `30` | Event records (`agent-hook-telemetry`'s payload records) older than this are deleted, one by one, even inside a session that is still active; `0` keeps events of any age. |
 | `AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS` | `30` | The same for hook records (guard decisions, timings); `0` keeps them. |
-| `AGENTGUARD_TELEMETRY_MAX_MB` | `8192` | Size cap for the store in MiB of disk use; above it, records are deleted oldest first in the tier order below. `0` turns the cap off. |
+| `AGENTGUARD_TELEMETRY_MAX_MB` | 5% of the disk, at least `8192` and at most `24576` | Size cap for the store in MiB of disk use; above it, records are deleted oldest first in the tier order below. `0` turns the cap off. |
 | `AGENTGUARD_TELEMETRY_HOOK_MAX_PCT` | `25` | Hook records' share of the size cap: beyond it they are deleted first, within it only after every event. `0` puts every hook record ahead of events; values above 100 fall back to the default. |
 | `AGENTGUARD_TELEMETRY_AUTO_MAINTAIN` | `1` | `0`, `false`, `no`, or `off` stops hooks from starting background maintenance passes; `agentguard-telemetry prune` still runs one on demand. |
 | `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` | `5`, at most 10 GiB | Also delete records older than a day while the filesystem holding the store has less free space than this percentage of its size (and at least 1 GiB), but never below half of `MAX_MB` or 1 GiB, whichever is smaller (1 GiB when the cap is off). A percentage you set has no upper limit in GiB. `0` turns it off; values above 50 fall back to the default. |
@@ -343,14 +343,14 @@ and by free space on its filesystem, deleting the oldest records first.
 - **Retention.** Each kind of record ages on its own window, by file
   modification time: events (the payload records `agent-hook-telemetry`
   writes, most of the bytes) after `AGENTGUARD_TELEMETRY_RETENTION_DAYS`
-  (90), hook records (the small guard-decision and timing records) after
+  (30), hook records (the small guard-decision and timing records) after
   `AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS` (30). A long-running session
   does not keep its old records alive. Session directories go once idle
   past both windows.
 - **Size cap.** While the store uses more than
-  `AGENTGUARD_TELEMETRY_MAX_MB` (8 GiB), records are deleted oldest first
+  `AGENTGUARD_TELEMETRY_MAX_MB`, records are deleted oldest first
   across all sessions, in three tiers: hook records beyond their
-  `AGENTGUARD_TELEMETRY_HOOK_MAX_PCT` share of the cap (25%, so 2 GiB);
+  `AGENTGUARD_TELEMETRY_HOOK_MAX_PCT` share of the cap (25%);
   then events; then hook records within their share. Hook records thus
   keep their share however many events arrive, and a flood of hook records
   cannot push events out beyond it. Age comes from the timestamp in each
@@ -364,6 +364,10 @@ and by free space on its filesystem, deleting the oldest records first.
   pass empties goes on a later pass. Each root is capped
   on its own: when hooks and the CLI see different `XDG_STATE_HOME` and
   `~/.local/state` roots, each holds up to the cap.
+  Without `AGENTGUARD_TELEMETRY_MAX_MB` the cap is 5% of the filesystem
+  holding the store, at least 8 GiB and at most 24 GiB: a month of a host with
+  many agents takes about 20 GiB, which a small disk cannot spare. While `df`
+  gives no answer, the default is 24 GiB.
 - **Keep-free.** While the filesystem holding the store has less free space
   than `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT` of its size (and at least
   1 GiB; the default of 5% never asks for more than 10 GiB, so a large disk
@@ -411,12 +415,14 @@ or the root is refused. `agentguard-telemetry du` shows disk use per agent
 against the cap and the keep-free target.
 
 **Upgrading an existing store:** the first maintenance pass (a session start
-or turn end) after upgrading deletes hook records older than 30 days, and
-the oldest records of a store above 8 GiB until it fits, even with
-`AGENTGUARD_TELEMETRY_RETENTION_DAYS=0`. Raise the windows and
+or turn end) after upgrading deletes events and hook records older than 30
+days, and the oldest records of a store above its size cap until it fits.
+`AGENTGUARD_TELEMETRY_RETENTION_DAYS=0` keeps events of any age, but neither
+old hook records nor what is above the cap. Raise the windows and
 `AGENTGUARD_TELEMETRY_MAX_MB` (or set them to `0`, together with
 `AGENTGUARD_TELEMETRY_KEEP_FREE_PCT=0`, to keep everything) beforehand, or
-copy the store elsewhere, to keep more history. (The cap was 2 GiB before.)
+copy the store elsewhere, to keep more history. (Before, events were
+kept for 90 days and the cap was 8 GiB on every disk.)
 
 ## Privacy
 

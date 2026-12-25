@@ -254,14 +254,15 @@ handling still run.
 Absolute path of the telemetry root; relative values are ignored.
 .TP
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
-Event-record retention in days (default 90); events older than this are
+Event-record retention in days (default 30); events older than this are
 deleted even inside an active session. 0 keeps events of any age.
 .TP
 .B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
 Hook-record retention in days (default 30); 0 keeps them.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_MB
-Size cap for the store in MiB of disk use (default 8192); above it the
+Size cap for the store in MiB of disk use (default 5% of the disk, at least
+8192 and at most 24576, which also counts while df gives no answer); above it the
 oldest records are deleted first, in tier order. 0 turns the cap off.
 .TP
 .B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT

@@ -24,7 +24,7 @@ source "${BASH_SOURCE[0]%/*}/telemetry-due.sh" || return 1
 # pruning by accident.
 _agentguard_telemetry_retention_days() {
   local days
-  _agentguard_telemetry_knob days AGENTGUARD_TELEMETRY_RETENTION_DAYS 90
+  _agentguard_telemetry_knob days AGENTGUARD_TELEMETRY_RETENTION_DAYS 30
   printf '%s\n' "$days"
 }
 
@@ -41,6 +41,11 @@ _AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB=1048576
 # 5% of a 1 TB disk is over 50 GiB, and history was deleted for a disk that was
 # far from full. A percentage the user sets is taken as it is.
 _AGENTGUARD_TELEMETRY_KEEP_FREE_CEILING_KB=10485760
+# The default size cap follows the disk: 5% of it, within these bounds (MiB).
+# A month of a busy host needs about 20 GiB, which a small disk cannot spare.
+_AGENTGUARD_TELEMETRY_CAP_PCT=5
+_AGENTGUARD_TELEMETRY_CAP_MIN_MB=8192
+_AGENTGUARD_TELEMETRY_CAP_MAX_MB=24576
 # Lines kept in the log of early deletions: weeks of hourly passes.
 _AGENTGUARD_TELEMETRY_LOG_LINES=1000
 # The size cap and keep-free never delete a record younger than this many
@@ -205,9 +210,10 @@ _agentguard_telemetry_space() {
 
 # Store the KiB the size cap must free under root $4 into the variable named
 # by $1, the KiB keep-free must free into $2, and the store's on-disk usage
-# into $3. Usage is allocated blocks (du), not apparent size: one-record
-# files on a filesystem with 4 KiB blocks use far more disk than their bytes,
-# and disk is what both limits protect.
+# into $3. $5 is the size cap in MiB, when the caller has looked it up. Usage
+# is allocated blocks (du), not apparent size: one-record files on a
+# filesystem with 4 KiB blocks use far more disk than their bytes, and disk is
+# what both limits protect.
 #
 # Keep-free stops at a store floor (half the size cap, but never more than
 # 1 GiB, and 1 GiB with the cap off): when something else fills the disk,
@@ -221,7 +227,8 @@ _agentguard_telemetry_budget() {
   printf -v "$1" '%s' 0
   printf -v "$2" '%s' 0
   printf -v "$3" '%s' 0
-  _agentguard_telemetry_max_mb _bu_max_mb
+  _bu_max_mb="${5:-}"
+  [ -n "$_bu_max_mb" ] || _agentguard_telemetry_max_mb _bu_max_mb "$4/sessions"
   _agentguard_telemetry_knob _bu_pct AGENTGUARD_TELEMETRY_KEEP_FREE_PCT 5
   # Both limits off: skip the tree walk entirely.
   [ "$_bu_max_mb" -gt 0 ] || [ "$_bu_pct" -gt 0 ] || return 0
@@ -244,10 +251,23 @@ _agentguard_telemetry_budget() {
   fi
 }
 
-# Store the size cap in MiB (default 8192; 0 = no cap) into the variable
-# named by $1.
+# Store the size cap in MiB (0 = no cap) into the variable named by $1: the
+# knob, or without a valid one the default for the filesystem holding path $2.
+# When df gives no answer the default is the largest one: a smaller one would
+# delete most of a store that its disk has room for, for one failed df.
 _agentguard_telemetry_max_mb() {
-  _agentguard_telemetry_knob "$1" AGENTGUARD_TELEMETRY_MAX_MB 8192
+  local _mm_cap _mm_total _mm_avail _mm_free
+  # A valid knob has at most 15 digits, so this default cannot be one.
+  _agentguard_telemetry_knob _mm_cap AGENTGUARD_TELEMETRY_MAX_MB 1000000000000000
+  if [ "$_mm_cap" -eq 1000000000000000 ]; then
+    _mm_cap=$_AGENTGUARD_TELEMETRY_CAP_MAX_MB
+    if _agentguard_telemetry_space "$2" _mm_total _mm_avail _mm_free; then
+      _mm_cap=$((_mm_total * _AGENTGUARD_TELEMETRY_CAP_PCT / 100 / 1024))
+      [ "$_mm_cap" -ge "$_AGENTGUARD_TELEMETRY_CAP_MIN_MB" ] || _mm_cap=$_AGENTGUARD_TELEMETRY_CAP_MIN_MB
+      [ "$_mm_cap" -le "$_AGENTGUARD_TELEMETRY_CAP_MAX_MB" ] || _mm_cap=$_AGENTGUARD_TELEMETRY_CAP_MAX_MB
+    fi
+  fi
+  printf -v "$1" '%s' "$_mm_cap"
 }
 
 # Free $2 KiB under root $1 from records stamped at or before $3
@@ -379,13 +399,14 @@ _agentguard_telemetry_cap() {
   local root="$1" cap kf usage cap_now max_mb pct share=-1 r
   local cap_h=0 cap_e=0 cap_kb=0 kf_h=0 kf_e=0 kf_kb=0
   _agentguard_telemetry_store_ok "$root" || return 1
-  _agentguard_telemetry_budget cap kf usage "$root"
+  # Once, so that both phases and the share follow the same cap.
+  _agentguard_telemetry_max_mb max_mb "$root/sessions"
+  _agentguard_telemetry_budget cap kf usage "$root" "$max_mb"
   if [ "$cap" -le 0 ] && [ "$kf" -le 0 ]; then
     printf '0 0 0 0 %s 0 0\n' "$usage"
     return 0
   fi
   _agentguard_telemetry_now_us cap_now
-  _agentguard_telemetry_max_mb max_mb
   _agentguard_telemetry_knob pct AGENTGUARD_TELEMETRY_HOOK_MAX_PCT 25
   [ "$pct" -le 100 ] || pct=25
   [ "$max_mb" -eq 0 ] || share=$((max_mb * 1024 * pct / 100))
