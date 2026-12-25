@@ -1546,6 +1546,59 @@ _run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
 _assert_eq "current: state key found behind many newer sessions" \
   "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/muse-chat-1" "$CLI_OUT"
 
+# Build session $1 (agent/key) by hand, with one record for each further
+# argument, in seconds after 2020-01-01 00:00 UTC. The last record carries
+# launcher id $2, and the directory last changed at its time.
+_stamped_session() {
+  local dir="$AGENTGUARD_TELEMETRY_DIR/sessions/$1" launcher="$2" at
+  shift 2
+  mkdir -p "$dir"
+  for at in "$@"; do
+    printf '{"launcher_key":"other"}\n' >"$dir/$((1577836800 + at))000000-1-telemetry.json"
+  done
+  printf '{"launcher_key":"%s"}\n' "$launcher" >"$dir/$((1577836800 + at))000000-1-telemetry.json"
+  python3 -c 'import os, sys; os.utime(sys.argv[1], (int(sys.argv[2]),) * 2)' "$dir" "$((1577836800 + at))"
+}
+_current_is() {
+  _run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
+  _assert_eq "current: $1" "$AGENTGUARD_TELEMETRY_DIR/sessions/$2" "$CLI_OUT"
+}
+# A session with its own directory needs no look at any older one. The older one
+# here claims a later record than its directory's time allows, so only a walk
+# that goes on would prefer it.
+_fresh_root
+_stamped_session claude/4242 "" 90000
+_stamped_session muse/older 4242 200000
+touch -t 202001010000 "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/older"
+_current_is "older sessions are not read once one matches" claude/4242
+# One that was active at nearly the same time is still compared by its record.
+_fresh_root
+_stamped_session claude/4242 "" 90000
+_stamped_session muse/newer 4242 90030
+_current_is "a later match by launcher id beats the session's own directory" muse/newer
+_fresh_root
+_stamped_session claude/4242 "" 90030
+_stamped_session muse/newer 4242 90000
+touch "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/newer"
+_current_is "a directory that only changed later does not win" claude/4242
+# The newest record decides, on either side of a change in the leading digits of
+# the stamp, and when the directory changed long after it.
+_fresh_root
+_stamped_session muse/crossing 4242 100 199 201
+_current_is "newest record right after the digits change" muse/crossing
+_fresh_root
+_stamped_session muse/crossing 4242 100 199
+_current_is "newest record right before the digits change" muse/crossing
+_fresh_root
+_stamped_session muse/quiet 4242 100 5000
+touch "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/quiet"
+_current_is "newest record long before the directory changed" muse/quiet
+_fresh_root
+_stamped_session muse/moved-on another 100 5000
+printf '{"launcher_key":"4242"}\n' >"$AGENTGUARD_TELEMETRY_DIR/sessions/muse/moved-on/1577836900000000-1-telemetry.json"
+_run_cli_as "AGENTGUARD_SESSION_ID=4242" path current
+_assert_eq "current: an older record of a session does not count" "1" "$CLI_EXIT"
+
 # The structured MCP identity wins over splitting the qualified name, which
 # takes part of a tool name containing `__` for the server.
 _fresh_root
