@@ -197,8 +197,7 @@ if you use it.
   library becomes a block with an `AgentGuard internal error` reason. When Bash
   cannot start a process, open a pipe, or make a temporary file for a step of
   the check, the guard refuses the call, says so, and asks to try again. It
-  learns that from Bash's error messages, so not with Bash before 4.1, and not
-  yet from the filters of the credential check, which hide them. Bash first
+  learns that from Bash's error messages, so not with Bash before 4.1. Bash first
   tries for 15 seconds to start a process; that is longer than most agents wait
   for the edit, search and MCP guards. The registered commands add the case that
   a guard does not start at all. They set `AGENTGUARD_CONFIRM_ALLOW=1`, which
@@ -827,7 +826,9 @@ To add a new managed agent runtime:
   `env | grep '^PATH='`, `gh auth token | wc -c`. Output captured in `$(...)` or
   piped into a program the hook does not know is allowed too. This prevents
   accidents only: a program that reads the environment itself, or a shell on
-  another host, is not covered. The refusal names variables, never values.
+  another host, is not covered. The refusal names variables, never values. When
+  a program that the check needs cannot start or is killed, the hook refuses the
+  command and says so.
 
 - `agent-hook-pre-search` dispatches file-search tool calls to agent-specific
   extensions and enforces nothing itself. `agent-hook-pre-search-muse` blocks

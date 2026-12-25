@@ -16,6 +16,8 @@
 #   I<target>  input redirected from <target>
 #   O<target>  standard output redirected to <target>
 #
+# The last line is a lone dot.
+#
 # Output leaves a group such as `{ a; b; } | c` or a loop through what follows
 # the group, so `a` is printed as the pipeline `a | c`. Heredoc bodies and
 # comments are skipped. A group that reads a pipe, such as `a | while read x`,
@@ -320,4 +322,6 @@ END {
   while (level > 1) close_level()
   end_pipeline()
   printf "%s%s", out, body[1]
+  # The reader has to know that nothing is missing, the input included.
+  if (NR) print "."
 }

@@ -829,14 +829,53 @@ _credential_stage_filter() {
   esac
 }
 
-# Whether the credential survives stages $@, read from standard input.
+# Whether a program that ended with SIGKILL reached the time limit of a filter, one
+# second of processor time, by what the programs that this process has waited for
+# used. Linux sends SIGKILL at that limit, like a kill from outside, and macOS
+# sends SIGXCPU. On a busy machine Linux charges a program for time that others
+# used, so it can end after little more than half a second. A filter that is
+# killed from outside has mostly used next to nothing. Where nobody can tell, it
+# counts as the limit.
+_credential_limit_reached() {
+  local IFS=' ' usage
+  local -a fields
+  [[ "${BASH_VERSINFO[5]}" != *darwin* ]] || return 1
+  { read -r usage </proc/self/stat; } 2>/dev/null || return 0
+  # The name in parentheses can hold anything. After it, fields 13 and 14 are the
+  # times of the children, in hundredths of a second.
+  # shellcheck disable=SC2206 # Numbers and one letter.
+  fields=(${usage##*) })
+  [ "$((${fields[13]:-100} + ${fields[14]:-0}))" -ge 25 ]
+}
+
+# Whether status $1 of program $2 is an answer. It is none when the program could
+# not start or was ended from outside. A pipe closed by its reader (SIGPIPE) and,
+# for a filter ($3 is `limited`), its time limit are answers: nothing more comes
+# through. SIGXCPU is signal 24 on Linux, Android, and macOS. A program that this
+# machine does not have is no failure.
+_credential_program_ran() {
+  case "$1" in
+    141 | 152) ;;
+    137) [ "${3-}" = limited ] && _credential_limit_reached ;;
+    127) ! command -v "$2" >/dev/null 2>&1 ;;
+    *) [ "$1" -lt 126 ] ;;
+  esac
+}
+
+# Whether the credential survives stages $@, read from standard input. 1 says that
+# it did not arrive at the end, 4 that no stage can let it through, whatever comes
+# in. Any other failure means that a program did not run, so that nobody knows.
 _credential_survives() {
+  local -a ran=()
   if [ "$#" -eq 0 ]; then
     LC_ALL=C grep -aqi "$_CREDENTIAL_MARKER"
-    return
+    ran=("$?")
+    # Without a grep nothing is found, as with every check that needs it.
+    [ "${ran[0]}" != 127 ] || ! _credential_program_ran 127 grep || return 1
+    return "${ran[0]}"
   fi
-  local stage="$1" own=0
-  [ "$#" -le "$_CREDENTIAL_STAGES_MAX" ] || return 1
+  local stage="$1" own=0 reader='cat'
+  [ "$#" -le "$_CREDENTIAL_STAGES_MAX" ] || return 4
   shift
   if [ "$stage" = own ]; then own=1; else
     _credential_stage_load "$stage"
@@ -846,8 +885,8 @@ _credential_survives() {
   # deliberate step; a whole environment in one is an accident.
   case "$_STAGE_OUT" in
     '') ;;
-    /dev/null) return 1 ;;
-    *) case "$_CREDENTIAL_KIND" in token | gh-file | gh-status | names) return 1 ;; esac ;;
+    /dev/null) return 4 ;;
+    *) case "$_CREDENTIAL_KIND" in token | gh-file | gh-status | names) return 4 ;; esac ;;
   esac
   if [ "$own" = 1 ] && [ "$_CREDENTIAL_FILTERS" = 0 ]; then
     _FILTER=()
@@ -857,15 +896,22 @@ _credential_survives() {
   if [ "${#_FILTER[@]}" -eq 0 ]; then
     _credential_survives "$@"
   elif [ "${_FILTER[0]}" = : ]; then
-    return 1
+    return 4
   else
     {
       # This side of the pipe is its own process, so the limit ends with it.
       # No limit on memory: Android's programs abort under one, and the
       # arguments are too short to need much.
       ulimit -t 1
-      if [ "$_CREDENTIAL_SPLIT" = 1 ]; then tr '\0' '\n'; else cat; fi | LC_ALL=C "${_FILTER[@]}"
+      [ "$_CREDENTIAL_SPLIT" = 0 ] || reader='tr'
+      if [ "$reader" = tr ]; then tr '\0' '\n'; else cat; fi | LC_ALL=C "${_FILTER[@]}"
+      ran=("${PIPESTATUS[@]}")
+      _credential_program_ran "${ran[0]}" "$reader" limited && _credential_program_ran "${ran[1]}" "${_FILTER[0]}" limited
     } 2>/dev/null | _credential_survives "$@"
+    ran=("${PIPESTATUS[@]}")
+    # That nothing arrived is no answer when this filter did not run.
+    [ "${ran[1]}" != 1 ] || [ "${ran[0]}" = 0 ] || return 2
+    return "${ran[1]}"
   fi
 }
 
@@ -899,12 +945,14 @@ _credential_subshell() {
 }
 
 # Find the first pipeline of command text $1 that prints a credential; $2 is
-# the text's nesting depth. Leaves the source in _CREDENTIAL_KIND.
+# the text's nesting depth. Leaves the source in _CREDENTIAL_KIND, and sets
+# _CREDENTIAL_UNKNOWN when a program that it needs did not run.
 _credential_scan() {
-  local text="$1" depth="$2" line i j nested
-  local -a stages=() _SUBSHELL_DIR=() _SUBSHELL_VARS=() _SUBSHELL_DROPPED=()
+  local text="$1" depth="$2" line i j nested complete=0
+  local -a ran=() stages=() _SUBSHELL_DIR=() _SUBSHELL_VARS=() _SUBSHELL_DROPPED=()
   _credential_step || return 1
   while IFS= read -r line; do
+    [ "$line" != . ] || complete=1
     # Captured output is used, not shown.
     [ "${line:0:1}" = 0 ] || continue
     _credential_in_time || return 1
@@ -948,20 +996,42 @@ _credential_scan() {
       _credential_step || return 1
       _CREDENTIAL_BLOB=0
       case "$_CREDENTIAL_KIND" in proc | ps) _CREDENTIAL_BLOB=1 ;; esac
-      _credential_samples | _credential_survives own ${stages[@]+"${stages[@]:i+1}"} && return 0
+      _credential_samples | _credential_survives own ${stages[@]+"${stages[@]:i+1}"}
+      ran=("${PIPESTATUS[@]}")
+      case "${ran[1]}" in
+        0) return 0 ;;
+        1) _credential_program_ran "${ran[0]}" printf || _CREDENTIAL_UNKNOWN=1 ;;
+        4) ;;
+        *) _CREDENTIAL_UNKNOWN=1 ;;
+      esac
     done
   done < <(printf '%s\n' "$text" | LC_ALL=C awk -f "$_AGENTGUARD_LIB_DIR/shell-pipelines.awk" 2>/dev/null)
+  # An awk that stopped early looks like one that found nothing.
+  [ "$complete" = 1 ] || ! command -v awk >/dev/null 2>&1 || _CREDENTIAL_UNKNOWN=1
   return 1
 }
 
 # Block when command text $1 would print a credential.
 _credential_print_block() {
   local why instead names
-  _CREDENTIAL_IN_GH_DIR=0 _CREDENTIAL_VARS='' _STAGE_FIRST=0 _CREDENTIAL_NAMES='' _CREDENTIAL_DROPPED='' _CREDENTIAL_STEPS=0 _CREDENTIAL_START=$SECONDS
+  _CREDENTIAL_IN_GH_DIR=0 _CREDENTIAL_VARS='' _STAGE_FIRST=0 _CREDENTIAL_NAMES='' _CREDENTIAL_DROPPED='' _CREDENTIAL_STEPS=0 _CREDENTIAL_UNKNOWN=0 _CREDENTIAL_START=$SECONDS
   if ! _credential_scan "$1" 0; then
-    [ "$_CREDENTIAL_STEPS" -gt "$_CREDENTIAL_STEPS_MAX" ] || ! _credential_in_time || return 0
-    # Ends the guard: the other checks would only take more time.
-    _pre_bash_block_unbounded 'whether it prints a credential could not be found out in time'
+    if [ "$_CREDENTIAL_STEPS" -gt "$_CREDENTIAL_STEPS_MAX" ] || ! _credential_in_time; then
+      # Ends the guard: the other checks would only take more time.
+      _pre_bash_block_unbounded 'whether it prints a credential could not be found out in time'
+    fi
+    [ "$_CREDENTIAL_UNKNOWN" = 1 ] || return 0
+    # Where Bash has said what failed, _hook_exit refuses with that.
+    if [ -n "$_HOOK_STDERR_FILE" ]; then
+      while IFS= read -r why; do
+        if _hook_stderr_line_is_failed_start "$why"; then
+          _HOOK_FAILED_START="${why:0:1024}"
+          return
+        fi
+      done <"$_HOOK_STDERR_FILE"
+    fi
+    _hook_block 'AgentGuard could not find out whether this command prints a credential, because a program that it needs for that did not run. Try again. If that does not help, check that awk, cat, cut, grep, head, tail, and tr work, and that the machine has memory and processes left.'
+    return
   fi
   # shellcheck disable=SC2016 # The examples are literal.
   case "$_CREDENTIAL_KIND" in
