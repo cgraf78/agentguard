@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Pi AgentGuard adapter tests: a scripted Pi host and scripted hooks.
 
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 set -u
 
 if ! command -v node >/dev/null 2>&1; then

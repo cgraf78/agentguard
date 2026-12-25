@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Verify generated hook bootstraps stay synchronized and repair drift.
 
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 set -o pipefail
 export NO_COLOR=1
 

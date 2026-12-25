@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Validate AgentGuard-owned native runtime integration assets.
 
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 set -u
 
 test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"

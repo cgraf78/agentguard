@@ -3,6 +3,8 @@
 # rewrote in place (Python writes, `sed -i`, `perl -i`).
 
 # shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
 . "$AGENTGUARD_TEST_HELPERS" || exit 1
 unset AGENTGUARD_EXTRA_PYTHON

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Verify that installer fixtures own their Git environment and command paths.
 
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 set -euo pipefail
 
 test_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -10,6 +12,68 @@ test_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 _mock_home
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_ALLOW_PROTOCOL=file
+
+# A credential of the caller must not reach a test: not as a variable, not as
+# the name of a file, not inside an exported function, and not under a name
+# that Bash cannot unset. A mark inherited from another process proves nothing.
+planted="planted-value-that-no-test-may-see"
+probe=$(_tmpdir)/probe
+cat >"$probe" <<SUITE
+#!/usr/bin/env bash
+. "$test_dir/clean-env.sh" || exit 1
+printf 'arguments:%s\n' "\$*"
+export -p
+declare -f
+env
+bash -c 'env; declare -f'
+SUITE
+chmod +x "$probe"
+seen=$(
+  # shellcheck disable=SC2317,SC2329 # reaches the probe through the environment
+  planted_function() { : planted-value-that-no-test-may-see; }
+  export -f planted_function
+  env "GH_TOKEN=$planted" "FAKE_API_KEY=$planted" \
+    "FAKE_TOKEN_FILE=/$planted" "UNLISTED=$planted" "odd.token=$planted" \
+    "TEST_ENV_CLEAN_PID=1" LC_ALL=C "$probe" one "two  three" 2>&1
+) || seen="probe failed: $seen"
+# Names only: outside this test the values could be real.
+_assert_eq "a suite sees no credential of its caller" "" \
+  "$({ grep -F "$planted" <<<"$seen" || true; } | cut -d= -f1)"
+_assert_eq "a clean start keeps the arguments" \
+  "arguments:one two  three" "${seen%%$'\n'*}"
+case "$seen" in
+  *TEST_ENV_CLEAN_PID*) _fail "a clean start removes its mark" ;;
+  *$'\nPATH='*) _pass "a clean start keeps the listed variables" ;;
+  *) _fail "a clean start keeps the listed variables" ;;
+esac
+# Someone can still put a credential on the list by mistake.
+refused=0
+sed 's/^_clean_env_names=($/&FAKE_API_TOKEN/' "$test_dir/clean-env.sh" >"$probe.list"
+"$BASH" "$probe.list" >/dev/null 2>&1 || refused=$?
+_assert_eq "a credential on the list is refused" 1 "$refused"
+unclean=""
+for suite in "$test_dir"/suites/*-test; do
+  # shellcheck disable=SC2016 # the text of the command, not its result
+  [[ $(awk '!/^#/ && !/^[[:space:]]*$/ { print; exit }' "$suite") == '. "$(dirname "$0")/../clean-env.sh" || exit 1' ]] || unclean+=" ${suite##*/}"
+done
+_assert_eq "every suite starts with the listed variables only" "" "$unclean"
+
+# shellcheck disable=SC2016 # the child shell expands its own argument
+# The runner loads the helper without a clean start, so the helper has to drop
+# the Git settings of a hook by itself.
+# shellcheck disable=SC2016 # the child shell expands its own argument
+helper_git=$(
+  env GIT_DIR=/planted GIT_WORK_TREE=/planted GIT_INDEX_FILE=/planted \
+    GIT_COMMON_DIR=/planted GIT_OBJECT_DIRECTORY=/planted GIT_NAMESPACE=planted \
+    GIT_TEMPLATE_DIR=/planted GIT_CONFIG=/planted GIT_CONFIG_SYSTEM=/planted \
+    GIT_CONFIG_GLOBAL=/planted GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_PARAMETERS="'core.hooksPath'='/planted'" \
+    "$BASH" -c '. "$1"; env' bash "$test_dir/git-fixture-env.sh" |
+    { grep -E '^GIT_.*(planted|COUNT)|^GIT_CONFIG_(GLOBAL|NOSYSTEM)=' || true; } |
+    LC_ALL=C sort
+)
+_assert_eq "the helper drops the Git settings of a hook by itself" \
+  $'GIT_CONFIG_GLOBAL=/dev/null\nGIT_CONFIG_NOSYSTEM=1' "$helper_git"
 
 outside=$(_tmpdir)
 git -C "$outside" init --quiet --initial-branch=main --template=''
