@@ -1934,7 +1934,9 @@ To https://github.com/o\$i/r.git
     "$(_engine "$_shell" "_hook_gh_pr_key_scope https://github.com/$(printf 'o%.0s' {1..40})/r/pull/1 >/dev/null; echo \$?")"
   _assert_eq "$_shell watch-github: repository over 100 characters refused" 1 \
     "$(_engine "$_shell" "_hook_gh_pr_key_scope https://github.com/o/$(printf 'r%.0s' {1..101})/pull/1 >/dev/null; echo \$?")"
-  if locale -a 2>/dev/null | grep -qi '^tr_TR\.utf-\?8$'; then
+  # No `grep -q` here: it ends at the first match, `locale -a` can then fail
+  # to write the rest, and `pipefail` would skip the check without a word.
+  if locale -a 2>/dev/null | grep -i '^tr_TR\.utf-\?8$' >/dev/null; then
     _assert_eq "$_shell watch-github: Turkish locale still lowercases ASCII" "owner_repo_1 owner_repo" \
       "$(LC_ALL=tr_TR.UTF-8 _engine "$_shell" "_hook_gh_pr_key_scope https://github.com/OWNER/REPO/pull/1" 2>/dev/null)"
   fi
