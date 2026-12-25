@@ -1022,6 +1022,8 @@ When an agent session is launched from `$HOME`, AgentGuard treats that as "no
 active project" rather than passing home as a project hint. Explicit file paths
 under `$HOME` still pass through, so one long-lived session can work across many
 projects without collapsing context onto the home directory itself.
+`hm` gets the prompt as a command-line argument. When a prompt is too long for
+that (128 KiB on Linux), the hook passes its beginning and its end.
 
 For Claude Code, Codex, Grok, Muse, and Pi, AgentGuard also turns on Hive Memory
 delivery tracking (`hm hook ... --delivery`). `hm` then skips memories the
