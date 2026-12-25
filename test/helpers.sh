@@ -271,6 +271,10 @@ export GIT_CEILING_DIRECTORIES="$_TEST_TMP_ROOT:${_TEST_TMP_ROOT%/*}"
 # never write into real audit records. Telemetry suites read this path.
 AGENTGUARD_TELEMETRY_DIR="$(_tmpdir)/telemetry"
 export AGENTGUARD_TELEMETRY_DIR
+# The notes that tell a command whose shell it runs in are in the home directory,
+# which not every suite replaces.
+_AGENTGUARD_ASK_DIR="$(_tmpdir)/asks"
+export _AGENTGUARD_ASK_DIR
 # Session starts and turn ends start a background maintenance pass, which
 # would race fixtures (age-dated records, planted temp files) and temp-dir
 # cleanup. Suites that test the trigger opt back in.

@@ -78,7 +78,12 @@ nearest agent process for runtimes that export none; a Pi shell stops after
 `AGENTGUARD_SESSION_ID` and `CODEX_SESSION_ID`, or `CODEX_THREAD_ID` from
 releases without it). In a Codex subagent's shell `CODEX_THREAD_ID` is the
 subagent's own, while its records are filed under the session. A shell of an
-agent that was started from Codex skips both. `current` picks the most
+agent that was started from Codex skips both. Where Codex's ids are visible and
+may be the shell's own, the notes of the hooks can prove which session asks (see
+`hook-state-asks/` in the README), and it is the answer. Without that, where the
+process tree does not tell a Codex subagent from an agent started from it,
+`current` shows the other agent's session and says on stderr that this is a
+guess. `current` picks the most
 recently active session whose key, or whose newest record's `state_key` or
 `launcher_key`, matches any of them. Recency is what keeps a stale directory
 from a recycled pid from winning, and what makes a nested agent (Codex run

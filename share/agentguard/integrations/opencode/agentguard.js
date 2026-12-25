@@ -1536,6 +1536,9 @@ export const AgentGuardPlugin = async ({
         // attributing activity to the parent agent.
         output.env.AGENTGUARD_SESSION_ID = "";
       }
+      // The hooks of an agent that is started from this shell get their own value
+      // of the one above. This one tells them what they run in.
+      output.env.AGENTGUARD_OPENCODE_SESSION_ID = output.env.AGENTGUARD_SESSION_ID;
     },
 
     "chat.message": async (input, output) => {
@@ -1921,6 +1924,8 @@ export default {
           // Commands outside a tool call, such as a stored automation or the
           // user's own, get an empty ID that masks an outer agent's identity.
           event.env.AGENTGUARD_SESSION_ID = shellClaims.take(event.command);
+          // Hooks of an agent started from this shell replace the one above.
+          event.env.AGENTGUARD_OPENCODE_SESSION_ID = event.env.AGENTGUARD_SESSION_ID;
         }),
       );
       registrations.push(

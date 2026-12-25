@@ -2599,6 +2599,328 @@ _hook_state_roots() {
   done
 }
 
+# --- Who asks: the hook tells the command whose shell it runs in ---
+#
+# `agentguard-churn-bypass` and `agentguard-telemetry ... current` have to find
+# the session of the agent that runs them. The ids in a shell do not always tell:
+# an agent that was started from a Codex subagent has the same ids as a Codex
+# subagent that was started from that agent. The hook that runs before a command
+# knows its own session, so it leaves a note. An agent that sees that it runs
+# inside another one leaves it for every command, because a script can ask, too,
+# and its hook does not see that. So does one that cannot see it, while there is a
+# note of an agent that it may run in. Others leave one only for a command that
+# asks, and pay no process for the rest. A note stays until the same agent's next
+# command, since one command can ask several times.
+
+# Seconds that a note counts. A script can run for long before it asks.
+_HOOK_ASK_SECONDS=86400
+_HOOK_SHELL_ASKER=''
+
+# Whether running command $1 starts one of the two commands. Quoted text does not
+# count, because a prompt for another agent can mention them; nor does anything
+# where that cannot be told apart cheaply. A miss only leaves the ids to decide.
+_hook_command_asks() {
+  local rest="$1" plain='' quoted="^([^'\"]*)('[^']*'|\"([^\"\\\\]|\\\\.)*\")"
+  local start=$'(^|[;&|({\n])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+  local word='([^[:space:];&|(){}]*/)?' end=$'([[:space:];&|)]|$)' args=$'([^;&|<>\n]*[[:space:]])?'
+  [ "${#rest}" -le 4000 ] || return 1
+  while [[ "$rest" =~ $quoted ]]; do
+    plain="$plain${BASH_REMATCH[1]}_"
+    rest="${rest:${#BASH_REMATCH[0]}}"
+  done
+  plain="$plain$rest"
+  case "$plain" in *[\'\"#]* | *'<<'*) return 1 ;; esac
+  [[ "$plain" =~ ${start}${word}agentguard-churn-bypass[[:space:]]+(on|off|status)${end} ]] ||
+    [[ "$plain" =~ ${start}${word}agentguard-telemetry[[:space:]]${args}current${end} ]]
+}
+
+# Store the directory of the notes in the variable named by $1. It is the same
+# whichever XDG variables a hook or a shell has, since an agent that missed
+# another's note would be mistaken for its owner. Fails without a home: in any
+# other place, other users might be able to write. Tests set _AGENTGUARD_ASK_DIR.
+_hook_ask_dir() {
+  local _ask_dir="${_AGENTGUARD_ASK_DIR:-${HOME:-}/.local/state/agentguard/hook-state-asks}"
+  case "$_ask_dir" in /.local/* | [!/]*) return 1 ;; esac
+  printf -v "$1" '%s' "$_ask_dir"
+}
+
+# Read note $1 into the caller's stamp, session, agent, thread, name, seen and
+# asked. Fails for anything that is not a note of the last _HOOK_ASK_SECONDS
+# before time $2. One from after it stays valid: the clock can have been set back,
+# and what the agent saw does not depend on that. But its time proves nothing then
+# (_hook_ask_timely). The lengths bound the time that a damaged file can take.
+_hook_read_ask() {
+  stamp='' session='' agent='' thread='' name='' seen='' asked=''
+  [ -f "$1" ] || return 1
+  {
+    IFS= read -r -n 20 stamp && IFS= read -r -n 1000 session &&
+      IFS= read -r -n 1000 agent && IFS= read -r -n 1000 thread &&
+      IFS= read -r -n 100 name && IFS= read -r -n 4000 seen && IFS= read -r -n 9 asked
+  } 2>/dev/null <"$1" || return 1
+  case "$stamp" in '' | 0* | *[!0-9]* | ??????????????????*) return 1 ;; esac
+  [ $((stamp - $2)) -le $((_HOOK_ASK_SECONDS * 1000000)) ] && [ $(($2 - stamp)) -le $((_HOOK_ASK_SECONDS * 1000000)) ] &&
+    _hook_session_key_safe "$session"
+}
+
+# Mark a session of an older Codex, for the notes of its subagents. Only its
+# hooks have the session itself as CODEX_THREAD_ID. A newer one's have at most
+# the thread of a Codex that it was started from.
+_hook_mark_older_codex() {
+  [ "${AGENTGUARD_NAME:-}" = codex ] && [ -n "${CODEX_THREAD_ID:-}" ] &&
+    [ "$CODEX_THREAD_ID" = "$_HOOK_SESSION_KEY" ] && [ ! -e "$_HOOK_STATE_DIR/older-codex" ] || return 0
+  _hook_mkstate "$_HOOK_STATE_DIR" && : >"$_HOOK_STATE_DIR/older-codex"
+} 2>/dev/null
+
+# The same at the start of a session, which another release may have resumed. A
+# compaction starts none, and can be that of a subagent, which cannot mark it.
+_hook_remark_older_codex() {
+  case "${_HOOK_INPUT:-}" in *'"compact"'*) return 0 ;; esac
+  [ ! -e "$_HOOK_STATE_DIR/older-codex" ] || rm -f -- "$_HOOK_STATE_DIR/older-codex" 2>/dev/null || true
+  _hook_mark_older_codex
+}
+
+# Leave a note for shell command $1 where one is needed. A note is one file with
+# a line each for the time in microseconds, the session whose state this hook
+# uses, the subagent that the payload names, the Codex thread that this hook
+# inherited or was given, the runtime, all ids that this hook sees, which are
+# those of the agents that this one runs in, and "asks" if the command does and
+# cannot start a Codex, for which it would be waiting while that one asks.
+_hook_note_ask() {
+  local dir='' asks='' direct='' now='' file own_name="${AGENTGUARD_NAME:-}" own_agent='' others='' id
+  local stamp session agent thread name seen asked key="${_HOOK_PARENT_SESSION_KEY:-$_HOOK_SESSION_KEY}"
+  local own_thread="${CODEX_THREAD_ID:-}"
+  local -a mine=() old=()
+  ! _hook_hm_backend && _hook_ask_dir dir || return 0
+  _hook_mark_older_codex
+  for id in "${AGENTGUARD_OPENCODE_SESSION_ID:-}" "${MUSE_SESSION_ID:-}" "${GROK_SESSION_ID:-}" \
+    "${PI_SESSION_ID:-}" "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" "${CLAUDE_CODE_SESSION_ID:-}"; do
+    [ -z "$id" ] || others="$others $id"
+  done
+  [ -n "$own_name" ] || _hook_agent_name own_name
+  case "$1" in *agentguard-churn-bypass* | *agentguard-telemetry*)
+    ! _hook_command_asks "$1" || asks=1 direct=asks
+    case "$1" in *codex*) direct='' ;; esac
+    ;;
+  esac
+  # Without any id, each hook would be another agent.
+  [ "$key" != "$$" ] || key="$own_name"
+  if [ "$own_name" != codex ]; then
+    if [ -n "$own_thread" ]; then
+      asks=1
+    else
+      # These would show it to their hooks. Outside Codex, their shells are clear.
+      case "$own_name" in claude | opencode | pi) return 0 ;; esac
+    fi
+  elif [ -n "$own_thread" ] && [ "$own_thread" != "$key" ] && [ -e "$_HOOK_STATE_DIR/older-codex" ]; then
+    own_name=codex-older asks=1
+  elif [ -n "$others" ]; then
+    asks=1
+  fi
+  for file in "$dir"/[1-9]*.*[0-9~]; do
+    # Nothing but notes is read or removed here.
+    case "${file##*/}" in *[!0-9.~]*) continue ;; esac
+    [ -n "$now" ] || _hook_ask_clock now || return 0
+    if ! _hook_read_ask "$file" "$now"; then
+      # One that is being written has another name for a moment, with its time.
+      stamp="${file##*/}" stamp="${stamp%%.*}"
+      case "$file" in *'~') [ "${#stamp}" != 16 ] || [ $((now - stamp)) -gt 60000000 ] || continue ;; esac
+      old+=("$file")
+    elif [ "$session" = "$key" ]; then
+      mine+=("$file")
+    else
+      # Of other runtimes than these five nobody knows what they show to their
+      # hooks, and Muse hides the ids. Such an agent may run inside the one that
+      # left this note, if Codex is involved there.
+      case "$own_name:$name:$thread" in
+        *:claude:?* | *:grok:?* | *:opencode:?* | *:pi:?* | *:codex:* | *:codex-older:*)
+          case "$own_name" in claude | codex | codex-older | opencode | pi) ;; *) asks=1 ;; esac
+          ;;
+        *:muse:*) ;;
+        # One of an unknown runtime may have been started from this agent, whose
+        # hooks cannot see if it is also the one that this agent was started from.
+        *:*:?*) asks=1 ;;
+      esac
+    fi
+  done
+  [ "${#old[@]}" -eq 0 ] || rm -f -- "${old[@]}" 2>/dev/null || true
+  [ -n "$asks" ] || [ "${#mine[@]}" -gt 0 ] || return 0
+  [ -n "$now" ] || _hook_ask_clock now || return 0
+  case "${_HOOK_INPUT:-}" in *agent_id* | *agentId* | *\\u*)
+    own_agent=$(printf '%s' "$_HOOK_INPUT" | jq -r '(.agent_id // .agentId // "") | strings' 2>/dev/null) || own_agent=''
+    own_agent="${own_agent%%$'\n'*}"
+    ;;
+  esac
+  if [ -n "$asks" ]; then
+    others="$others ${CODEX_SESSION_ID:-} $own_thread"
+    others="${others//$'\n'/}"
+    [ -d "$dir" ] || _hook_mkstate "$dir" || return 0
+    file="$dir/$now.$$"
+    # Only when the new note is in place, the old one goes. A script of this agent
+    # may ask meanwhile, and would find only the notes of others.
+    # A size limit can kill the subshell, which Bash would report.
+    if ! { (umask 077 && printf '%s\n' "$now" "$key" "$own_agent" "$own_thread" "$own_name" "${others:0:3999}" "$direct" >"$file~") &&
+      mv -f -- "$file~" "$file"; } 2>/dev/null; then
+      rm -f -- "$file~" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  for file in ${mine[@]+"${mine[@]}"}; do
+    _hook_read_ask "$file" "$now" && [ "$agent" = "$own_agent" ] && [ "$thread" = "$own_thread" ] || continue
+    rm -f -- "$file" 2>/dev/null || true
+  done
+}
+
+# Store the time in microseconds in the variable named by $1.
+_hook_ask_clock() {
+  local _ask_now=''
+  # An older Bash can inherit the variable, which then stands still.
+  ((BASH_VERSINFO[0] < 5)) || _ask_now="${EPOCHREALTIME/[.,]/}"
+  if [ -z "$_ask_now" ]; then
+    _hook_now _ask_now || return 1
+    _ask_now="${_ask_now}000000"
+  fi
+  printf -v "$1" '%s' "$_ask_now"
+}
+
+# Set _HOOK_SHELL_ASKER to the session that the notes prove to be this shell's, if
+# the shell has Codex's ids and may be Codex's own. Call it once, not in a
+# subshell, before the helpers below.
+#
+# This shell is that of the innermost agent whose ids it has. Every agent that
+# could be it and left a note is a candidate, and the ids that the notes saw show
+# which one is the innermost (_hook_ask_inside). That proves nothing if this shell
+# has the id of an agent whose note is missing (_hook_ask_complete).
+_hook_take_ask() {
+  local owner=0 now i j
+  local own="${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}"
+  # Of each candidate its session, the id that shows it to others, what it saw,
+  # the time of its note, whether it asked itself, and what can be missing in that
+  # view: nothing, "hides" for everything, or "unknown" for an agent that others
+  # may not see either.
+  local -a sessions=() ids=() views=() stamps=() asks=() kinds=()
+  _HOOK_SHELL_ASKER=''
+  _AGENT_CHAIN_NAME=''
+  _hook_agent_shell_is_codex || owner=$?
+  [ "$owner" != 1 ] && _hook_ask_clock now || return 0
+  # Without a process to see, 0 only says that no other runtime left its id.
+  [ -n "$_AGENT_CHAIN_NAME" ] || owner=2
+  # A note that disappears while they are read has been replaced.
+  for i in 1 2 3 4 5 6; do
+    [ "$i" != 6 ] || return 0
+    ! _hook_read_asks || break
+  done
+  for ((i = 0; i < ${#ids[@]}; i++)); do
+    for ((j = 0; j < ${#ids[@]}; j++)); do
+      if [ "${ids[j]}" = "${ids[i]}" ]; then
+        # Two sessions that would show the same id cannot both be here.
+        [ "${sessions[j]}" = "${sessions[i]}" ] || return 0
+      else
+        _hook_ask_inside "$i" "$j" || continue 2
+      fi
+    done
+    ! _hook_ask_complete "$i" || _HOOK_SHELL_ASKER="${sessions[i]}"
+    return 0
+  done
+}
+
+# Fill the candidates of _hook_take_ask. Fails if a note disappeared meanwhile.
+_hook_read_asks() {
+  local dir='' file stamp session agent thread name seen asked id kind
+  local root="${CODEX_SESSION_ID:-}"
+  sessions=() ids=() views=() stamps=() asks=() kinds=()
+  _hook_ask_dir dir || return 0
+  for file in "$dir"/[1-9]*.*[0-9]; do
+    case "${file##*/}" in *[!0-9.]*) continue ;; esac
+    if ! _hook_read_ask "$file" "$now"; then
+      [ -e "$file" ] || return 1
+      continue
+    fi
+    id="$session" kind=''
+    if [ "$session" = "$own" ] || [ "$session" = "$root" ]; then
+      # The main agent's thread is the session. A subagent has its own.
+      [ "$agent" = "$own" ] || { [ -z "$agent" ] && [ "$session" = "$own" ]; } || continue
+      id="$own"
+    elif [ "$name:$thread" = "codex-older:$own" ]; then
+      # A subagent of an older Codex names its session nowhere in its shell.
+      id="$own"
+    elif [ "$thread" = "$own" ]; then
+      # It was started from this Codex agent.
+      case "$name" in claude | codex | muse | grok | opencode | pi) ;; *) kind=unknown ;; esac
+      if ! _hook_shell_names "$session"; then
+        # Its own shell would name it. That of an unknown runtime may not.
+        [ -n "$kind" ] || continue
+        session=''
+      fi
+    elif [ "$owner" = 0 ]; then
+      # The processes show that Codex asks.
+      continue
+    else
+      # Not started from this Codex agent, unless it hides that.
+      case "$name:$thread" in claude:* | codex:* | codex-older:* | opencode:* | pi:* | *:?*) continue ;; esac
+      kind=hides
+      if ! _hook_shell_names "$session"; then
+        # The shell of a runtime that sets a variable for it would name it.
+        case " $seen " in *" $session "*) continue ;; esac
+        session=''
+      fi
+      [ "$name" = muse ] || session=''
+    fi
+    sessions+=("$session") ids+=("$id") views+=(" $seen ") stamps+=("$stamp") asks+=("$asked") kinds+=("$kind")
+  done
+}
+
+# Whether the notes account for every agent whose id this shell has, if candidate
+# $1 of _hook_take_ask is the innermost: it saw them. One that hides that needs
+# the notes of the others. Without any of those, Codex is outside, as a subagent
+# of it inside would have left one; but a note can be missing, so that this counts
+# only if the candidate itself has just asked, and not in a main agent's shell,
+# where the ids say more.
+_hook_ask_complete() {
+  local id i known=" ${ids[$1]} ${views[$1]} "
+  if [ "${kinds[$1]}" = hides ]; then
+    for ((i = 0; i < ${#ids[@]}; i++)); do known="$known ${ids[i]} ${views[i]} "; done
+    case "$known" in *" $own "*) ;; *)
+      [ -n "${asks[$1]}" ] && _hook_ask_timely "$1" && [ $((now - stamps[$1])) -lt 60000000 ] && [ "$own" != "${CODEX_SESSION_ID:-}" ] || return 1
+      ;;
+    esac
+  fi
+  # AGENTGUARD_SESSION_ID is not among them, as hooks get another value of it.
+  for id in "${AGENTGUARD_OPENCODE_SESSION_ID:-}" "${MUSE_SESSION_ID:-}" "${GROK_SESSION_ID:-}" "${PI_SESSION_ID:-}" \
+    "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" "${CLAUDE_CODE_SESSION_ID:-}"; do
+    case "$known" in *" $id "*) ;; *) [ -z "$id" ] || return 1 ;; esac
+  done
+}
+
+# Whether the note of candidate $1 of _hook_take_ask is not from the future. Some
+# versions of Bash have a clock that lacks the part of the second.
+_hook_ask_timely() { [ $((stamps[$1] - now)) -lt 1000000 ]; }
+
+# Whether candidate $1 of _hook_take_ask runs inside candidate $2. An agent sees
+# the ids of all that it runs in, unless it hides them. Two that saw each other
+# prove nothing: one was resumed inside the other. That can be so unnoticed where
+# only one of them can be seen, but then the one that asks left the last note.
+_hook_ask_inside() {
+  local inner=1 outer=1
+  case "${views[$1]}" in *" ${ids[$2]} "*) ;; *) inner='' ;; esac
+  case "${views[$2]}" in *" ${ids[$1]} "*) ;; *) outer='' ;; esac
+  case "${kinds[$1]}:${kinds[$2]}" in
+    :) [ -n "$inner" ] && [ -z "$outer" ] ;;
+    hides: | :unknown) [ -z "$outer" ] ;;
+    :hides | unknown:) [ -n "$inner" ] && [ "${stamps[$1]}" -gt "${stamps[$2]}" ] && _hook_ask_timely "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether a variable of another runtime than Codex names session $1 here.
+_hook_shell_names() {
+  local id
+  for id in "${AGENTGUARD_SESSION_ID:-}" "${MUSE_SESSION_ID:-}" "${GROK_SESSION_ID:-}" "${PI_SESSION_ID:-}" \
+    "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" "${CLAUDE_CODE_SESSION_ID:-}"; do
+    [ "$id" != "$1" ] || return 0
+  done
+  return 1
+}
+
 # _agent_chain_find matcher. The release binary of Codex carries its platform in
 # its name.
 _hook_is_codex_process() {
@@ -2638,7 +2960,8 @@ _hook_is_runtime_above_codex() {
 # Known limits: an agent under an unknown name, in Codex, in the same agent
 # under its usual name, reads as Codex. In a terminal server that was started
 # from a Codex shell, the ids stay but Codex is not visible above, so another
-# agent there reads as "cannot tell".
+# agent there reads as "cannot tell". Where the hook has said who asks
+# (_hook_take_ask), callers do not need this answer.
 _hook_agent_shell_is_codex() {
   local runtime others='' above_codex=''
   [ -n "${CODEX_SESSION_ID:-}${CODEX_THREAD_ID:-}" ] && ! _agent_is_pi || return 1
@@ -2697,7 +3020,7 @@ _hook_agent_shell_undecided() {
   _HOOK_SHELL_UNKNOWN=''
   [ -n "$session" ] && [ "$session" != "$thread" ] || return 1
   _hook_agent_shell_is_codex || owner=$?
-  [ "$owner" = 2 ] || return 1
+  [ "$owner" = 2 ] && [ -z "$_HOOK_SHELL_ASKER" ] || return 1
   _HOOK_SHELL_UNKNOWN="cannot tell whether this shell belongs to Codex subagent $thread or to an agent started from it"
 }
 
@@ -2709,12 +3032,13 @@ _hook_agent_shell_undecided() {
 _hook_agent_shell_codex_unknown() {
   local thread="${CODEX_THREAD_ID:-}"
   _hook_agent_shell_undecided && return 0
+  [ -z "$_HOOK_SHELL_ASKER" ] || return 1
   [ -z "${CODEX_SESSION_ID:-}" ] && _hook_session_key_safe "$thread" || return 1
   case "${AGENTGUARD_NAME:-}" in
     '' | codex) [ -z "${AGENTGUARD_SESSION_ID:-}" ] || return 1 ;;
   esac
   _hook_agent_shell_is_codex && ! _hook_session_has_state "$thread" || return 1
-  _HOOK_SHELL_UNKNOWN="this shell sees no session state for Codex thread $thread; it may be a subagent, and this Codex release does not name the parent session (in the main agent, try again after its first edit)"
+  _HOOK_SHELL_UNKNOWN="this shell sees no session state for Codex thread $thread; it may be a subagent, and this Codex release does not name the parent session (in the main agent, try again after its next command)"
 }
 
 # Candidate hook session keys visible from an agent tool shell, best first:
@@ -2732,12 +3056,19 @@ _hook_agent_shell_codex_unknown() {
 #
 # A Codex shell does the same with the session its hooks use, and skips an
 # AGENTGUARD_SESSION_ID that another runtime's adapter set for its own shells. A
-# shell of an agent that was started from Codex skips Codex's ids.
+# shell of an agent that was started from Codex skips Codex's ids. Where Codex's
+# ids are here and may be the shell's own, the session that asked is the only
+# one, if known. A shell that nobody can place skips the Codex session, as the
+# other agent is then the better guess.
 _hook_agent_shell_session_keys() {
   local key ancestor seen=' ' explicit="${AGENTGUARD_SESSION_ID:-}" codex=0
   local codex_session="${CODEX_SESSION_ID:-}" codex_thread="${CODEX_THREAD_ID:-}"
   local -a own=()
   _hook_agent_shell_is_codex || codex=$?
+  if [ "$codex" != 1 ] && [ -n "$_HOOK_SHELL_ASKER" ]; then
+    printf '%s\n' "$_HOOK_SHELL_ASKER"
+    return 0
+  fi
   if _agent_is_pi; then
     own=("${PI_SESSION_ID:-}")
   elif [ "$codex" = 0 ]; then
@@ -2747,6 +3078,8 @@ _hook_agent_shell_session_keys() {
   elif [ "$codex" = 1 ]; then
     codex_session=''
     codex_thread=''
+  elif [ "$codex_session" != "$codex_thread" ]; then
+    codex_session=''
   fi
   if [ "${#own[@]}" -gt 0 ]; then
     for key in "$explicit" "${own[@]}"; do

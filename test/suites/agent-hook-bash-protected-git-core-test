@@ -27,7 +27,7 @@ _run_bare_env() {
   jq -nc --arg c "$command" '{tool_input:{command:$c}}' |
     env -i HOME="$HOME" PATH="$HOME/.local/bin:$PATH" TMPDIR="$TEST_TMPDIR" \
       XDG_RUNTIME_DIR="$TEST_TMPDIR" AGENTGUARD_NAME=agent AGENTGUARD_SESSION_ID=bare-env \
-      AGENTGUARD_TELEMETRY=0 "$@" "$PRE_BASH" >/dev/null 2>"$TEST_TMPDIR/bare-env.err" || status=$?
+      AGENTGUARD_TELEMETRY=0 _AGENTGUARD_ASK_DIR="$_AGENTGUARD_ASK_DIR" "$@" "$PRE_BASH" >/dev/null 2>"$TEST_TMPDIR/bare-env.err" || status=$?
   printf '%s' "$status"
 }
 _assert_eq "bare environment without a settings file: nothing is protected" "0" \

@@ -475,6 +475,7 @@ await check("injects OpenCode identity into shell commands", async () => {
     CUSTOM_ENV: "preserved",
     AGENTGUARD_NAME: "opencode",
     AGENTGUARD_SESSION_ID: "shell-session",
+    AGENTGUARD_OPENCODE_SESSION_ID: "shell-session",
   });
 
   const ambientSession = process.env.AGENTGUARD_SESSION_ID;
@@ -490,6 +491,7 @@ await check("injects OpenCode identity into shell commands", async () => {
       CUSTOM_ENV: "preserved",
       AGENTGUARD_NAME: "opencode",
       AGENTGUARD_SESSION_ID: "",
+      AGENTGUARD_OPENCODE_SESSION_ID: "",
     });
 
   } finally {
@@ -2294,10 +2296,11 @@ await check("V2 keeps guidance out of user text and adds typed system parts", as
 
 await check("V2 masks parent shell identity outside executions", async () => {
   const host = await v2();
-  const event = { env: { AGENTGUARD_SESSION_ID: "outer" } };
+  const event = { env: { AGENTGUARD_SESSION_ID: "outer", AGENTGUARD_OPENCODE_SESSION_ID: "outer" } };
   host.registered.get("shell.create.before")(event);
   assert.equal(event.env.AGENTGUARD_NAME, "opencode");
   assert.equal(event.env.AGENTGUARD_SESSION_ID, "");
+  assert.equal(event.env.AGENTGUARD_OPENCODE_SESSION_ID, "");
   await host.dispose();
 });
 
