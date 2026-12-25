@@ -93,7 +93,7 @@ _hook_hm_warn_once() {
 _hook_hm_exchange() {
   local event="$1"
   shift
-  local project="" err rc project_infer=1
+  local project="" err rc project_infer=1 last ends
   local -a hm_args
   _hook_hm_read_input
   err=$(mktemp "${TMPDIR:-/tmp}/hm-hook.XXXXXX") || return 0
@@ -132,6 +132,19 @@ _hook_hm_exchange() {
   _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}" \
     ${_HOOK_HM_DELIVERY_ARGS[@]+"${_HOOK_HM_DELIVERY_ARGS[@]}"}
   rc=$?
+  if [ "$rc" -eq 126 ] && [ "$event" = prompt-submit ]; then
+    # Systems limit the size of an argument (Linux: 128 KiB each; macOS: 1 MiB
+    # for all), and `hm` takes the prompt, the last one here, only that way.
+    # 126: `hm` could not be started, so try again with both ends of the prompt.
+    last=$((${#hm_args[@]} - 1))
+    ends=$(_hook_hm_text_ends "${hm_args[last]}" 2>/dev/null)
+    if [ -n "$ends" ]; then
+      hm_args[last]="$ends"
+      _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}" \
+        ${_HOOK_HM_DELIVERY_ARGS[@]+"${_HOOK_HM_DELIVERY_ARGS[@]}"}
+      rc=$?
+    fi
+  fi
   if [ "$rc" -eq 2 ] && [ "${#_HOOK_HM_DELIVERY_ARGS[@]}" -gt 0 ]; then
     # `hm` exits 2 only for command-line usage errors, so an installed `hm`
     # older than delivery tracking rejects the optional flags this way. Run
@@ -178,6 +191,38 @@ _hook_hm_exchange() {
   rm -f "$err"
 
   _hook_hm_apply_response "$_HOOK_HM_RESPONSE"
+}
+
+# Print the beginning and the end of text $1, or nothing when it is short enough
+# to be no problem as an argument. `hm` searches for the first words that say
+# something, and people write what matters before or after what they paste.
+_hook_hm_text_ends() {
+  # Bytes, but characters on Android: at most 4 bytes each, so 2 * 16000 of
+  # them stay below 128 KiB there too.
+  local LC_ALL=C size=16000 whole="$1" newline=$'\n' head tail skip
+  [ "${#whole}" -gt $((2 * size)) ] || return 0
+  # `hm` does not search for a text with a secret in it. A cut can hide the
+  # secret from `hm`, which would then save a part of it as search words.
+  { _hook_load_record && _hook_telemetry_redact whole; } || return 0
+  [ "${#whole}" -gt $((2 * size)) ] || {
+    printf '%s' "$whole"
+    return 0
+  }
+  # Whole lines, so that `password:` keeps its value, or else whole words. A
+  # part of a word could be a wrong search word, or end inside a character.
+  head="${whole:0:size}" tail="${whole:${#whole}-size}"
+  case "$head" in
+    *"$newline"*) head="${head%"$newline"*}" ;;
+    *' '*) head="${head% *}" ;;
+    *) head='' ;;
+  esac
+  # Not `${tail#*...}`: Bash takes seconds for it when the first match is far.
+  case "$tail" in
+    *"$newline"*) skip="${tail%%"$newline"*}" ;;
+    *) skip="${tail%% *}" ;;
+  esac
+  # The dots stand for the gap; `hm` does not take them for a word.
+  printf '%s\n...\n%s' "$head" "${tail:${#skip}+1}"
 }
 
 # Run one `hm` command with the hook environment and the timeout prefix from
@@ -641,6 +686,9 @@ _hook_hm_prompt_submit() {
     fi
   fi
   _HOOK_HM_CONTEXT_EMITTED=0
+  # `hm` would take a prompt that starts with a dash, such as a list, for an
+  # option. It ignores blanks around the words.
+  case "$prompt" in -*) prompt=" $prompt" ;; esac
   _hook_hm_event prompt-submit --text "$prompt"
   # Clear a pending reset only once a tracked call accepted it and emitted
   # memory context under it (memories, pointers, or a header). An untracked

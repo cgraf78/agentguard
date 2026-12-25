@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@83ceb1401462bd088f98def3a2f86e07b841be11
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -28,6 +28,20 @@ jobs:
       termux-cores: 4
       shellcheck-inventory-path: .github/shellcheck-files.txt
       test-command: AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test
+      # macOS and Termux take about twice as long as the other platforms, so
+      # they alone decided how long a pull request waits. Run the suites there
+      # as two jobs. test/suites/ci-halves-test fails when a platform does not
+      # run every suite once.
+      test-shards: |-
+        [
+          {"name": "half 1", "platforms": ["macOS"], "command": "AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test --half 1"},
+          {"name": "half 2", "platforms": ["macOS"], "command": "AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test --half 2"}
+        ]
+      termux-shards: |-
+        [
+          {"name": "half 1", "command": "AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test --half 1"},
+          {"name": "half 2", "command": "AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test --half 2"}
+        ]
 
   actions-sync:
     name: cgraf78/actions sync
@@ -48,7 +62,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@83ceb1401462bd088f98def3a2f86e07b841be11
 
   opencode:
     name: Public OpenCode adapter (${{ matrix.version }})
