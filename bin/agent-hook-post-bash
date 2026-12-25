@@ -181,7 +181,7 @@ fi
 # status the payload does not report counts as success) and for loading the
 # detector and lint modules.
 _post_bash_shell_edits() {
-  local caller i
+  local caller
   _hook_load_shell_edit && _hook_load_edit_lint || return 0
   _hook_shell_edit_files "$AGENTGUARD_CMD_TRIMMED"
   [ -n "$_HOOK_SHELL_EDIT_FILES" ] || return 0
@@ -190,12 +190,8 @@ _post_bash_shell_edits() {
   # hook's own job, so skip quietly rather than block a finished command.
   command -v sley >/dev/null 2>&1 || return 0
   _hook_agent_name caller
-  i=0
-  while [ "$i" -lt "${#_HOOK_EDIT_DIRS[@]}" ]; do
-    _hook_timed lint _hook_edit_lint_dir "${_HOOK_EDIT_DIRS[i]}" "${_HOOK_EDIT_LISTS[i]}" "$caller" \
-      'Lint reported findings in files this shell command edited (shell edits are linted, not formatted; prefer the edit tools).'
-    i=$((i + 1))
-  done
+  _hook_timed lint _hook_edit_lint_all "$caller" \
+    'Lint reported findings in files this shell command edited (shell edits are linted, not formatted; prefer the edit tools).'
 }
 if _hook_shell_edit_prefilter "$AGENTGUARD_CMD_TRIMMED" && _hook_edit_lint_enabled &&
   [ "${_HOOK_INPUT_EVENT:-}" != PostToolUseFailure ] && [ "$(_hook_hm_tool_status)" = 0 ]; then

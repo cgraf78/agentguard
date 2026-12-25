@@ -72,7 +72,8 @@ same way
 .BR agent-hook-post-edit (1)
 lints edited files: one
 .B sley hook lint \-\-stdin
-batch per directory, findings returned as agent context. It never formats
+batch per directory, up to four at the same time, findings returned as agent
+context. It never formats
 those files, since rewriting them would break the agent's next exact-match
 edit. Detection reads the command text only and keeps to literal paths:
 .B sed \-i

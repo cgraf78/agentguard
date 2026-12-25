@@ -872,8 +872,8 @@ To add a new managed agent runtime:
 
 - `agent-hook-post-edit` formats changed files through
   `sley hook format --stdin`, one batch per directory so repo detection
-  matches the old per-file path. It then lints every edited file with
-  `sley hook lint --stdin`, the same checks the commit gate runs, and returns
+  matches the old per-file path. It then lints every edited file, up to four
+  directories at a time, with `sley hook lint --stdin`, the same checks the commit gate runs, and returns
   findings as agent context, so a lint or schema error surfaces at edit time,
   including in generated or untracked files no commit checks. Lint covers
   whole files, so findings can predate the edit. Temp scratch is neither

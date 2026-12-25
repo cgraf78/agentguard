@@ -14,10 +14,12 @@ fallback for older Sley installs).
 It then passes every edited file to
 .BR "sley hook lint --stdin" ,
 the same checks the commit gate runs, and returns its findings (exit status 1)
-as agent context, bounded to the first 40 lines, so lint and schema errors
+as agent context, bounded to the first 40 lines per directory, so lint and
+schema errors
 surface at edit time, even in files no commit checks.
 Lint covers whole files, so findings can predate the edit.
 Lint that cannot run is not reported.
+Up to four directories are linted at the same time.
 Temp scratch is neither formatted nor linted: files under
 .BR /tmp ,
 .BR /var/tmp ,

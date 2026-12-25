@@ -117,12 +117,12 @@ _post_edit_format_all() {
   i=0
   while [ "$i" -lt "${#_HOOK_EDIT_DIRS[@]}" ]; do
     # Separate audit phases: format and lint are the two halves of this
-    # hook's cost, and each sums across directories.
+    # hook's cost. Format sums across directories.
     _hook_timed format _post_edit_format_dir "${_HOOK_EDIT_DIRS[i]}" "${_HOOK_EDIT_LISTS[i]}" "$caller"
-    # Lint after formatting so findings describe the bytes left on disk.
-    _hook_edit_lint_enabled && _hook_timed lint _hook_edit_lint_dir "${_HOOK_EDIT_DIRS[i]}" "${_HOOK_EDIT_LISTS[i]}" "$caller"
     i=$((i + 1))
   done
+  # Lint after formatting so findings describe the bytes left on disk.
+  ! _hook_edit_lint_enabled || _hook_timed lint _hook_edit_lint_all "$caller"
 }
 
 _post_edit_format_all || exit $?

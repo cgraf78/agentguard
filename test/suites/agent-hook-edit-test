@@ -1262,22 +1262,26 @@ for lint_kind in SLOW STUBBORN ORPHAN; do
   _assert_path_missing "lint budget (portable guard, $lint_kind): no lock left" "$config_log.lock"
 done
 
-# One budget per edit, shared by every directory: once it is spent, later
-# directories are skipped without starting a linter, with a single note.
-slow_dir_a=''
-slow_dir_b=''
-_scratch_tmpdir slow_dir_a
-_scratch_tmpdir slow_dir_b
-printf 'SLOW\n' >"$slow_dir_a/a.py"
-printf 'SLOW\n' >"$slow_dir_b/b.py"
+# One budget per edit, shared by every directory: four are linted at the same
+# time, and once it is spent, later directories are skipped without starting a
+# linter, with a single note.
+slow_lines=("*** Begin Patch")
+for slow_name in a b c d e f; do
+  slow_dir=''
+  _scratch_tmpdir slow_dir
+  printf 'SLOW\n' >"$slow_dir/$slow_name.py"
+  slow_lines+=("*** Update File: $slow_dir/$slow_name.py" "@@" "-old" "+new")
+done
+slow_lines+=("*** End Patch")
 rm -f "$config_log.helpers"
-slow_patch=$(jq -n --arg patch "$(printf '%s\n' \
-  "*** Begin Patch" \
-  "*** Update File: $slow_dir_a/a.py" "@@" "-old" "+new" \
-  "*** Update File: $slow_dir_b/b.py" "@@" "-old" "+new" \
-  "*** End Patch")" '{"tool_input":$patch}')
-AGENTGUARD_POST_EDIT_LINT_TIMEOUT=1 _post_edit_config "$slow_patch"
-_assert_eq "lint budget: a spent budget starts no further linter" "1" \
+slow_patch=$(jq -n --arg patch "$(printf '%s\n' "${slow_lines[@]}")" '{"tool_input":$patch}')
+# Two seconds, so that one more on the clock while the four start ends nothing.
+# Eight processors, whatever this machine has: a run needs one of its own.
+slow_nproc=$(_tmpdir)
+printf '#!/usr/bin/env bash\necho 8\n' >"$slow_nproc/nproc"
+chmod +x "$slow_nproc/nproc"
+PATH="$slow_nproc:$PATH" AGENTGUARD_POST_EDIT_LINT_TIMEOUT=2 _post_edit_config "$slow_patch"
+_assert_eq "lint budget: a spent budget starts no further linter" "4" \
   "$(grep -c '^lint:' "$config_log")"
 _assert_eq "lint budget: one note for the whole edit" "1" \
   "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$HOOK_STDOUT" | grep -c 'Lint stopped')"

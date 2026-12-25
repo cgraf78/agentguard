@@ -74,7 +74,7 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   extension defined before it, so extensions cannot override module
   functions.
 - `hook-edit-lint.sh` (edit-time lint: `_hook_edit_group_dirs`,
-  `_hook_edit_is_scratch`, `_hook_edit_lint_dir`, and its time budget) and
+  `_hook_edit_is_scratch`, `_hook_edit_lint_all`, and its time budget) and
   `hook-shell-edit.sh` (`_hook_shell_edit_files`, which finds files a shell
   command rewrote in place) are internal modules loaded through
   `_hook_load_edit_lint` and `_hook_load_shell_edit` (which loads the lint

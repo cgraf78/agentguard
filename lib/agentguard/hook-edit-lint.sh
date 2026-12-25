@@ -103,103 +103,238 @@ $abs_fp"
   done <<<"$1"
 }
 
-# Lint one directory's files with `sley hook lint --stdin`, the same checks
-# the commit gate runs, and turn findings into agent context. Edit time and
-# commit time therefore agree on what is wrong with a file, and files no
-# commit ever checks (a generated ~/.codex/config.toml, a self-written app
+# Edit-time lint runs `sley hook lint --stdin`, the same checks the commit gate
+# runs, once for each directory, and turns findings into agent context. Edit
+# time and commit time therefore agree on what is wrong with a file, and files
+# no commit ever checks (a generated ~/.codex/config.toml, a self-written app
 # config) are checked too. Commit readiness itself stays in the VCS hook.
-# $1 is the directory, $2 its newline-separated absolute files, $3 the
-# SLEY_CALLER, and $4 the warning's opening sentence (default: edited files).
+
+# At most this many directories are linted at the same time. Each run may start
+# many linters of its own.
+_HOOK_EDIT_LINT_JOBS=4
+
+# Lint every group of _hook_edit_group_dirs. $1 is the SLEY_CALLER, and $2 the
+# warning's opening sentence (default: edited files).
+#
+# Several directories are linted side by side, because some linters take a
+# second to start. They stay separate runs, each from its own directory: in one
+# run for all, linters would look for their settings elsewhere, and one file
+# that cannot be linted, or takes too long, would hide the findings in the
+# others.
+# shellcheck disable=SC2329 # Called through _hook_timed.
+_hook_edit_lint_all() {
+  local caller="$1" lead="${2:-}" i=0 count=${#_HOOK_EDIT_DIRS[@]}
+  local left started results result
+  if [ "$count" -le 1 ]; then
+    [ "$count" -eq 0 ] ||
+      _hook_edit_lint_dir "${_HOOK_EDIT_DIRS[0]}" "${_HOOK_EDIT_LISTS[0]}" "$caller" "$lead"
+    return 0
+  fi
+  _hook_edit_lint_budget left
+  started=$SECONDS
+  # The hook waits for this subshell in the foreground, as it does for a single
+  # directory: a signal to the hook takes effect once lint has ended.
+  results=$(_hook_edit_lint_parallel "$caller" "$left" "$count")
+  _HOOK_EDIT_LINT_SPENT=$((_HOOK_EDIT_LINT_SPENT + SECONDS - started))
+  # One result per directory, in the order of the edit; none after a signal.
+  while [ "$i" -lt "$count" ] && IFS= read -r -d $'\036' result; do
+    case "$result" in
+      quiet) ;;
+      timeout) _hook_edit_lint_timed_out ;;
+      findings:*) _hook_edit_lint_warn "${result#findings:}" "$lead" ;;
+      # It had no turn, or its result could not be stored: lint it here, in
+      # what is left of the time.
+      *) _hook_edit_lint_dir "${_HOOK_EDIT_DIRS[i]}" "${_HOOK_EDIT_LISTS[i]}" "$caller" "$lead" ;;
+    esac
+    i=$((i + 1))
+  done <<<"$results"
+  return 0
+}
+
+# Lint the first $3 groups side by side as SLEY_CALLER $1, in $2 seconds in all
+# (`off` for no limit), and print for each what _hook_edit_lint_digest makes of
+# it, or `missing`, ended by the ASCII record separator. After a signal it
+# prints nothing. Sets a trap and owns its temporary directory, so call it in a
+# subshell; the hook itself may be gone when it ends.
+# shellcheck disable=SC2329 # Called from _hook_edit_lint_all.
+_hook_edit_lint_parallel() {
+  local caller="$1" left="$2" count="$3"
+  local i=0 oldest=0 jobs pid stopped='' store='' started=$SECONDS began
+  local status seconds given output='' digest
+  local -a pids=()
+  # A signal to the hook's process group reaches the runs as well; one that
+  # reached only this shell is passed on. Either way each run stops its linter.
+  trap 'stopped=1; for pid in ${pids[@]+"${pids[@]:oldest}"}; do kill -TERM "$pid" 2>/dev/null; done' TERM HUP INT
+  # More runs than processors would only make all of them slower, and a time
+  # limit would then stop each of them instead of the last ones.
+  jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null) || jobs=''
+  case "$jobs" in
+    [1-9]) [ "$jobs" -lt "$_HOOK_EDIT_LINT_JOBS" ] || jobs=$_HOOK_EDIT_LINT_JOBS ;;
+    *) jobs=$_HOOK_EDIT_LINT_JOBS ;;
+  esac
+  store=$(mktemp -d "${TMPDIR:-/tmp}/agentguard-lint.XXXXXX" 2>/dev/null) || store=''
+  # The runs change their directory.
+  case "$store" in
+    '' | /*) ;;
+    *) store="$PWD/$store" ;;
+  esac
+
+  while [ -n "$store" ] && [ "$i" -lt "$count" ]; do
+    # At the limit, wait for the oldest run: Bash 3.2 has no `wait -n`.
+    if [ $((i - oldest)) -ge "$jobs" ]; then
+      _hook_edit_lint_wait "${pids[oldest]}"
+      oldest=$((oldest + 1))
+    fi
+    given=$left
+    [ "$given" = off ] || given=$((given - (SECONDS - started)))
+    if [ -n "$stopped" ] || { [ "$given" != off ] && [ "$given" -le 0 ]; }; then break; fi
+    (
+      began=$SECONDS
+      status=0
+      _hook_edit_lint_run "${_HOOK_EDIT_DIRS[i]}" "${_HOOK_EDIT_LISTS[i]}" "$caller" "$given" \
+        >"$store/$i.out" || status=$?
+      # Last, so that a full disk leaves no result that looks complete.
+      printf '%s %s %s\n' "$status" "$((SECONDS - began))" "$given" >"$store/$i.status"
+    ) >/dev/null 2>&1 &
+    pids+=("$!")
+    # A signal between the test and the assignment did not see this run.
+    [ -z "$stopped" ] || kill -TERM "$!" 2>/dev/null
+    i=$((i + 1))
+  done
+  while [ "$oldest" -lt "${#pids[@]}" ]; do
+    _hook_edit_lint_wait "${pids[oldest]}"
+    oldest=$((oldest + 1))
+  done
+
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    digest=missing
+    if [ -n "$store" ] && [ -s "$store/$i.status" ] &&
+      read -r status seconds given <"$store/$i.status"; then
+      digest=$(_hook_edit_lint_digest "$status" "$(cat "$store/$i.out")" "$given" "$seconds")
+    fi
+    output+="${digest//$'\036'/}"$'\036'
+    i=$((i + 1))
+  done
+  [ -z "$store" ] || rm -rf -- "$store"
+  [ -n "$stopped" ] || printf '%s' "$output"
+}
+
+# Wait until background process $1 has ended and return its status. A signal
+# with a trap interrupts `wait` (status above 128) while the process still runs.
+# Never call it twice for one process: its id may then name another one.
+# shellcheck disable=SC2329 # Called from the lint functions.
+_hook_edit_lint_wait() {
+  local wait_status
+  while :; do
+    wait_status=0
+    wait "$1" || wait_status=$?
+    [ "$wait_status" -gt 128 ] && kill -0 "$1" 2>/dev/null || return "$wait_status"
+  done
+}
+
+# Lint one directory. $1 is the directory, $2 its newline-separated absolute
+# files, $3 the SLEY_CALLER, and $4 the warning's opening sentence.
+# shellcheck disable=SC2329 # Called from _hook_edit_lint_all.
+_hook_edit_lint_dir() {
+  local output status=0 left started digest
+  _hook_edit_lint_budget left
+  if [ "$left" = 0 ]; then
+    _hook_edit_lint_timed_out
+    return 0
+  fi
+  started=$SECONDS
+  output=$(_hook_edit_lint_run "$1" "$2" "$3" "$left") || status=$?
+  _HOOK_EDIT_LINT_SPENT=$((_HOOK_EDIT_LINT_SPENT + SECONDS - started))
+  digest=$(_hook_edit_lint_digest "$status" "$output" "$left" "$((SECONDS - started))")
+  case "$digest" in
+    timeout) _hook_edit_lint_timed_out ;;
+    findings:*) _hook_edit_lint_warn "${digest#findings:}" "${4:-}" ;;
+  esac
+}
+
+# Run Sley from directory $1 on the newline-separated files $2 as SLEY_CALLER
+# $3, for at most $4 seconds (`off` for no limit). Prints the linters' output
+# and returns their status. Changes the directory and sets a trap, so call it in
+# a subshell.
+#
+# Lint is guarded by _hook_timeout_prefix: TERM to the linter's whole process
+# group when the time runs out, so a linter can remove its lock and temp files,
+# then KILL 2 s later. The guard runs as a background job: GNU timeout sends
+# that KILL only while sley itself is alive, so a helper that survives sley's
+# exit, still holding the output, is killed by _hook_edit_lint_reap instead of
+# holding the hook.
+# shellcheck disable=SC2329 # Called from the lint functions.
+_hook_edit_lint_run() {
+  local dir="$1" files="$2" caller="$3" left="$4"
+  local forwarded='' guard_pid='' guard_status=0
+  local -a guard=()
+  cd "$dir" || return 2
+  if [ "$left" != off ]; then
+    _hook_timeout_prefix "$left" 2
+    guard=("${_HOOK_TIMEOUT_PREFIX[@]}")
+  fi
+  # A signal to the hook's process group reaches this subshell but not the
+  # linter, which the guard keeps in its own group: relay it to the guard
+  # as TERM, which stops the linter's group, keep waiting, and reap as
+  # after a timeout. Without the trap the signal would kill this reaper
+  # and leave a surviving helper holding the lint output. The trap is set
+  # before the guard starts, so no signal falls between the two.
+  trap 'forwarded=1; [ -z "$guard_pid" ] || kill -TERM "$guard_pid" 2>/dev/null' TERM HUP INT
+  SLEY_CALLER="$caller" NO_COLOR=1 ${guard[@]+"${guard[@]}"} sley hook lint --stdin <<<"$files" 2>&1 &
+  guard_pid=$!
+  [ -z "$forwarded" ] || kill -TERM "$guard_pid" 2>/dev/null
+  _hook_edit_lint_wait "$guard_pid" || guard_status=$?
+  # Without a guard the process is Sley itself, which leads no group.
+  [ "$left" != off ] || return "$guard_status"
+  case "$guard_status" in
+    124 | 137) _hook_edit_lint_reap "$guard_pid" ;;
+    *) [ -z "$forwarded" ] || _hook_edit_lint_reap "$guard_pid" ;;
+  esac
+  return "$guard_status"
+}
+
+# Print what one run means for the agent: `quiet`, `timeout`, or `findings:` and
+# the findings. $1 is its status, $2 its output, $3 the seconds it was given (or
+# `off`), and $4 the seconds it took.
 # Statuses follow autolint(1): a linter's own nonzero status other than 2 is
 # passed through and means findings (git config exits 128, php -l 255), so
 # report every status except the ones that mean lint did not run or finish:
 # 2 (could not run), 125 (internal failure), 127 (missing dependency), and
 # 129, 130, 143 (cancelled). The commit gate already reports those.
-#
-# Lint runs under the hook's lint budget (_hook_edit_lint_budget), guarded by
-# _hook_timeout_prefix: TERM to the linter's whole process group when the
-# budget runs out, so a linter can remove its lock and temp files, then KILL
-# 2 s later. Inside the command substitution the guard runs as a background
-# job: GNU timeout sends that KILL only while sley itself is alive, so a
-# helper that survives sley's exit, still holding this substitution's output,
-# is killed by _hook_edit_lint_reap instead of holding the hook. That costs
-# the guard's own process and exec; with the budget off, the subshell execs
-# sley directly as before.
-# shellcheck disable=SC2329 # Called through _hook_timed.
-_hook_edit_lint_dir() {
-  local dir="$1" files="$2" caller="$3" lead="${4:-Lint reported findings in edited files.}"
-  local output status left started
-  local -a guard=()
-  _hook_edit_lint_budget left
-  case "$left" in
-    off) ;;
-    0)
-      _hook_edit_lint_timed_out
+# shellcheck disable=SC2329 # Called from the lint functions.
+_hook_edit_lint_digest() {
+  local status="$1" output="$2" left="$3" seconds="$4" total
+  case "$status" in
+    0 | 2 | 125 | 127 | 129 | 130 | 143)
+      printf quiet
       return 0
       ;;
-    *)
-      _hook_timeout_prefix "$left" 2
-      guard=("${_HOOK_TIMEOUT_PREFIX[@]}")
-      ;;
-  esac
-  status=0
-  started=$SECONDS
-  output=$(
-    cd "$dir" || exit 2
-    if [ "${#guard[@]}" -eq 0 ]; then
-      SLEY_CALLER="$caller" NO_COLOR=1 exec sley hook lint --stdin <<<"$files" 2>&1
-    fi
-    # A signal to the hook's process group reaches this subshell but not the
-    # linter, which the guard keeps in its own group: relay it to the guard
-    # as TERM, which stops the linter's group, keep waiting, and reap as
-    # after a timeout. Without the trap the signal would kill this reaper
-    # and leave a surviving helper holding the lint output. The trap is set
-    # before the guard starts, so no signal falls between the two.
-    forwarded='' guard_pid=''
-    trap 'forwarded=1; [ -z "$guard_pid" ] || kill -TERM "$guard_pid" 2>/dev/null' TERM HUP INT
-    SLEY_CALLER="$caller" NO_COLOR=1 "${guard[@]}" sley hook lint --stdin <<<"$files" 2>&1 &
-    guard_pid=$!
-    [ -z "$forwarded" ] || kill -TERM "$guard_pid" 2>/dev/null
-    guard_status=0
-    while :; do
-      guard_status=0
-      wait "$guard_pid" || guard_status=$?
-      # A forwarded signal interrupts wait (status above 128) while the
-      # guard still runs; wait again until it has exited.
-      kill -0 "$guard_pid" 2>/dev/null || break
-    done
-    # Leading-paren patterns: Bash 3.2 (macOS /bin/bash) takes a bare
-    # pattern's `)` inside `$(...)` as the end of the substitution and
-    # rejects the whole file.
-    case "$guard_status" in
-      (124 | 137) _hook_edit_lint_reap "$guard_pid" ;;
-      (*) [ -z "$forwarded" ] || _hook_edit_lint_reap "$guard_pid" ;;
-    esac
-    exit "$guard_status"
-  ) || status=$?
-  _HOOK_EDIT_LINT_SPENT=$((_HOOK_EDIT_LINT_SPENT + SECONDS - started))
-  # The guard exits 124 on a timeout, and GNU timeout 137 when the grace's
-  # KILL was needed. Sley passes linter statuses through, so a linter's own
-  # 124 or 137 is told apart by the clock: a timeout used up the budget.
-  case "$status" in
+    # The guard exits 124 on a timeout, and GNU timeout 137 when the grace's
+    # KILL was needed. Sley passes linter statuses through, so a linter's own
+    # 124 or 137 is told apart by the clock: a timeout used up the budget.
     124 | 137)
-      if [ "$left" != off ] && [ $((SECONDS - started)) -ge $((left - 1)) ]; then
-        _hook_edit_lint_timed_out
+      if [ "$left" != off ] && [ "$seconds" -ge $((left - 1)) ]; then
+        printf timeout
         return 0
       fi
       ;;
   esac
-  case $status in
-    0 | 2 | 125 | 127 | 129 | 130 | 143) return 0 ;;
-  esac
   # Bound the context: a malformed generated file can produce many findings,
   # and the first lines already tell the agent what to fix. Say when lines
   # were cut so the agent knows the list is incomplete.
-  local total
   total=$(printf '%s\n' "$output" | wc -l | tr -d ' ')
   output=$(printf '%s\n' "$output" | sed -n '1,40p')
   [ "$total" -le 40 ] || output="$output
 ... $((total - 40)) more lines not shown; run checkrun lint on these files for the full report."
+  printf 'findings:%s' "$output"
+}
+
+# Give the agent findings $1 after the opening sentence $2 (default: edited
+# files).
+# shellcheck disable=SC2329 # Called from the lint functions.
+_hook_edit_lint_warn() {
+  local output="$1" lead="${2:-Lint reported findings in edited files.}"
   # Lint covers whole files, including spelling (typos), so findings can
   # predate this edit. Steer the agent toward what its edit introduced and
   # toward real errors, and away from renaming keys or identifiers a tool or
@@ -220,7 +355,7 @@ $output"
 # SECONDS has whole-second resolution, which a budget in seconds can afford.
 _HOOK_EDIT_LINT_SPENT=0
 _HOOK_EDIT_LINT_SECONDS=''
-# shellcheck disable=SC2329 # Called from _hook_edit_lint_dir, itself called through _hook_timed.
+# shellcheck disable=SC2329 # Called from the lint functions.
 _hook_edit_lint_budget() {
   # Prefixed locals: printf -v below writes the caller's variable by name.
   local _lint_budget="${AGENTGUARD_POST_EDIT_LINT_TIMEOUT:-20}" _lint_left
@@ -249,7 +384,7 @@ _hook_edit_lint_budget() {
 # id from naming a reused group: an id stays reserved while it has members.
 # Runs only after a timeout or a signal, so its sleeps cost nothing on the
 # normal path.
-# shellcheck disable=SC2329 # Called from _hook_edit_lint_dir, itself called through _hook_timed.
+# shellcheck disable=SC2329 # Called from the lint functions.
 _hook_edit_lint_reap() {
   local group="$1" tick=0
   case "${_HOOK_TIMEOUT_BACKEND:-}" in
@@ -268,7 +403,7 @@ _hook_edit_lint_reap() {
 # `lint` entry in the record's `timeouts`, and the time charged to a
 # `lint_timeout` phase instead of `lint`.
 _HOOK_EDIT_LINT_TIMED_OUT=''
-# shellcheck disable=SC2329 # Called from _hook_edit_lint_dir, itself called through _hook_timed.
+# shellcheck disable=SC2329 # Called from the lint functions.
 _hook_edit_lint_timed_out() {
   _hook_phase_rename lint_timeout
   [ -z "$_HOOK_EDIT_LINT_TIMED_OUT" ] || return 0

@@ -27,18 +27,27 @@ if [ "$1 $2" != "hook lint" ]; then
   exit 0
 fi
 files=$(cat)
+[ -z "${STUB_BODY:-}" ] || eval "$STUB_BODY"
 printf 'lint:%s:%s:%s\n' "${SLEY_CALLER:-}" "$PWD" "$(printf '%s' "$files" | tr '\n' ',')" >>"$SLEY_HOOK_LOG"
 status=0
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   if grep -q BAD "$file"; then
-    printf '%s:1:1: stub finding\n' "$file"
+    for ((line = 1; line <= ${STUB_LINES:-1}; line++)); do
+      printf '%s:%s:1: stub finding\n' "$file" "$line"
+    done
     status=1
   fi
 done <<<"$files"
 exit "$status"
 MOCK
 chmod +x "$_shell_edit_bin/sley"
+# The hook lints at most as many directories at a time as there are processors.
+cat >"$_shell_edit_bin/nproc" <<'MOCK'
+#!/usr/bin/env bash
+echo "${STUB_NPROC:-8}"
+MOCK
+chmod +x "$_shell_edit_bin/nproc"
 
 # A fresh fixture tree for each case: proj/{a.py,b.py,c.py,d.py,notes.txt},
 # proj/sub/e.py, and proj/other/f.py, each holding a lint finding.
@@ -214,8 +223,171 @@ open('e.py', 'w').write('x')
 open('../other/f.py', 'w').write('x')
 PY"
 _assert_eq "cd DIR && python: each directory linted from itself" \
-  "lint:claude:$P/sub:$P/sub/e.py
-lint:claude:$P/other:$P/other/f.py" "$SLEY_LOG"
+  "lint:claude:$P/other:$P/other/f.py
+lint:claude:$P/sub:$P/sub/e.py" "$(sort <<<"$SLEY_LOG")"
+
+# --- several directories: side by side, and as good as one after the other ---
+
+# How many lint runs overlap: each one waits until it saw the wanted number,
+# 10 s at most.
+_shell_edit_meet="$TEST_TMPDIR/meet"
+_shell_edit_dirs() {
+  local n
+  _shell_edit_fixture
+  rm -rf "$_shell_edit_meet"
+  mkdir -p "$_shell_edit_meet"
+  _dir_files=''
+  for ((n = 1; n <= $1; n++)); do
+    mkdir -p "$P/dir$n"
+    printf 'BAD\n' >"$P/dir$n/x.txt"
+    _dir_files+=" dir$n/x.txt"
+  done
+}
+# shellcheck disable=SC2016 # the stub expands these.
+_shell_edit_overlap='
+: >"$MEET/now.$$"
+end=$((SECONDS + 10))
+while [ "$(ls "$MEET" | grep -c "^now")" -lt "$MEET_WANT" ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.05; done
+ls "$MEET" | grep -c "^now" >>"$MEET/peak"
+sleep 0.2
+rm "$MEET/now.$$"'
+_shell_edit_dirs 6
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude \
+  STUB_BODY="$_shell_edit_overlap" MEET="$_shell_edit_meet" MEET_WANT=4
+_assert_eq "six directories: four at a time" 4 "$(sort -n "$_shell_edit_meet/peak" | tail -1)"
+_assert_eq "six directories: findings in the order of the edit" "dir1 dir2 dir3 dir4 dir5 dir6" \
+  "$(grep -o 'dir[0-9]/x.txt:1:1: stub' <<<"$HOOK_CONTEXT" | cut -d/ -f1 | tr '\n' ' ' | sed 's/ $//')"
+_assert_eq "six directories: no temporary files left" "" "$(ls -d "$TEST_TMPDIR"/agentguard-lint.* 2>/dev/null)"
+
+_shell_edit_dirs 3
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude \
+  STUB_BODY="$_shell_edit_overlap" MEET="$_shell_edit_meet" MEET_WANT=1 STUB_NPROC=1
+_assert_eq "one processor: one at a time" 1 "$(sort -n "$_shell_edit_meet/peak" | tail -1)"
+_assert_eq "one processor: all linted" 3 "$(grep -o 'dir[0-9]/x.txt:1:1: stub' <<<"$HOOK_CONTEXT" | wc -l | tr -d ' ')"
+
+# One directory whose linter cannot run hides nothing in the others.
+_shell_edit_dirs 3
+# shellcheck disable=SC2016 # the stub expands it.
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude STUB_BODY='[ "${PWD##*/}" != dir1 ] || exit 2'
+_assert_not_contains "one broken directory: itself quiet" "dir1/x.txt" "$HOOK_CONTEXT"
+_assert_contains "one broken directory: second still reported" "$P/dir2/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+_assert_contains "one broken directory: third still reported" "$P/dir3/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+
+# Neither does one that takes too long, and the agent hears about it.
+_shell_edit_dirs 3
+# shellcheck disable=SC2016 # the stub expands it.
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude AGENTGUARD_POST_EDIT_LINT_TIMEOUT=3 \
+  STUB_BODY='[ "${PWD##*/}" != dir2 ] || exec sleep 30'
+_assert_contains "one slow directory: first still reported" "$P/dir1/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+_assert_contains "one slow directory: third still reported" "$P/dir3/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+_assert_contains "one slow directory: says that lint stopped" "Lint stopped after 3 s" "$HOOK_CONTEXT"
+
+# Runs whose turn never came are told apart from clean ones.
+_shell_edit_dirs 6
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude AGENTGUARD_POST_EDIT_LINT_TIMEOUT=2 \
+  STUB_BODY='exec sleep 30'
+_assert_eq "all directories slow: one note" 1 "$(grep -o 'Lint stopped after 2 s' <<<"$HOOK_CONTEXT" | wc -l | tr -d ' ')"
+_assert_eq "all directories slow: exits 0" 0 "$HOOK_EXIT"
+
+# Every directory has room for 40 lines of its own.
+_shell_edit_dirs 2
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude STUB_LINES=45
+_assert_contains "many findings: first directory" "$P/dir1/x.txt:40:1: stub finding" "$HOOK_CONTEXT"
+_assert_contains "many findings: second directory" "$P/dir2/x.txt:40:1: stub finding" "$HOOK_CONTEXT"
+_assert_eq "many findings: each cut at 40 lines" 2 "$(grep -o '5 more lines not shown' <<<"$HOOK_CONTEXT" | wc -l | tr -d ' ')"
+
+# Without a time limit, and without a place for the results.
+_shell_edit_dirs 2
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude AGENTGUARD_POST_EDIT_LINT_TIMEOUT=0
+_assert_contains "no time limit: first directory" "$P/dir1/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+_assert_contains "no time limit: second directory" "$P/dir2/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+_shell_edit_dirs 2
+_no_mktemp="$TEST_TMPDIR/no-mktemp"
+mkdir -p "$_no_mktemp"
+cat >"$_no_mktemp/mktemp" <<MOCK
+#!/usr/bin/env bash
+case "\$*" in *agentguard-lint*) exit 1 ;; esac
+exec "$(command -v mktemp)" "\$@"
+MOCK
+chmod +x "$_no_mktemp/mktemp"
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude PATH="$_no_mktemp:$_shell_edit_bin:$PATH"
+_assert_eq "no temporary directory: one after the other" \
+  "lint:claude:$P/dir1:$P/dir1/x.txt
+lint:claude:$P/dir2:$P/dir2/x.txt" "$SLEY_LOG"
+_assert_contains "no temporary directory: still reported" "$P/dir2/x.txt:1:1: stub finding" "$HOOK_CONTEXT"
+
+# The runs change their directory, so a relative one must still be found.
+_shell_edit_dirs 3
+mkdir "$P/relative-tmp"
+_shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude TMPDIR=relative-tmp
+_assert_eq "relative temporary directory: all reported" 3 \
+  "$(grep -o 'dir[0-9]/x.txt:1:1: stub' <<<"$HOOK_CONTEXT" | wc -l | tr -d ' ')"
+_assert_eq "relative temporary directory: nothing left" "" "$(ls -d "$P"/relative-tmp/agentguard-lint.* 2>/dev/null)"
+
+# Results that cannot be stored, as on a full disk: lint those again.
+if [ "$(id -u)" = 0 ]; then
+  echo "  SKIP: results cannot be stored (root may write anywhere)"
+else
+  _shell_edit_dirs 3
+  cat >"$_no_mktemp/mktemp" <<MOCK
+#!/usr/bin/env bash
+out=\$("$(command -v mktemp)" "\$@") || exit 1
+case "\$*" in *agentguard-lint*) chmod 500 "\$out" ;; esac
+printf '%s\\n' "\$out"
+MOCK
+  _shell_edit_run "sed -i 's/x/y/'$_dir_files" '' claude PATH="$_no_mktemp:$_shell_edit_bin:$PATH"
+  _assert_eq "results cannot be stored: all reported" 3 \
+    "$(grep -o 'dir[0-9]/x.txt:1:1: stub' <<<"$HOOK_CONTEXT" | wc -l | tr -d ' ')"
+fi
+
+# A signal to the hook's process group stops every run, helpers included, and
+# one to the hook alone leaves no temporary files either.
+_signal_wait() {
+  local end=$((SECONDS + 15))
+  while ! eval "$1"; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.05
+  done
+}
+# Bash's kill succeeds when it reaches any of the processes.
+_signal_none_alive() {
+  # shellcheck disable=SC2046 # one word for each process.
+  ! kill -0 $(cat "$_shell_edit_meet"/pid.*) 2>/dev/null
+}
+# shellcheck disable=SC2016 # the stub expands it.
+_signal_body='sleep "$SIGNAL_SLEEP" & echo $$ $! >"$MEET/pid.${PWD##*/}"; wait'
+# $1 is the case, $2 where the signal goes (group or hook), $3 the time limit.
+_signal_case() {
+  local payload group target
+  _shell_edit_dirs 3
+  payload=$(jq -nc --arg cmd "sed -i 's/x/y/'$_dir_files" \
+    '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$cmd},tool_response:{stdout:"",stderr:"",interrupted:false}}')
+  printf '%s' "$payload" >"$_shell_edit_meet/payload"
+  set -m
+  (
+    cd "$P" && exec env AGENTGUARD_SESSION_ID="$TEST_SID" TMPDIR="$TEST_TMPDIR" AGENTGUARD_NAME=claude CODEX_THREAD_ID= \
+      PATH="$_shell_edit_bin:$PATH" SLEY_HOOK_LOG="$_shell_edit_log" MEET="$_shell_edit_meet" \
+      STUB_BODY="$_signal_body" SIGNAL_SLEEP=60 AGENTGUARD_POST_EDIT_LINT_TIMEOUT="$3" \
+      "$BIN_DIR/agent-hook-post-bash" <"$_shell_edit_meet/payload" >/dev/null 2>&1
+  ) &
+  group=$!
+  set +m
+  # shellcheck disable=SC2016 # evaluated by _signal_wait.
+  _signal_wait '[ -s "$_shell_edit_meet/pid.dir1" ] && [ -s "$_shell_edit_meet/pid.dir2" ] && [ -s "$_shell_edit_meet/pid.dir3" ]'
+  _assert_eq "$1: three runs were busy" 0 "$?"
+  target=$group
+  [ "$2" = hook ] || target=-$group
+  kill -TERM -- "$target"
+  _signal_wait _signal_none_alive
+  _assert_eq "$1: all runs and their helpers are gone" 0 "$?"
+  wait "$group" 2>/dev/null
+  # shellcheck disable=SC2016 # evaluated by _signal_wait.
+  _signal_wait '! ls -d "$TEST_TMPDIR"/agentguard-lint.* >/dev/null 2>&1'
+  _assert_eq "$1: no temporary files left" 0 "$?"
+}
+_signal_case "signal to the group" group 20
+# The runs are not told and end at their time limit.
+_signal_case "signal to the hook alone" hook 3
 
 _shell_edit_fixture
 _shell_edit_run "sed -i 's/x/y/' $P/other/f.py"

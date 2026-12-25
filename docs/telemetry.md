@@ -241,9 +241,9 @@ timing to see them.
 | `input` | all that read a payload | Reading the hook payload from stdin and keying session state from it. A host that holds the pipe open shows up here. |
 | `policy` | all | The hook's own logic outside every narrower phase. |
 | `classify` | pre-bash | Loading the command classifier and splitting the command into fragments, for commands that need the full classifier. |
-| `format`, `lint` | post-edit | Formatting and linting the edited files, summed over directories. |
-| `lint` | post-bash | Linting files a shell command rewrote in place (`sed -i`, `perl -i`, a Python write), summed over directories. Finding those files is in `policy`. |
-| `lint_timeout` | post-edit, post-bash | A lint run stopped at its time budget, in place of `lint` for that run; `timeouts` then lists `lint`. |
+| `format`, `lint` | post-edit | Formatting the edited files, summed over directories, and linting them, up to four directories at the same time. |
+| `lint` | post-bash | Linting files a shell command rewrote in place (`sed -i`, `perl -i`, a Python write), up to four directories at the same time. Finding those files is in `policy`. |
+| `lint_timeout` | post-edit, post-bash | Lint in which a run was stopped at the time budget, in place of `lint`; `timeouts` then lists `lint`. |
 | `hm` | hooks that call Hive Memory | The whole Hive Memory exchange: the timeout-guarded `hm hook` call and applying its response. Its status is `hm_exit`. |
 | `ext:<file>` | hooks with extensions | Each sourced extension, keyed by its file name (`ext:agent-hook-pre-bash-work`). Characters outside `[A-Za-z0-9._:-]` become `_`. An extension may add its own `ext:`-prefixed keys with `_hook_timed` (lib/agentguard/README.md); their time is not counted again under the extension's key. |
 | `finish` | hooks that reach their normal finish | Writing the response, and the exit trap's work before the record is taken. A hook that exits early leaves that time in the phase that was open. |
