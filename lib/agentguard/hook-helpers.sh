@@ -2523,13 +2523,15 @@ _hook_payload_has_agent_id() {
 
 # Whether this hook runs for a subagent under its parent's session key, so that
 # state in _HOOK_STATE_DIR is the parent's. A Grok child has a key of its own.
-# Muse names no agent_id: its hooks run under the root's MUSE_SESSION_ID while
-# the payload names the child's session.
+# Muse names no agent_id: its hooks run under the root's key while the payload
+# names the child's session, which that child's start recorded there. Another
+# session id alone proves nothing, since /clear gives the root a new one.
 _hook_shares_parent_state() {
   [ -z "$_HOOK_PARENT_SESSION_KEY" ] || return 1
   _hook_payload_has_agent_id && return 0
-  [ "${AGENTGUARD_NAME:-}" = muse ] && [ "$_HOOK_SESSION_KEY" = "${MUSE_SESSION_ID:-}" ] &&
-    [ -n "$_HOOK_INPUT_SESSION" ] && [ "$_HOOK_INPUT_SESSION" != "$_HOOK_SESSION_KEY" ]
+  [ "${AGENTGUARD_NAME:-}" = muse ] && [ "$_HOOK_INPUT_SESSION" != "$_HOOK_SESSION_KEY" ] &&
+    _hook_session_key_safe "$_HOOK_INPUT_SESSION" &&
+    [ -e "$_HOOK_STATE_DIR/muse-child/child.$_HOOK_INPUT_SESSION" ]
 }
 
 # --- Edit-churn bypass: hook predicate plus agent-shell resolver ---
@@ -2554,9 +2556,10 @@ _hook_edit_churn_bypassed() {
   # hooks ask on every edit, and a `$(...)` would fork each time.
   [ -f "$_HOOK_STATE_DIR/edit-churn-bypass" ] && return 0
   # A bypass covers a session with its subagents. Grok's have state of their
-  # own, which their shell cannot name, so the marker is in the parent's.
+  # own, which their shell cannot name, so the marker is in the parent's. Only
+  # their hooks pay for this lookup, whose root can differ from their own.
   [ -n "$_HOOK_PARENT_SESSION_KEY" ] &&
-    [ -f "$_HOOK_STATE_ROOT/$_HOOK_PARENT_SESSION_KEY/edit-churn-bypass" ]
+    [ -f "$(_hook_team_parent_state_dir "$_HOOK_PARENT_SESSION_KEY")/edit-churn-bypass" ]
 }
 
 # Remove this session's bypass marker from every root tier. Called from
@@ -2687,21 +2690,31 @@ _hook_resolve_codex_shell_key() {
   fi
 }
 
-# Why this shell's Codex session cannot be named, in _HOOK_SHELL_UNKNOWN. Fails
-# when it can, or when this is not a Codex shell. Without CODEX_SESSION_ID, a
-# thread without state may be a subagent. What a caller wrote for it would reach
-# no hook, and the other ids here name other agents.
-_hook_agent_shell_codex_unknown() {
+# Whether nobody can tell if this shell belongs to a Codex subagent or to an
+# agent that was started from it. Says so in _HOOK_SHELL_UNKNOWN.
+_hook_agent_shell_undecided() {
   local session="${CODEX_SESSION_ID:-}" thread="${CODEX_THREAD_ID:-}" owner=0
   _HOOK_SHELL_UNKNOWN=''
+  [ -n "$session" ] && [ "$session" != "$thread" ] || return 1
   _hook_agent_shell_is_codex || owner=$?
-  if [ "$owner" = 2 ] && [ -n "$session" ] && [ "$session" != "$thread" ]; then
-    _HOOK_SHELL_UNKNOWN="cannot tell whether this shell belongs to Codex subagent $thread or to an agent started from it"
-    return 0
-  fi
-  [ "$owner" = 0 ] && [ -z "$session" ] && _hook_session_key_safe "$thread" || return 1
-  ! _hook_session_has_state "$thread" || return 1
-  _HOOK_SHELL_UNKNOWN="this shell sees no session state for Codex thread $thread; it may be a subagent, and this Codex release does not name the parent session"
+  [ "$owner" = 2 ] || return 1
+  _HOOK_SHELL_UNKNOWN="cannot tell whether this shell belongs to Codex subagent $thread or to an agent started from it"
+}
+
+# Whether nothing may be written for this shell's session, with the reason in
+# _HOOK_SHELL_UNKNOWN: it is undecided, or it is a Codex shell without
+# CODEX_SESSION_ID whose thread has no state and so may be a subagent. No hook
+# would read what a caller wrote for that thread, and the other ids here name
+# other agents.
+_hook_agent_shell_codex_unknown() {
+  local thread="${CODEX_THREAD_ID:-}"
+  _hook_agent_shell_undecided && return 0
+  [ -z "${CODEX_SESSION_ID:-}" ] && _hook_session_key_safe "$thread" || return 1
+  case "${AGENTGUARD_NAME:-}" in
+    '' | codex) [ -z "${AGENTGUARD_SESSION_ID:-}" ] || return 1 ;;
+  esac
+  _hook_agent_shell_is_codex && ! _hook_session_has_state "$thread" || return 1
+  _HOOK_SHELL_UNKNOWN="this shell sees no session state for Codex thread $thread; it may be a subagent, and this Codex release does not name the parent session (in the main agent, try again after its first edit)"
 }
 
 # Candidate hook session keys visible from an agent tool shell, best first:

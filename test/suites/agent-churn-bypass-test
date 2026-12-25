@@ -747,6 +747,10 @@ _on_marks "older codex in newer codex" other CODEX_SESSION_ID="$_codex_root" COD
 _CHAIN=(codex claude)
 _on_marks "older codex, unknown thread" none CODEX_THREAD_ID="$_codex_child" CLAUDE_CODE_SESSION_ID="$_other"
 _assert_contains "older codex, unknown thread: says why" "it may be a subagent" "$CLI_STDERR"
+_assert_contains "older codex, unknown thread: says what the main agent can do" \
+  "try again after its first edit" "$CLI_STDERR"
+_on_marks "older codex, an id that the caller gave" other CODEX_THREAD_ID="$_codex_child" \
+  AGENTGUARD_SESSION_ID="$_other"
 _on_marks "older codex, main agent" codex CODEX_THREAD_ID="$_codex_root" CLAUDE_CODE_SESSION_ID="$_other"
 _CHAIN=()
 
@@ -774,6 +778,10 @@ _compact_case() {
   [ -z "$ids" ] || env=("$ids=$root")
   edit=$(_agent_payload "$root" PreToolUse)
   _fill_churn "$agent" "$edit" ${env[@]+"${env[@]}"}
+  if [ -n "$child" ]; then
+    _run_agent_hook "$agent" "$BIN_DIR/agent-hook-telemetry" "$(_agent_payload "$child" SubagentStart \
+      "$(jq -cn --arg id "$child" '{child_session_id: $id}')")" ${env[@]+"${env[@]}"}
+  fi
   _run_agent_hook "$agent" "$COMPACT_HOOK" \
     "$(_agent_payload "${child:-$root}" PreCompact "$fields")" ${env[@]+"${env[@]}"}
   _assert_exit "$name: the compact hook exits 0" 0 "$HOOK_EXIT"
@@ -788,6 +796,23 @@ _compact_case "claude compaction" claude "" '{"agent_id": "a1"}' ""
 _compact_case "codex compaction" codex "" '{"agent_id": "a1"}' ""
 _compact_case "opencode compaction" opencode AGENTGUARD_SESSION_ID '{"agent_id": "a1"}' ""
 _compact_case "muse compaction" muse MUSE_SESSION_ID '{}' "muse-child-$$"
+
+# The key may be written with an escape.
+_escaped_root="compact-escaped-$$"
+_escaped_edit=$(_agent_payload "$_escaped_root" PreToolUse)
+_fill_churn claude "$_escaped_edit"
+_run_agent_hook claude "$COMPACT_HOOK" \
+  '{"session_id":"'"$_escaped_root"'","hook_event_name":"PreCompact","agent\u005fid":"a1"}'
+_run_agent_hook claude "$PRE_EDIT" "$_escaped_edit"
+_assert_eq "escaped agent_id: the parent's counts stay" "2" "$HOOK_EXIT"
+
+# Muse's main agent has another session id after /clear, and is no child.
+_muse_root="muse-clear-$$"
+_muse_edit=$(_agent_payload "$_muse_root" PreToolUse)
+_fill_churn muse "$_muse_edit" MUSE_SESSION_ID="$_muse_root"
+_run_agent_hook muse "$COMPACT_HOOK" "$(_agent_payload "muse-new-$$" PreCompact)" MUSE_SESSION_ID="$_muse_root"
+_run_agent_hook muse "$PRE_EDIT" "$_muse_edit" MUSE_SESSION_ID="$_muse_root"
+_assert_eq "muse after /clear: the main agent's compaction clears its counts" "0" "$HOOK_EXIT"
 
 # The same for a session start that names a subagent. It keeps the bypass too.
 _start_root="start-claude-$$"
@@ -806,8 +831,17 @@ _run_agent_hook claude "$PRE_EDIT" "$_start_edit"
 _assert_eq "session start: clears the session's own counts" "0" "$HOOK_EXIT"
 
 # A Grok child has counts of its own, and its compaction clears those.
-_run_agent_hook grok "$COMPACT_HOOK" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
-_run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
-_assert_eq "grok compaction: a child clears its own counts" "0" "$HOOK_EXIT"
+# So does its start. Neither depends on whether the payload has an agentId.
+_grok_named=$(jq -c '. + {agentId: "a1"}' <<<"$_grok_edit")
+for _hook in "$COMPACT_HOOK" "$MOCK_SS_DIR/bin/agent-hook-session-start"; do
+  for _payload in "$_grok_edit" "$_grok_named"; do
+    _fill_churn grok "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+    _run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+    _assert_eq "grok ${_hook##*/}: a child's counts are full" "2" "$HOOK_EXIT"
+    _run_agent_hook grok "$_hook" "$_payload" GROK_SESSION_ID="$_grok_root"
+    _run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+    _assert_eq "grok ${_hook##*/}: a child clears its own counts" "0" "$HOOK_EXIT"
+  done
+done
 
 _test_summary
