@@ -212,53 +212,72 @@ _telemetry_current_keys() {
   _hook_agent_shell_session_keys
 }
 
-# Directory of the most recently active session among rows $1 (newest first)
-# that belongs to one of the candidate keys on stdin: either its directory key
-# is a candidate, or its newest record carries one as `state_key` or
-# `launcher_key` (Muse and Grok records file under a durable id a tool shell
-# may not see, and a Codex subagent's shell sees its own thread id while its
-# records file under the root session).
+# Store the stamp of the newest record in session directory $2, last changed at
+# epoch second $3, in the variable named by $1, and its path in _NEWEST_RECORD.
+# A busy session holds a hundred thousand records, and sorting all their names
+# takes a second or more. The newest one was stamped shortly before the directory
+# changed, so look at the names from around that time first; the minute covers a
+# server clock that trails the writer's. Only a directory without any reads all.
+_telemetry_newest_record() {
+  # Names are ASCII with fixed-width stamps, and this order is much faster.
+  local LC_ALL=C
+  local _dir="$2" _early="${3:0:8}" _late=$(($3 + 60)) _record
+  local -a _near=()
+  _late="${_late:0:8}"
+  for _record in "$_late" "$_early" ''; do
+    _near=("$_dir/$_record"*.json)
+    [ ! -e "${_near[0]}" ] || break
+  done
+  [ -e "${_near[0]}" ] || return 1
+  _NEWEST_RECORD="${_near[${#_near[@]} - 1]}"
+  _record="${_NEWEST_RECORD##*/}"
+  printf -v "$1" '%s' "${_record%%-*}"
+}
+
+# Directory of the most recently active session that belongs to one of the
+# candidate keys on stdin: either its directory key is a candidate, or its
+# newest record carries one as `state_key` or `launcher_key` (Muse and Grok
+# records file under a durable id a tool shell may not see, and an older Codex's
+# subagent sees its own thread id while its records file under the root session).
 # Picking the most recently active match, rather than the first candidate
 # with any match, keeps a stale directory left by a recycled pid from winning
 # over the live session, and makes a nested agent resolve to itself: the
 # inner agent's hook recorded the very tool call running this command.
+#
+# Directories come newest mtime first, and the walk stops once no remaining one
+# can hold a newer record than the best match, as in _telemetry_recent_rows. A
+# live session is among the first, so months of sessions cost nothing.
 _telemetry_current_match() {
-  local rows="$1" key dir candidates=$'\n' state_dirs=$'\n'
-  local -a newest=() patterns=() records
+  local key root dir mtime last='' best='' best_dir='' candidates=$'\n'
+  local -a patterns=() dirs=()
   while IFS= read -r key; do
     [ -n "$key" ] || continue
     candidates="$candidates$key"$'\n'
     patterns+=(-e "\"state_key\":\"$key\"" -e "\"launcher_key\":\"$key\"")
   done
   [ "${#patterns[@]}" -gt 0 ] || return 1
-  while IFS=$'\t' read -r _ _ _ dir; do
-    [ -n "$dir" ] || continue
-    records=("$dir"/*.json)
-    [ -e "${records[0]}" ] && newest+=("${records[${#records[@]} - 1]}")
-  done <<<"$rows"
-  # One fixed-string scan over each session's newest record, instead of a jq
-  # parse per session, keeps `current` cheap with months of sessions; paths
-  # stream through xargs because months of sessions can exceed the platform's
-  # argument-length limit. Keys
-  # are written as plain JSON strings (telemetry keys are [[:alnum:]._:-]).
-  if [ "${#newest[@]}" -gt 0 ]; then
-    while IFS= read -r dir; do
-      state_dirs="$state_dirs${dir%/*}"$'\n'
-    done < <(printf '%s\0' "${newest[@]}" | xargs -0 grep -l -F "${patterns[@]}" -- 2>/dev/null)
-  fi
-  while IFS=$'\t' read -r _ _ key dir; do
-    case "$candidates" in *$'\n'"$key"$'\n'*)
-      printf '%s\n' "$dir"
-      return 0
-      ;;
+  while IFS= read -r root; do
+    [ -d "$root/sessions" ] || continue
+    for dir in "$root"/sessions/*/*/; do
+      [ -d "$dir" ] && dirs+=("${dir%/}")
+    done
+  done < <(_agentguard_telemetry_roots)
+  [ "${#dirs[@]}" -gt 0 ] || return 1
+  while IFS=$'\t' read -r mtime dir; do
+    case "$mtime" in '' | *[!0-9]*) continue ;; esac
+    [ -z "$best" ] || [ $(((mtime + 60) * 1000000)) -gt "$best" ] || break
+    _telemetry_newest_record last "$dir" "$mtime" || continue
+    [[ "$last" > "$best" ]] || continue
+    # Keys are written as plain JSON strings (telemetry keys are [[:alnum:]._:-]).
+    case "$candidates" in
+      *$'\n'"${dir##*/}"$'\n'*) ;;
+      *) grep -q -F "${patterns[@]}" -- "$_NEWEST_RECORD" 2>/dev/null || continue ;;
     esac
-    case "$state_dirs" in *$'\n'"$dir"$'\n'*)
-      printf '%s\n' "$dir"
-      return 0
-      ;;
-    esac
-  done <<<"$rows"
-  return 1
+    best="$last"
+    best_dir="$dir"
+  done < <(printf '%s\0' "${dirs[@]}" | _agentguard_telemetry_stat mtime 2>/dev/null | sort -t $'\t' -k1,1nr)
+  [ -n "$best_dir" ] || return 1
+  printf '%s\n' "$best_dir"
 }
 
 # Resolve a SESSION argument to exactly one record directory.
@@ -267,6 +286,10 @@ _telemetry_resolve() {
   if [ -d "$want" ] && [[ "$want" == */* ]]; then
     printf '%s\n' "${want%/}"
     return 0
+  fi
+  if [ "$want" = current ]; then
+    _telemetry_current_match < <(_telemetry_current_keys) && return 0
+    _telemetry_die "no telemetry for the current agent session (no runtime session id in the environment, a subagent of a runtime that does not name its parent session, or no records yet)"
   fi
   if [ "$want" = latest ]; then
     rows=$(_telemetry_recent_sorted 1)
@@ -278,10 +301,6 @@ _telemetry_resolve() {
     latest)
       printf '%s\n' "$rows" | cut -f4
       return 0
-      ;;
-    current)
-      _telemetry_current_match "$rows" < <(_telemetry_current_keys) && return 0
-      _telemetry_die "no telemetry for the current agent session (no runtime session id in the environment, a subagent of a runtime that does not name its parent session, or no records yet)"
       ;;
   esac
   # Exact AGENT/KEY, then exact KEY, then unique KEY prefix.
