@@ -85,6 +85,10 @@ _HOOK_EMITTED=''
 _HOOK_FAIL_CLOSED=''
 _HOOK_STDERR_FILE=''
 _HOOK_STDERR_FD=''
+# Set when the host's stderr is gone, so that no reason can reach it.
+_HOOK_STDERR_LOST=''
+# The first captured line that says a step of this guard could not start.
+_HOOK_FAILED_START=''
 # Set once a text is known to reach the host's stderr: when the captured lines
 # are replayed, or, without a capture, when _hook_block writes one.
 _HOOK_REASON_SEEN=''
@@ -183,6 +187,42 @@ _hook_stderr_line_is_internal_error() {
   return 1
 }
 
+# Whether captured line $1 says that Bash could not set up a step: start a
+# process, open a pipe, or create the file of a here-document. What needed the
+# step then ends or is skipped, and its caller takes that for "nothing found".
+# An extension's script counts as well: a rule that did not run is no
+# permission. Bash writes these lines as `<file>: <message>`, some with `line
+# <n>: ` between. The file has to look like one, so that a line which only
+# quotes such a message does not count: a path, a name with .sh or .bash, or
+# one of these words. `_` is what `bash -c TEXT _` is called, and `environment`
+# an exported function.
+_hook_stderr_line_is_failed_start() {
+  # An extension's readonly names must not collide with these.
+  local _hook_start_file="${1:0:1024}" _hook_start_message
+  _hook_start_file="${_hook_start_file%%: *}"
+  case "$_hook_start_file" in
+    /* | bash | sh | _ | environment | agent-hook-*) ;;
+    *[[:space:]]*) return 1 ;;
+    */* | *.sh | *.bash) ;;
+    *) return 1 ;;
+  esac
+  # By length: a search for `: ` takes minutes in a long line without one.
+  _hook_start_message="${1:${#_hook_start_file}+2:512}"
+  case "$_hook_start_message" in
+    "line "[0-9]*": "*) _hook_start_message="${_hook_start_message#*: }" ;;
+  esac
+  case "$_hook_start_message" in
+    # Bash tries again, and says so in another line when it gives up.
+    "fork: retry: "*) return 1 ;;
+    "fork: "* | "pipe error: "* | "start_pipeline: "* | \
+      "cannot make pipe for "* | "cannot make child for "* | \
+      "command_substitute: cannot duplicate pipe"* | "cannot duplicate named pipe "* | \
+      "cannot open named pipe "* | "redirection error: cannot duplicate fd"* | \
+      "cannot create temp file for here-document"*) return 0 ;;
+  esac
+  return 1
+}
+
 # Route this guard hook's stderr through a private file so _hook_exit can see
 # Bash runtime errors raised inside command substitutions. Those subshells
 # exit nonzero, their callers read that as "no match", and the guard would
@@ -252,13 +292,31 @@ _hook_release_stderr() {
   local count=0 error_line='' error_at=0
   [ -n "$file" ] || return 1
   _HOOK_STDERR_FILE=''
-  exec 2>&"$_HOOK_STDERR_FD" {_HOOK_STDERR_FD}>&-
+  # Bash closes descriptors that are not its own when it cannot open a pipe. Then
+  # stderr is still the capture, and the lines replayed below would be read again
+  # for ever.
+  if exec 2>&"$_HOOK_STDERR_FD"; then
+    exec {_HOOK_STDERR_FD}>&-
+  else
+    _HOOK_STDERR_LOST=1
+    exec 2>/dev/null || exec 2>&-
+  fi
   _HOOK_STDERR_FD=''
   if [ -f "$file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       printf '%s\n' "$line" >&2
       [[ "${line#BLOCKED:}" != *[![:space:]]* ]] || _HOOK_REASON_SEEN=1
       count=$((count + 1))
+      # The words come first because an extension can print a hundred thousand lines.
+      case "$line" in
+        *": fork: "* | *": pipe error: "* | *": start_pipeline: "* | *": command_substitute: "* | \
+          *": cannot make "* | *": cannot duplicate "* | *": cannot open named pipe "* | \
+          *": redirection error: "* | *": cannot create temp file "*)
+          if [ -z "$_HOOK_FAILED_START" ] && _hook_stderr_line_is_failed_start "$line"; then
+            _HOOK_FAILED_START="${line:0:1024}"
+          fi
+          ;;
+      esac
       if _hook_stderr_line_is_internal_error "$line"; then
         found=0
         if [ -z "$error_line" ]; then
@@ -277,7 +335,8 @@ _hook_release_stderr() {
     [ -z "$tail2" ] || _HOOK_STDERR_TAIL+="${_HOOK_STDERR_TAIL:+$'\n'}$tail2"
     [ -z "$tail3" ] || _HOOK_STDERR_TAIL+="${_HOOK_STDERR_TAIL:+$'\n'}$tail3"
   fi
-  rm -f -- "$file" 2>/dev/null
+  # After a failed start _hook_exit does it, because this needs a process too.
+  [ -n "$_HOOK_FAILED_START" ] || rm -f -- "$file" 2>/dev/null
   return "$found"
 }
 
@@ -307,10 +366,32 @@ _hook_input_usable() {
 # subshell because a fatal error inside an EXIT trap replaces the exit status,
 # which would turn a block back into a non-blocking error.
 _hook_exit() {
-  local status=$? internal=''
+  local status=$? internal='' _hook_captured_file="$_HOOK_STDERR_FILE"
   _HOOK_EXITING=1
   if _hook_release_stderr; then
     internal="a Bash runtime error"
+  fi
+  if [ -n "$_HOOK_FAILED_START" ]; then
+    if [ "$status" = 2 ] && [ -n "$_HOOK_REASON_SEEN" ] && [ -n "$_HOOK_CONFIRM_ALLOW" ]; then
+      # A rule that refused has judged the call, so that stands, record included.
+      # The registered commands refuse as well when one of the steps below fails
+      # and Bash ends this shell with another status.
+      rm -f -- "$_hook_captured_file" 2>/dev/null || :
+    else
+      # Nothing from here to the exit may start a process, the audit record
+      # included: it could fail as well, and Bash would then end this shell with
+      # another status. So the file stays, but empty.
+      { command : >|"$_hook_captured_file"; } 2>/dev/null || :
+      printf 'BLOCKED: AgentGuard could not check this call, because a step of the check could not start (%s), so it did not run. This machine or its user is short of processes, open files, memory, or space for temporary files. Wait a moment and try again; if that fails too, tell the user.\n' \
+        "${_HOOK_FAILED_START##*: }" >&2
+      [ -n "$_HOOK_EMITTED" ] || printf '{}\n'
+      ! declare -F _hook_limit_end >/dev/null || _hook_limit_end
+      # Codex and Muse run a call that is refused without a reason. When it cannot
+      # be shown, the registered command gives one, and refuses, for any status
+      # that is not a verdict.
+      [ -z "$_HOOK_STDERR_LOST" ] || [ -z "$_HOOK_CONFIRM_ALLOW" ] || exit 1
+      exit 2
+    fi
   fi
   if [ -n "$_HOOK_FAIL_CLOSED" ]; then
     # Codex and Muse run the call when a refusal has no text on stderr. An
@@ -361,6 +442,10 @@ _hook_exit() {
   ! declare -F _hook_limit_end >/dev/null || _hook_limit_end
   if [ "$status" = 0 ] && [ -n "$_HOOK_FAIL_CLOSED" ] && [ -n "$_HOOK_CONFIRM_ALLOW" ]; then
     exit 10
+  fi
+  # As above: a refusal whose reason cannot be shown.
+  if [ "$status" = 2 ] && [ -n "$_HOOK_STDERR_LOST" ] && [ -n "$_HOOK_CONFIRM_ALLOW" ]; then
+    exit 1
   fi
   exit "$status"
 }

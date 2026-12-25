@@ -91,6 +91,7 @@ program	test/suites/agent-hook-bash-sleep-test
 program	test/suites/agent-hook-cmdline-test
 program	test/suites/agent-hook-edit-test
 program	test/suites/agent-hook-fail-closed-test
+program	test/suites/agent-hook-failed-step-test
 program	test/suites/agent-hook-fuzz-test
 program	test/suites/agent-hook-grok-test
 program	test/suites/agent-hook-helpers-test
