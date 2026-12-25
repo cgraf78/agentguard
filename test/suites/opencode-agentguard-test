@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # OpenCode AgentGuard adapter integration tests.
 
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 set -u
 
 if ! command -v node >/dev/null 2>&1; then

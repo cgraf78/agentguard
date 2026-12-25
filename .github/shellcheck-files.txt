@@ -56,6 +56,7 @@ program	support/script-resolver.sh.template
 program	support/secure-launcher.sh.template
 program	support/sync-hook-bootstrap
 program	test/agentguard-test
+program	test/clean-env.sh
 program	test/git-fixture-env.sh
 program	test/helpers.sh
 program	test/run-suites

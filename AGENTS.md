@@ -70,6 +70,10 @@ AgentGuard never mutates an agent's configuration.
 
 ## Test isolation
 
+- The first command of every suite loads `test/clean-env.sh`, which starts the
+  suite again with the variables listed there and no others. Add a new test
+  switch to that list by its exact name, never a prefix, and never a variable
+  that holds or names a credential.
 - `test/helpers.sh` points `AGENTGUARD_TELEMETRY_DIR` at a temp dir;
   `_mock_home` sets a temp `HOME` and `GIT_CONFIG_GLOBAL`. Hive Memory
   suites use a logging `hm` stub and unset `XDG_CONFIG_HOME`. Never run

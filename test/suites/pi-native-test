@@ -5,6 +5,8 @@
 # that it never starts an installed Pi by surprise. Everything Pi and the hooks
 # write goes to a scratch home, and the model is a local server.
 
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
 set -u
 
 if [ -z "${PI_TEST_CLI:-}" ] || ! command -v node >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then

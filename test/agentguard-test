@@ -168,6 +168,7 @@ if [[ "${AGENTGUARD_SKIP_SHELLCHECK:-0}" != 1 ]]; then
     "${example_shell_files[@]}" \
     "$root/install.sh" \
     "$test_dir/agentguard-test" \
+    "$test_dir/clean-env.sh" \
     "$test_dir/helpers.sh" \
     "$test_dir/run-suites" \
     "$test_dir"/suites/*-test \

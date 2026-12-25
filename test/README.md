@@ -2,7 +2,9 @@
 
 `test/agentguard-test` is the repo-owned test runner used by CI. It loads
 `test/helpers.sh`, discovers suites under `test/suites/`, and runs each suite in
-an isolated fixture environment.
+an isolated fixture environment. Every suite starts through `test/clean-env.sh`
+with the variables listed there and no others, so that no test sees a credential
+of whoever runs it. A new switch for a test needs its exact name in that list.
 
 The parallel runner requires Python 3.9 or newer with POSIX `waitid` and
 `WNOWAIT` (Linux, macOS, and Termux). It creates each suite's session once in
