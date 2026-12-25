@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# agent-hook-after-limit-test — a hook after a call that is stuck ends itself.
+#
+# There is nothing to refuse after a call. The hook says that it did not finish,
+# and the agent goes on. Not every agent ends such a hook itself.
+
+# shellcheck disable=SC1090,SC1091,SC2016 # dynamic helper path; literal shell text.
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+if ((BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1)); then
+  _test_skip_suite "time limit (needs Bash 4.1)"
+fi
+
+_limit_home="$TEST_TMPDIR/time-limit"
+_limit_bin="$_limit_home/.local/bin"
+mkdir -p "$_limit_bin"
+
+# A hook without a limit may not stop this suite. macOS has no `timeout`; an
+# alarm set by Perl stays with the program that replaces it.
+if command -v timeout >/dev/null 2>&1; then
+  _limit_wall=(timeout -s KILL 60) # Some hooks here ignore TERM.
+else
+  _limit_wall=(perl -e 'alarm 60; exec @ARGV or exit 127')
+fi
+
+# Processes of this suite's hooks. The second process of a hook has its name.
+# Small Linux images have no pgrep.
+_limit_pids() {
+  if [ -r /proc/self/cmdline ]; then
+    # The bracket keeps grep from finding itself.
+    grep -ls "$_limit_bin/[a]gent-hook-p" /proc/[0-9]*/cmdline | cut -d / -f 3
+  else
+    pgrep -f "$_limit_bin/agent-hook-p"
+  fi
+}
+_limit_left() { _limit_pids | wc -l | tr -d ' '; }
+_limit_kill() {
+  local pid
+  for pid in $(_limit_pids); do kill -KILL "$pid" 2>/dev/null; done
+}
+_limit_wait_gone() {
+  local i
+  for ((i = 0; i < 100; i++)); do
+    [ "$(_limit_left)" = 0 ] && break
+    sleep 0.1
+  done
+  _assert_eq "$1: no process is left" 0 "$(_limit_left)"
+}
+
+echo ""
+echo "=== hooks after a call end in time ==="
+
+_after_hooks=(agent-hook-post-bash agent-hook-post-edit agent-hook-post-mcp)
+_after_missing="did not finish within 2 seconds"
+_after_earlier="after an earlier call did not finish"
+for _limit_guard in "${_after_hooks[@]}"; do
+  ln -s "$AGENTGUARD_ROOT/bin/$_limit_guard" "$_limit_bin/$_limit_guard"
+done
+# An output that the hook has something to say about, whatever happens later.
+_after_key=AKIA0000000000000000
+
+# Give HOOK its event. It has two seconds to answer: a slow machine needs one to
+# get to the extension. COMMAND starts it.
+_after_start() { # HOOK AGENT [NAME=VALUE...] [COMMAND...]
+  local hook="$1" agent="$2" payload
+  shift 2
+  case "$hook" in
+    *-bash) payload='"tool_name":"Bash","tool_input":{"command":"true"},"tool_response":{"stdout":"'$_after_key'","stderr":""}' ;;
+    *-edit) payload='"tool_name":"Write","tool_input":{"file_path":"/nonexistent/x.txt","content":"x"},"tool_response":{}' ;;
+    *) payload='"tool_name":"mcp__server__read","tool_input":{},"tool_response":{}' ;;
+  esac
+  printf '{"session_id":"after-%s","hook_event_name":"PostToolUse",%s}' "$agent" "$payload" |
+    env -u BASH_ENV HOME="$_limit_home" PATH="$_limit_bin:$PATH" TMPDIR="$TEST_TMPDIR" XDG_RUNTIME_DIR="$TEST_TMPDIR" \
+      AGENTGUARD_NAME="$agent" AGENTGUARD_TELEMETRY=0 AGENTGUARD_POST_HOOK_TIMEOUT=2 "$@" "$_limit_bin/$hook" 2>/dev/null
+}
+
+# Run HOOK for AGENT with extension CODE (`=`: the one that is there). Sets _limit_status, _after_text (what
+# the agent gets) and _limit_took.
+_after_run() { # HOOK AGENT CODE [NAME=VALUE...]
+  local hook="$1" agent="$2" start=$SECONDS out
+  [ "$3" = = ] || printf '%s\n' "$3" >"$_limit_bin/$hook-work"
+  shift 3
+  _limit_status=0
+  out=$(_after_start "$hook" "$agent" "$@" "${_limit_wall[@]}") || _limit_status=$?
+  _limit_took=$((SECONDS - start))
+  # One whole answer, or none of the text that a check looks for.
+  if [ "$(jq -s length <<<"$out" 2>/dev/null)" = 1 ]; then
+    _after_text=$(jq -r '.hookSpecificOutput.additionalContext // empty' <<<"$out")
+  else
+    _after_text="${out:+not one JSON answer}"
+  fi
+}
+# The same for every agent at once. _after_got AGENT sets what _after_run sets.
+_after_agents=(claude codex muse pi opencode grok)
+_after_every() { # HOOK CODE [NAME=VALUE...]
+  local hook="$1" agent
+  printf '%s\n' "$2" >"$_limit_bin/$hook-work"
+  for agent in "${_after_agents[@]}"; do
+    (
+      _after_run "$hook" "$agent" = "${@:3}"
+      printf '%s\n' "$_limit_status" "$_limit_took" "$_after_text" >"$_limit_home/got.$agent"
+    ) &
+  done
+  wait
+}
+_after_got() { # AGENT
+  {
+    read -r _limit_status
+    read -r _limit_took
+    IFS= read -r -d '' _after_text
+  } <"$_limit_home/got.$1"
+  _after_text="${_after_text%$'\n'}"
+}
+_after_check() { # WHAT
+  _assert_eq "$1: the agent goes on" 0 "$_limit_status"
+  _assert_contains "$1: says that it did not finish" "$_after_missing" "$_after_text"
+  _assert_eq "$1: in time" yes "$([ "$_limit_took" -lt 15 ] && echo yes)"
+}
+
+# The second process passes the answer on, so output that is redirected in the
+# interrupted step does not lose it.
+while IFS='|' read -r _limit_what _limit_code; do
+  _after_run agent-hook-post-bash claude "$_limit_code"
+  _after_check "after a command, $_limit_what"
+  _assert_contains "after a command, $_limit_what: keeps what it had found" "may contain credentials" "$_after_text"
+done <<'EOF'
+a program that hangs|sleep 60
+a loop without output|{ while :; do :; done; } >/dev/null 2>&1
+a captured program|x=$(sleep 60)
+a program without output|sleep 60 >/dev/null 2>&1
+a program that ignores the signal|bash -c 'trap "" TERM; while :; do sleep 1; done'
+a program and a job in the background|sleep 40 >/dev/null 2>&1 & sleep 60
+EOF
+for _limit_guard in agent-hook-post-edit agent-hook-post-mcp; do
+  _after_run "$_limit_guard" claude 'sleep 60'
+  _after_check "$_limit_guard"
+done
+_after_every agent-hook-post-bash 'sleep 60 >/dev/null'
+for _limit_agent in "${_after_agents[@]}"; do
+  _after_got "$_limit_agent"
+  _after_check "after a command, $_limit_agent"
+done
+_after_run agent-hook-post-bash claude '_HOOK_LIMIT_MISSING="Nothing was sent."; sleep 60'
+_assert_contains "an extension names what is missing" "Nothing was sent." "$_after_text"
+_assert_not_contains "an extension names what is missing: nothing else" "Lint findings" "$_after_text"
+_limit_wait_gone "hooks after a call"
+
+# Bash runs no trap within one slow step, and none for a signal that it ignores.
+# The next hook after a call says it then, once.
+_after_every agent-hook-post-bash "trap '' USR2 TERM; while :; do :; done"
+for _limit_agent in "${_after_agents[@]}"; do
+  _after_got "$_limit_agent"
+  _assert_eq "a hook that reacts to nothing, $_limit_agent: stopped" 137 "$_limit_status"
+  _assert_eq "a hook that reacts to nothing, $_limit_agent: in time" yes "$([ "$_limit_took" -lt 15 ] && echo yes)"
+done
+_after_every agent-hook-post-mcp ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+for _limit_agent in "${_after_agents[@]}"; do
+  _after_got "$_limit_agent"
+  _assert_eq "a hook that reacts to nothing, $_limit_agent: the next one goes on" 0 "$_limit_status"
+  _assert_contains "a hook that reacts to nothing, $_limit_agent: the next one says it" "$_after_earlier" "$_after_text"
+done
+_after_every agent-hook-post-mcp ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+for _limit_agent in "${_after_agents[@]}"; do
+  _after_got "$_limit_agent"
+  _assert_eq "a hook that reacts to nothing, $_limit_agent: once" "" "$_after_text"
+done
+_limit_status=0
+(
+  trap '' USR2
+  _after_run agent-hook-post-bash claude 'sleep 60'
+  exit "$_limit_status"
+) || _limit_status=$?
+_assert_eq "a hook started without the signal is stopped" 137 "$_limit_status"
+_after_run agent-hook-post-edit claude ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+_assert_contains "a hook started without the signal: the next one says it" "$_after_earlier" "$_after_text"
+_limit_wait_gone "hooks that react to nothing"
+
+# Without trouble nothing is different, and nobody waits for a job that goes on.
+_after_run agent-hook-post-bash claude ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+_assert_eq "a hook in time: goes on" 0 "$_limit_status"
+_assert_not_contains "a hook in time: says nothing about it" "did not finish" "$_after_text"
+_limit_wait_gone "a hook in time"
+_after_run agent-hook-post-bash claude '(sleep 20 </dev/null >/dev/null 2>&1 &)' AGENTGUARD_POST_HOOK_TIMEOUT=60
+_assert_eq "a job that goes on: the agent does not wait" yes "$([ "$_limit_took" -lt 10 ] && echo yes)"
+_assert_contains "a job that goes on: the answer is there" "may contain credentials" "$_after_text"
+# The same when the hook ends without a word to the second process.
+_after_job='(sleep 20 </dev/null >/dev/null 2>&1 &)'
+for _limit_guard in "${_after_hooks[@]}"; do
+  _after_run "$_limit_guard" claude "trap : EXIT; $_after_job" AGENTGUARD_POST_HOOK_TIMEOUT=60
+  _assert_eq "a job and an extension's EXIT trap, $_limit_guard: the agent does not wait" yes "$([ "$_limit_took" -lt 10 ] && echo yes)"
+done
+_after_run agent-hook-post-bash claude "$_after_job; exec true" AGENTGUARD_POST_HOOK_TIMEOUT=60
+_assert_eq "a job and a hook that became another program: the agent does not wait" yes "$([ "$_limit_took" -lt 10 ] && echo yes)"
+
+# What an agent can do with a hook. MODE `late`: it collects the hook only after it
+# has read the output to its end. `gone`: it has closed its end of the output.
+# `closed`: it gives no output. Prints the status, the time and the error output.
+_after_agent() { # MODE HOOK [NAME=VALUE...]
+  local mode="$1"
+  shift
+  # shellcheck disable=SC2016 # Python.
+  _after_start "$1" claude "${@:2}" AGENTGUARD_HOOK_STDIN_TIMEOUT=30 python3 -c '
+import subprocess, sys, time
+mode, hook = sys.argv[1:]
+command = [hook] if mode != "closed" else ["/bin/sh", "-c", "exec \"$0\" >&-", hook]
+start = time.monotonic()
+run = subprocess.Popen(command, stdin=sys.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if mode == "gone":
+    run.stdout.close()
+else:
+    run.stdout.read()
+try:
+    status = run.wait(30)
+except subprocess.TimeoutExpired:
+    run.kill()
+    status = "never ends"
+took = time.monotonic() - start
+errors = run.stderr.read().decode(errors="replace").strip()
+print(status, "in time" if took < 15 else f"{took:.0f} seconds", errors)
+' "$mode"
+}
+printf '%s\n' "$_after_job; exec true" >"$_limit_bin/agent-hook-post-bash-work"
+_assert_contains "a job, and an agent that collects the hook late: it does not wait" "0 in time" \
+  "$(_after_agent late agent-hook-post-bash AGENTGUARD_POST_HOOK_TIMEOUT=60)"
+rm "$_limit_bin/agent-hook-post-bash-work"
+_limit_kill
+for _limit_what in gone closed; do
+  _after_text=$(_after_agent "$_limit_what" agent-hook-post-bash AGENTGUARD_POST_HOOK_TIMEOUT=60)
+  _assert_contains "an agent without an output ($_limit_what): the hook ends well" "0 in time" "$_after_text"
+  _assert_not_contains "an agent without an output ($_limit_what): no failure of the limit" "guard-limit" "$_after_text"
+done
+
+# Nobody is left to read the last words, and the hook hangs after them.
+printf '%s\n' "trap 'while :; do :; done' EXIT; sleep 60" >"$_limit_bin/agent-hook-post-bash-work"
+_assert_contains "an agent that is gone: the hook still ends" "-9 in time" "$(_after_agent gone agent-hook-post-bash)"
+_limit_wait_gone "an agent that is gone"
+_limit_kill
+
+echo "=== the settings ==="
+
+# Prints the seconds that apply, or nothing without a limit.
+_after_seconds() { # SECONDS [lint] [NAME=VALUE...]
+  local seconds="$1" lints=''
+  shift
+  [ "${1:-}" != lint ] || {
+    lints=lint
+    shift
+  }
+  env AGENTGUARD_GUARD_TIMEOUT=3 "$@" bash -c '. "$1"; _hook_limit_wait() { :; }; _hook_limit_after "$2" "$3"; echo "$_HOOK_LIMIT_SECONDS"' \
+    _ "$AGENTGUARD_ROOT/lib/agentguard/guard-limit.sh" "$seconds" "$lints"
+}
+_assert_eq "settings: the guards' own does not count" 55 "$(_after_seconds 55 lint)"
+_assert_eq "settings: a lower one" 7 "$(_after_seconds 55 lint AGENTGUARD_POST_HOOK_TIMEOUT=7)"
+_assert_eq "settings: a higher one" 300 "$(_after_seconds 55 lint AGENTGUARD_POST_HOOK_TIMEOUT=0300)"
+_assert_eq "settings: none" "" "$(_after_seconds 55 lint AGENTGUARD_POST_HOOK_TIMEOUT=0)"
+_assert_eq "settings: not a number" 55 "$(_after_seconds 55 lint AGENTGUARD_POST_HOOK_TIMEOUT=1m)"
+_assert_eq "settings: a lint budget that fits" 55 "$(_after_seconds 55 lint AGENTGUARD_POST_EDIT_LINT_TIMEOUT=40)"
+_assert_eq "settings: a lint budget that does not fit" 105 "$(_after_seconds 55 lint AGENTGUARD_POST_EDIT_LINT_TIMEOUT=90)"
+_assert_eq "settings: a lint budget without end" "" "$(_after_seconds 55 lint AGENTGUARD_POST_EDIT_LINT_TIMEOUT=0)"
+_assert_eq "settings: the own one counts more than the lint budget" 9 \
+  "$(_after_seconds 55 lint AGENTGUARD_POST_HOOK_TIMEOUT=9 AGENTGUARD_POST_EDIT_LINT_TIMEOUT=0)"
+_assert_eq "settings: no lint, no lint budget" 5 "$(_after_seconds 5 AGENTGUARD_POST_EDIT_LINT_TIMEOUT=0)"
+
+# The two hooks that lint give it more time, the third does not.
+for _limit_guard in agent-hook-post-bash=165 agent-hook-post-edit=165 agent-hook-post-mcp=5; do
+  _after_own=${_limit_guard#*=} _limit_guard=${_limit_guard%=*}
+  _after_run "$_limit_guard" claude '_hook_context "limit $_HOOK_LIMIT_SECONDS;"' \
+    AGENTGUARD_POST_HOOK_TIMEOUT= AGENTGUARD_POST_EDIT_LINT_TIMEOUT=150
+  _assert_contains "settings: $_limit_guard with a long lint budget" "limit $_after_own;" "$_after_text"
+done
+
+# The whole end, with a hook that has to be killed, fits into the time that the
+# agents give.
+for _limit_guard in agent-hook-post-bash=8 agent-hook-post-edit=4 agent-hook-post-mcp=4; do
+  _after_spare=${_limit_guard#*=} _limit_guard=${_limit_guard%=*}
+  _after_own=$(sed -n 's/^  _hook_limit_after \([0-9]*\).*/\1/p' "$AGENTGUARD_ROOT/bin/$_limit_guard")
+  _after_least=$({
+    jq --arg hook "$_limit_guard" '.. | objects | select((.command? // "") | tostring | contains($hook)) | .timeout | numbers' \
+      "$AGENTGUARD_ROOT"/share/agentguard/integrations/*/hooks.json
+    # Codex: the time follows the command.
+    awk -v hook="$_limit_guard" 'index($0, hook) { found = 1 } found && /^timeout/ { print $3; found = 0 }' \
+      "$AGENTGUARD_ROOT/share/agentguard/integrations/codex/hooks.toml"
+  } | sort -n | head -n 1)
+  _assert_eq "settings: $_limit_guard ends before an agent stops it ($_after_own of $_after_least seconds)" yes \
+    "$([ "$((_after_own + _after_spare))" -lt "$_after_least" ] && echo yes)"
+done
+
+# Bash can be in POSIX mode, where some errors end a shell.
+for _limit_guard in "${_after_hooks[@]}"; do
+  _after_run "$_limit_guard" claude ':' POSIXLY_CORRECT=1 AGENTGUARD_POST_HOOK_TIMEOUT=60
+  _assert_eq "POSIX mode, $_limit_guard: goes on" 0 "$_limit_status"
+  _after_run "$_limit_guard" claude 'sleep 60' SHELLOPTS=posix
+  _after_check "POSIX mode, $_limit_guard"
+done
+_assert_eq "settings: digits of another script" 55 "$(LC_ALL=en_US.UTF-8 _after_seconds 55 lint AGENTGUARD_POST_HOOK_TIMEOUT=٣)"
+
+# A wrapper can give the hook another name in messages. It stays one after a call.
+echo 'sleep 60' >"$_limit_bin/my-after-bash-work"
+_after_run agent-hook-post-bash claude ':' AGENTGUARD_HOOK_SELF="$_limit_bin/my-after-bash"
+_after_check "a hook with another name"
+
+# Bash gives out numbers from 10 on for files. An extension can use that one.
+_after_run agent-hook-post-bash claude 'exec 10>"$HOME/ten"; echo mine >&10; sleep 60'
+_after_check "an extension that uses descriptor 10"
+_assert_eq "an extension that uses descriptor 10: only its own text" mine "$(cat "$_limit_home/ten")"
+
+# The record says that the hook ran out of time.
+_after_run agent-hook-post-bash claude 'sleep 60' AGENTGUARD_TELEMETRY=1
+_after_check "with a record"
+_assert_eq "with a record: it names the limit" 'ok ["hook"]' \
+  "$(find "$AGENTGUARD_TELEMETRY_DIR" -name '*post-bash.json' -exec jq -r '"\(.outcome) \(.timeouts | tojson)"' {} +)"
+
+# Time in which the computer slept does not count: the hook has not worked either.
+if command -v setsid >/dev/null 2>&1; then
+  printf '%s\n' 'echo $$ >"$HOME/pid"; for _i in {1..15}; do sleep 0.1; done' >"$_limit_bin/agent-hook-post-mcp-work"
+  rm -f "$_limit_home/pid"
+  _after_start agent-hook-post-mcp claude AGENTGUARD_POST_HOOK_TIMEOUT=4 setsid >"$_limit_home/slept" &
+  for ((_limit_i = 0; _limit_i < 100; _limit_i++)); do
+    [ ! -s "$_limit_home/pid" ] || break
+    sleep 0.05
+  done
+  _after_pid=$(cat "$_limit_home/pid" 2>/dev/null)
+  if [ -n "$_after_pid" ]; then
+    kill -STOP -- "-$_after_pid"
+    sleep 7
+    kill -CONT -- "-$_after_pid"
+  fi
+  wait 2>/dev/null
+  _assert_eq "a pause does not count" '{}' "$(cat "$_limit_home/slept")"
+fi
+
+echo "=== the answer is whole, and there is one ==="
+
+# The first jq that builds an answer writes a part of it and hangs.
+_after_half=$(_tmpdir)
+printf '#!/bin/sh\ncase "$*" in *additionalContext*) [ -e "%s/done" ] || { : >"%s/done"; printf "{\\"context\\":"; exec sleep 60; } ;; esac\nexec "%s" "$@"\n' \
+  "$_after_half" "$_after_half" "$(command -v jq)" >"$_after_half/jq"
+chmod +x "$_after_half/jq"
+_after_run agent-hook-post-bash claude ':' PATH="$_after_half:$_limit_bin:$PATH"
+_after_check "stuck while it builds the answer"
+_assert_contains "stuck while it builds the answer: keeps what it had found" "may contain credentials" "$_after_text"
+
+# The same program hangs again for the last words. It goes with the hook.
+printf '#!/bin/sh\ncase "$*" in *additionalContext*) echo $$ >>"%s/pids"; exec sleep 60 ;; esac\nexec "%s" "$@"\n' \
+  "$_after_half" "$(command -v jq)" >"$_after_half/jq"
+_after_run agent-hook-post-bash claude ':' PATH="$_after_half:$_limit_bin:$PATH"
+_assert_eq "stuck in its last words as well: stopped" 137 "$_limit_status"
+_after_pids=$(wc -l <"$_after_half/pids" | tr -d ' ')
+_assert_eq "stuck in its last words as well: it tried twice" 2 "$_after_pids"
+_after_left=''
+while read -r _limit_pid; do
+  ! kill -0 "$_limit_pid" 2>/dev/null || _after_left+=" $_limit_pid"
+done <"$_after_half/pids"
+_assert_eq "stuck in its last words as well: no program is left" "" "$_after_left"
+_after_run agent-hook-post-mcp claude ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+_assert_contains "stuck in its last words as well: the next hook says it" "$_after_earlier" "$_after_text"
+
+# Stuck when the agent has the answer: nothing is missing, so nobody says so.
+_after_run agent-hook-post-bash claude "trap 'while :; do :; done' EXIT"
+_assert_eq "stuck after the answer: in time" yes "$([ "$_limit_took" -lt 15 ] && echo yes)"
+_assert_contains "stuck after the answer: the agent has it" "may contain credentials" "$_after_text"
+_after_run agent-hook-post-mcp claude ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+_assert_eq "stuck after the answer: the next hook says nothing" "" "$_after_text"
+
+# An agent may read only what is there when the hook has ended.
+printf '%s\n' '_hook_context "$(printf "%0100000d" 7)"; sleep 60' >"$_limit_bin/agent-hook-post-mcp-work"
+_after_start agent-hook-post-mcp claude >"$_limit_home/answer"
+_assert_eq "the answer is there when the hook ends" 1 "$(jq -s length "$_limit_home/answer" 2>/dev/null)"
+_limit_kill
+
+# The note is said once, by one of several hooks, and never written through a link.
+_after_stuck="trap '' USR2 TERM; while :; do :; done"
+_after_run agent-hook-post-bash claude "$_after_stuck"
+rm -f "$_limit_bin/agent-hook-post-mcp-work"
+for _limit_what in 1 2 3 4; do
+  _after_start agent-hook-post-mcp claude AGENTGUARD_POST_HOOK_TIMEOUT=60 >"$_limit_home/said.$_limit_what" &
+done
+wait
+_assert_eq "several hooks at once: one says it" 1 "$(cat "$_limit_home"/said.? | grep -c "$_after_earlier")"
+echo kept >"$_limit_home/other"
+_after_run agent-hook-post-bash claude "ln -s '$_limit_home/other' \"\$_HOOK_STATE_DIR/stopped-after-call\"; $_after_stuck"
+_assert_eq "a link in place of the note: nothing is written through it" kept "$(cat "$_limit_home/other")"
+_after_run agent-hook-post-mcp claude ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
+
+# Agents can signal the whole group of a hook. Bash does not answer within one
+# slow step, so the limit has to outlive that.
+if command -v setsid >/dev/null 2>&1; then
+  for _limit_what in TERM HUP INT; do
+    rm -f "$_limit_home/pid"
+    printf '%s\n' 'trap "" USR2 TERM HUP INT' 'echo $$ >"$HOME/pid"' 'while :; do :; done' >"$_limit_bin/agent-hook-post-mcp-work"
+    _after_start agent-hook-post-mcp claude AGENTGUARD_POST_HOOK_TIMEOUT=3 setsid >/dev/null &
+    for ((_limit_i = 0; _limit_i < 100; _limit_i++)); do
+      [ ! -s "$_limit_home/pid" ] || break
+      sleep 0.05
+    done
+    _after_pid=$(cat "$_limit_home/pid" 2>/dev/null)
+    _assert_contains "$_limit_what for the whole group: the hook hangs" " $_after_pid " " $(_limit_pids | tr '\n' ' ')"
+    # `kill -- -` without a number must not happen.
+    [ -z "$_after_pid" ] || kill -"$_limit_what" -- "-$_after_pid"
+    _limit_wait_gone "$_limit_what for the whole group"
+    _limit_kill
+    wait 2>/dev/null
+  done
+fi
+
+_test_summary

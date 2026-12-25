@@ -11,6 +11,15 @@ circuit breaker after repeated failures. A success resets the server's
 count and closes the breaker; a failure increments it, records the tool
 and the start of its error for the block message, and restarts the
 cooldown before the next retry probe.
+.SH ENVIRONMENT
+.TP
+.B AGENTGUARD_POST_HOOK_TIMEOUT
+Seconds after which this hook ends itself (default
+.BR 5 ;
+.B 0
+for no limit).
+The agent then gets what the hook has found so far and a note that it did not
+finish.
 .SH EXIT STATUS
 .TP
 .B 0

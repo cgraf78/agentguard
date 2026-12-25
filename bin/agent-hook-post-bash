@@ -47,7 +47,16 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 }
 # END GENERATED LAUNCHER BOOTSTRAP
 
+# Agents give this hook 120 seconds. An older half of an update has no limit.
+# shellcheck source=../lib/agentguard/guard-limit.sh
+if [ -r "$_HOOK_BIN_DIR/../lib/agentguard/guard-limit.sh" ] &&
+  source "$_HOOK_BIN_DIR/../lib/agentguard/guard-limit.sh" &&
+  declare -F _hook_limit_after >/dev/null; then
+  _hook_limit_after 105 lint
+fi
+
 _hook_parse_command # reads stdin → $_HOOK_INPUT, sets $AGENTGUARD_CMD_TRIMMED
+! declare -F _hook_limit_note >/dev/null || _hook_limit_note
 
 # Scan stdout for credential-like patterns. Detection is advisory only —
 # the command has already run. Low-false-positive patterns only; omit

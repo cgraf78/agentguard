@@ -85,7 +85,11 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   builtin match) stay in `hook-helpers.sh` so hooks check them before loading
   anything.
 - `guard-limit.sh` (`_hook_limit_time`, which refuses the call when a guard is
-  not done in time) is internal to the `guard-*.sh` files.
+  not done in time, and `_hook_limit_after`, which ends a hook after a call that
+  is not) is internal to the
+  `guard-*.sh` files and the `agent-hook-post-*` hooks. An extension of such a hook
+  can set `_HOOK_LIMIT_MISSING` to a sentence that says which of its own steps did
+  not happen when the limit ends it; the message then has that sentence.
 - `runners.sh` (`_agentguard_is_runner`, which reads the user's list of
   commands that run other commands) is internal to
   `hook-command-classifier.sh` and `guard-bash.sh`.

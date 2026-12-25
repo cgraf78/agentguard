@@ -90,7 +90,22 @@ BusyBox). With GNU timeout it adds one process per lint run (about a
 millisecond); the fallback adds a Bash wrapper and a watchdog.
 Read from the hook's environment, like
 .BR AGENTGUARD_POST_EDIT_LINT .
+.TP
+.B AGENTGUARD_POST_HOOK_TIMEOUT
+Seconds after which this hook ends itself (default
+.BR 55 ;
+.B 0
+for no limit).
+The agent then gets what the hook has found so far and a note that it did not
+finish.
+A longer
+.B AGENTGUARD_POST_EDIT_LINT_TIMEOUT
+raises the default, and
+.B 0
+there means no limit here either.
 .SH SIGNALS
+This hook ends itself after
+.BR AGENTGUARD_POST_HOOK_TIMEOUT .
 The host stops a hook that outlives its hook timeout with a signal.
 This hook traps TERM, INT, and HUP, exits 143, 130, or 129, and its audit
 record says

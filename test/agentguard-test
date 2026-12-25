@@ -67,6 +67,7 @@ long_suites=(
   agent-hook-attention-test
   agent-hook-bash-guards-test
   agent-hook-time-limit-test
+  agent-hook-after-limit-test
   agent-hook-hm-delivery-test
   agent-hook-failed-step-test
   ci-halves-test
