@@ -81,7 +81,10 @@ Manage the edit-churn guard bypass for the current agent session.
 
 The bypass is session-scoped and deliberate: it only exists after an
 explicit `on`, and a new session starts un-bypassed (every SessionStart
-removes any marker left from a reused session key). Session ids
+removes any marker left from a reused session key). It covers the session's
+subagents, and a subagent's shell manages its parent's session. Where a
+Codex shell does not show which session that is, every command changes
+nothing and exits 1. Session ids
 containing `/` or `..` are rejected.
 EOF
 }
@@ -134,6 +137,7 @@ _churn_bypass_has_unsafe_identity() {
   for id in \
     "${AGENTGUARD_SESSION_ID:-}" \
     "${MUSE_SESSION_ID:-}" \
+    "${CODEX_SESSION_ID:-}" \
     "${CODEX_THREAD_ID:-}" \
     "${GROK_SESSION_ID:-}" \
     "${PI_SESSION_ID:-}" \
@@ -250,6 +254,14 @@ _churn_bypass_status() {
 
 _churn_bypass_main() {
   local cmd="${1:-}"
+  case "$cmd" in
+    on | off | status)
+      if _hook_agent_shell_codex_unknown; then
+        echo "agentguard-churn-bypass: $_HOOK_SHELL_UNKNOWN. Nothing changed." >&2
+        return 1
+      fi
+      ;;
+  esac
   case "$cmd" in
     on)
       shift

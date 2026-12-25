@@ -277,7 +277,7 @@ _telemetry_resolve() {
       ;;
     current)
       _telemetry_current_match "$rows" < <(_telemetry_current_keys) && return 0
-      _telemetry_die "no telemetry for the current agent session (no runtime session id in the environment, or no records yet)"
+      _telemetry_die "no telemetry for the current agent session (no runtime session id in the environment, a subagent of a runtime that does not name its parent session, or no records yet)"
       ;;
   esac
   # Exact AGENT/KEY, then exact KEY, then unique KEY prefix.

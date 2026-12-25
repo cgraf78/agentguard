@@ -74,7 +74,11 @@ agentguard-telemetry du                     # disk use per agent, against the si
 way AgentGuard's tool-shell helpers do (`AGENTGUARD_SESSION_ID`, then Muse,
 Codex, Grok, and Claude ids, then the
 nearest agent process for runtimes that export none; a Pi shell stops after
-`AGENTGUARD_SESSION_ID` and `PI_SESSION_ID`). It picks the most
+`AGENTGUARD_SESSION_ID` and `PI_SESSION_ID`, and a Codex shell after
+`AGENTGUARD_SESSION_ID` and `CODEX_SESSION_ID`, or `CODEX_THREAD_ID` from
+releases without it). In a Codex subagent's shell `CODEX_THREAD_ID` is the
+subagent's own, while its records are filed under the session. A shell of an
+agent that was started from Codex skips both. `current` picks the most
 recently active session whose key, or whose newest record's `state_key` or
 `launcher_key`, matches any of them. Recency is what keeps a stale directory
 from a recycled pid from winning, and what makes a nested agent (Codex run

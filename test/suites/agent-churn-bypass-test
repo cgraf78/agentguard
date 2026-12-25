@@ -33,7 +33,8 @@ _run_cli() {
   local out_file err_file
   out_file=$(mktemp "$TEST_TMPDIR/cli-out.XXXXXX")
   err_file=$(mktemp "$TEST_TMPDIR/cli-err.XXXXXX")
-  env "${_RUN_CLI_ENV[@]}" AGENTGUARD_SESSION_ID="$sid" TMPDIR="$TEST_TMPDIR" \
+  env -u CODEX_SESSION_ID -u CODEX_THREAD_ID "${_RUN_CLI_ENV[@]}" \
+    AGENTGUARD_SESSION_ID="$sid" TMPDIR="$TEST_TMPDIR" \
     "$CLI" "$@" >"$out_file" 2>"$err_file" || CLI_EXIT=$?
   CLI_STDOUT=$(cat "$out_file")
   CLI_STDERR=$(cat "$err_file")
@@ -574,5 +575,239 @@ _wrap_result=$(env -u AGENTGUARD_SESSION_ID -u MUSE_SESSION_ID \
   ' _ "$_mock_ps_dir" "$HELPERS" 2>/dev/null)
 _assert_eq "wrapper: muse hook uses agent pid, not hook pid" \
   "hook=$MOCK_AGENT_PID cli=$MOCK_AGENT_PID" "$_wrap_result"
+
+echo "=== churn-bypass: a subagent's shell manages its parent's session ==="
+
+COMPACT_HOOK="$BIN_DIR/agent-hook-compact"
+
+# Every id that the agent running this suite may have left in the environment.
+_no_ids=(
+  -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u MUSE_SESSION_ID -u CODEX_THREAD_ID
+  -u CODEX_SESSION_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE -u GROK_SESSION_ID
+  -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u PI_SESSION_ID
+  -u AI_AGENT -u AGENT
+)
+
+# Run hook $2 as runtime $1 for payload $3, with only the ids in the rest.
+_run_agent_hook() {
+  local agent="$1" hook="$2" payload="$3"
+  shift 3
+  # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
+  local _RUN_HOOK_ENV=(
+    "${_no_ids[@]}" AGENTGUARD_PROCESS_DETECT=0 TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="$agent" "$@"
+  )
+  _run_hook_env "$hook" "$payload"
+}
+
+# Run the CLI with argument $1 in a tool shell that has only the ids in the rest,
+# below the processes named in _CHAIN, nearest first. No agent process is
+# visible when _CHAIN is empty.
+_CHAIN=()
+_run_agent_cli() {
+  local cmd="$1"
+  shift
+  CLI_EXIT=0
+  # shellcheck disable=SC2016 # Single quotes are intentional: the child expands them.
+  CLI_STDOUT=$(env "${_no_ids[@]}" TMPDIR="$TEST_TMPDIR" "$@" \
+    AGENTGUARD_PROCESS_DETECT=1 _AGENTGUARD_PROC_ROOT="$TEST_TMPDIR/chain-proc" \
+    bash -c '
+      cli="$1" cmd="$2" root="$_AGENTGUARD_PROC_ROOT" pid=$$ next=900001
+      shift 2
+      rm -rf -- "$root"
+      for name in bash "$@"; do
+        mkdir -p "$root/$pid"
+        printf "%s (%s) S %s 0 0\n" "$pid" "$name" "$next" >"$root/$pid/stat"
+        pid=$next next=$((next + 1))
+      done
+      mkdir -p "$root/$pid"
+      printf "%s (init) S 0 0 0\n" "$pid" >"$root/$pid/stat"
+      exec "$cli" "$cmd"
+    ' _ "$CLI" "$cmd" ${_CHAIN[@]+"${_CHAIN[@]}"} 2>"$TEST_TMPDIR/agent-cli.err") || CLI_EXIT=$?
+  CLI_STDERR=$(cat "$TEST_TMPDIR/agent-cli.err")
+}
+
+# A payload for session $1, event $2, and extra fields $3 (a JSON object).
+_agent_payload() {
+  local more="${3:-}"
+  [ -n "$more" ] || more='{}'
+  jq -cn --arg sid "$1" --arg event "$2" --argjson more "$more" \
+    '{session_id: $sid, hook_event_name: $event, tool_name: "Edit",
+      tool_input: {file_path: "/tmp/test/sub.py"}} + $more'
+}
+
+# Ten recorded edits, so that the guard refuses the next one.
+_fill_churn() {
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    _run_agent_hook "$1" "$POST_EDIT" "$2" "${@:3}"
+  done
+}
+
+_codex_root="codex-root-$$"
+_codex_child="codex-child-$$"
+_codex_ids=(CODEX_SESSION_ID="$_codex_root" CODEX_THREAD_ID="$_codex_child")
+_codex_child_fields=$(jq -cn --arg id "$_codex_child" '{agent_id: $id, turn_id: "t1"}')
+_codex_edit=$(_agent_payload "$_codex_root" PreToolUse "$_codex_child_fields")
+_fill_churn codex "$(_agent_payload "$_codex_root" PostToolUse "$_codex_child_fields")"
+
+# Another agent's session. It has state, so a wrong guess would pick it.
+_other="other-agent-$$"
+mkdir -p "$TEST_TMPDIR/agentguard/hook-state/$_other"
+
+# Run `on` with the ids in the rest and check which of the sessions it marks:
+# codex, other, or none (refused).
+_on_marks() {
+  local name="$1" want="$2" got=none
+  shift 2
+  _run_agent_cli on "$@"
+  [ ! -e "$(_runtime_marker "$_codex_root")" ] || got=codex
+  [ ! -e "$(_runtime_marker "$_other")" ] || got="${got/none/}other"
+  _assert_eq "$name: marks $want" "$want" "$got"
+  if [ "$want" = none ]; then
+    _assert_exit "$name: exit 1" 1 "$CLI_EXIT"
+  else
+    _assert_exit "$name: exit 0" 0 "$CLI_EXIT"
+  fi
+  _assert_file_missing "$name: nothing under the subagent's own id" "$(_runtime_marker "$_codex_child")"
+  rm -f "$(_runtime_marker "$_codex_root")" "$(_runtime_marker "$_other")"
+}
+
+_run_agent_hook codex "$PRE_EDIT" "$_codex_edit"
+_assert_eq "codex child: refused before the bypass" "2" "$HOOK_EXIT"
+_CHAIN=(codex)
+_run_agent_cli on "${_codex_ids[@]}"
+_assert_exit "codex child on: exit 0" 0 "$CLI_EXIT"
+_assert_file_exists "codex child on: marks the parent's session" "$(_runtime_marker "$_codex_root")"
+_run_agent_hook codex "$PRE_EDIT" "$_codex_edit"
+_assert_eq "codex child: allowed with the bypass" "0" "$HOOK_EXIT"
+_run_agent_cli status "${_codex_ids[@]}"
+_assert_exit "codex child status: exit 0 when on" 0 "$CLI_EXIT"
+_assert_contains "codex child status: names the parent" "$_codex_root" "$CLI_STDOUT"
+_run_agent_cli off "${_codex_ids[@]}"
+_assert_exit "codex child off: exit 0" 0 "$CLI_EXIT"
+_assert_file_missing "codex child off: the parent's marker is gone" "$(_runtime_marker "$_codex_root")"
+
+# A Codex subagent below another agent, whose ids it inherited.
+_CHAIN=(codex zsh claude)
+_on_marks "codex child in claude" codex "${_codex_ids[@]}" CLAUDE_CODE_SESSION_ID="$_other"
+_CHAIN=(codex muse-bin-1.4.3-)
+_on_marks "codex child in muse" codex "${_codex_ids[@]}" MUSE_SESSION_ID="$_other"
+_CHAIN=(codex opencode)
+_on_marks "codex child in opencode" codex "${_codex_ids[@]}" \
+  AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID="$_other"
+_CHAIN=()
+_on_marks "codex child, no process visible" codex "${_codex_ids[@]}"
+
+# The reverse: an agent that was started from the subagent's shell and inherited
+# Codex's ids must not lift the guard of the Codex session.
+_CHAIN=(claude zsh codex)
+_on_marks "claude in a codex child" other "${_codex_ids[@]}" CLAUDE_CODE_SESSION_ID="$_other"
+_on_marks "claude in a codex main agent" other CODEX_SESSION_ID="$_codex_root" \
+  CODEX_THREAD_ID="$_codex_root" CLAUDE_CODE_SESSION_ID="$_other"
+_CHAIN=(agent codex)
+_on_marks "grok in a codex child" other "${_codex_ids[@]}" GROK_SESSION_ID="$_other"
+_CHAIN=(opencode codex)
+_on_marks "opencode in a codex child" other "${_codex_ids[@]}" \
+  AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID="$_other"
+
+# Nobody can tell whose shell this is: change nothing.
+_CHAIN=()
+_on_marks "codex and claude ids, no process visible" none "${_codex_ids[@]}" CLAUDE_CODE_SESSION_ID="$_other"
+_assert_contains "undecided shell: says why" "cannot tell whether" "$CLI_STDERR"
+_CHAIN=(node codex)
+_on_marks "a renamed pi in a codex child" none "${_codex_ids[@]}" AI_AGENT=pi
+for _cmd in off status; do
+  _run_agent_cli "$_cmd" "${_codex_ids[@]}" AI_AGENT=pi
+  _assert_exit "undecided shell: $_cmd exits 1" 1 "$CLI_EXIT"
+  _assert_contains "undecided shell: $_cmd says why" "cannot tell whether" "$CLI_STDERR"
+done
+
+# An adapter can name its runtime after a process that no list here knows.
+_CHAIN=(opencode2 bash codex)
+_on_marks "a renamed opencode in a codex child" none "${_codex_ids[@]}" \
+  AGENTGUARD_NAME=opencode2 AGENTGUARD_SESSION_ID="$_other"
+
+# The Codex binary under its release name, cut to 15 characters by the kernel.
+_CHAIN=(codex-x86_64-un zsh claude)
+_on_marks "codex main agent under its release name" codex CODEX_SESSION_ID="$_codex_root" \
+  CODEX_THREAD_ID="$_codex_root" CLAUDE_CODE_SESSION_ID="$_other"
+_on_marks "codex child under its release name" codex "${_codex_ids[@]}" CLAUDE_CODE_SESSION_ID="$_other"
+# Under a name nobody knows, the ids decide as before, and a child is refused.
+_CHAIN=(cdx zsh claude)
+_on_marks "codex main agent under an unknown name" codex CODEX_SESSION_ID="$_codex_root" \
+  CODEX_THREAD_ID="$_codex_root" CLAUDE_CODE_SESSION_ID="$_other"
+_on_marks "codex child under an unknown name" none "${_codex_ids[@]}" CLAUDE_CODE_SESSION_ID="$_other"
+
+# Older Codex, started from newer Codex, inherits the outer session's id.
+_CHAIN=(codex bash codex)
+_on_marks "older codex in newer codex" other CODEX_SESSION_ID="$_codex_root" CODEX_THREAD_ID="$_other"
+
+# Older Codex names only the thread. Without state it may be a subagent.
+_CHAIN=(codex claude)
+_on_marks "older codex, unknown thread" none CODEX_THREAD_ID="$_codex_child" CLAUDE_CODE_SESSION_ID="$_other"
+_assert_contains "older codex, unknown thread: says why" "it may be a subagent" "$CLI_STDERR"
+_on_marks "older codex, main agent" codex CODEX_THREAD_ID="$_codex_root" CLAUDE_CODE_SESSION_ID="$_other"
+_CHAIN=()
+
+# A Grok child has state of its own, but its shell can only name the parent.
+_grok_root="grok-root-$$"
+_grok_edit=$(_agent_payload "$_grok_root" PreToolUse '{"subagentType": "explore", "promptId": "p1"}')
+_fill_churn grok "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+_run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+_assert_eq "grok child: refused before the bypass" "2" "$HOOK_EXIT"
+_run_agent_cli on GROK_SESSION_ID="$_grok_root"
+_run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+_assert_eq "grok child: allowed with the parent's bypass" "0" "$HOOK_EXIT"
+_run_agent_cli off GROK_SESSION_ID="$_grok_root"
+_run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+_assert_eq "grok child: refused again after off" "2" "$HOOK_EXIT"
+
+echo "=== churn: a subagent's compaction keeps the parent's counts ==="
+
+# Case: name, runtime, the hooks' ids, the child's fields, and its session id
+# ("" for the parent's).
+_compact_case() {
+  local name="$1" agent="$2" ids="$3" fields="$4" child="$5"
+  local root="compact-$agent-$$" edit
+  local -a env=()
+  [ -z "$ids" ] || env=("$ids=$root")
+  edit=$(_agent_payload "$root" PreToolUse)
+  _fill_churn "$agent" "$edit" ${env[@]+"${env[@]}"}
+  _run_agent_hook "$agent" "$COMPACT_HOOK" \
+    "$(_agent_payload "${child:-$root}" PreCompact "$fields")" ${env[@]+"${env[@]}"}
+  _assert_exit "$name: the compact hook exits 0" 0 "$HOOK_EXIT"
+  _run_agent_hook "$agent" "$PRE_EDIT" "$edit" ${env[@]+"${env[@]}"}
+  _assert_eq "$name: the parent's counts stay after a child's compaction" "2" "$HOOK_EXIT"
+  _run_agent_hook "$agent" "$COMPACT_HOOK" \
+    "$(_agent_payload "$root" PreCompact '{"agent_id": ""}')" ${env[@]+"${env[@]}"}
+  _run_agent_hook "$agent" "$PRE_EDIT" "$edit" ${env[@]+"${env[@]}"}
+  _assert_eq "$name: the parent's own compaction clears them" "0" "$HOOK_EXIT"
+}
+_compact_case "claude compaction" claude "" '{"agent_id": "a1"}' ""
+_compact_case "codex compaction" codex "" '{"agent_id": "a1"}' ""
+_compact_case "opencode compaction" opencode AGENTGUARD_SESSION_ID '{"agent_id": "a1"}' ""
+_compact_case "muse compaction" muse MUSE_SESSION_ID '{}' "muse-child-$$"
+
+# The same for a session start that names a subagent. It keeps the bypass too.
+_start_root="start-claude-$$"
+_start_edit=$(_agent_payload "$_start_root" PreToolUse)
+_fill_churn claude "$_start_edit"
+_run_agent_cli on CLAUDE_CODE_SESSION_ID="$_start_root"
+_run_agent_hook claude "$MOCK_SS_DIR/bin/agent-hook-session-start" \
+  "$(_agent_payload "$_start_root" SessionStart '{"source": "compact", "agent_id": "a1"}')"
+_assert_file_exists "subagent session start: the parent's bypass stays" "$(_runtime_marker "$_start_root")"
+rm -f "$(_runtime_marker "$_start_root")"
+_run_agent_hook claude "$PRE_EDIT" "$_start_edit"
+_assert_eq "subagent session start: the parent's counts stay" "2" "$HOOK_EXIT"
+_run_agent_hook claude "$MOCK_SS_DIR/bin/agent-hook-session-start" \
+  "$(_agent_payload "$_start_root" SessionStart '{"source": "compact"}')"
+_run_agent_hook claude "$PRE_EDIT" "$_start_edit"
+_assert_eq "session start: clears the session's own counts" "0" "$HOOK_EXIT"
+
+# A Grok child has counts of its own, and its compaction clears those.
+_run_agent_hook grok "$COMPACT_HOOK" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+_run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
+_assert_eq "grok compaction: a child clears its own counts" "0" "$HOOK_EXIT"
 
 _test_summary
