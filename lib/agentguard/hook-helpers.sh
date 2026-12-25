@@ -2691,6 +2691,13 @@ _hook_note_ask() {
   local own_thread="${CODEX_THREAD_ID:-}"
   local -a mine=() old=()
   ! _hook_hm_backend && _hook_ask_dir dir || return 0
+  # A tool can call the guard to check a command of its own. That names no event
+  # and says nothing about whose shell this is, but its note would count as one of
+  # an agent without an id, which decides that nothing is proven.
+  if [ -z "${_HOOK_INPUT_EVENT:-}" ]; then
+    # The event of a payload that names no session has not been read.
+    case "${_HOOK_INPUT:-}" in *'"hook_event_name"'* | *'"hookEventName"'*) ;; *) return 0 ;; esac
+  fi
   _hook_mark_older_codex
   for id in "${AGENTGUARD_OPENCODE_SESSION_ID:-}" "${MUSE_SESSION_ID:-}" "${GROK_SESSION_ID:-}" \
     "${PI_SESSION_ID:-}" "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" "${CLAUDE_CODE_SESSION_ID:-}"; do

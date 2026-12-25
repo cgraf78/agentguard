@@ -1110,6 +1110,22 @@ _before other "" "" ls
 _before other "" "" ls
 _assert_eq "one note for an agent without an id" 2 "$(_asks)"
 _forget
+# An agent whose payload names no session still has one.
+_before claude n-cl "" ./script "${_both[@]}"
+for _event in hook_event_name hookEventName; do
+  _run_agent_hook other "$PRE_BASH" '{"'"$_event"'": "PreToolUse", "tool_input": {"command": "ls"}}' \
+    AGENTGUARD_SESSION_ID=n-other "${_both[@]}"
+  _assert_eq "$_event without a session: leaves a note" 2 "$(_asks)"
+  _marks_only "$_event without a session: that agent" n-other "${_both[@]}" AGENTGUARD_SESSION_ID=n-other
+done
+_forget
+# A tool can call the guard for a command of its own, and is no agent.
+_before claude n-cl "" ./script "${_both[@]}"
+_run_agent_hook "" "$PRE_BASH" '{"tool_input": {"command": "ls", "workdir": "/"}}'
+_assert_eq "a check that no agent asked for: allowed" 0 "$HOOK_EXIT"
+_assert_eq "a check that no agent asked for leaves no note" 1 "$(_asks)"
+_marks_only "claude in a codex child, after such a check" n-cl "${_both[@]}"
+_forget
 # A limit that kills the writer does not stop the command.
 cat >"$TEST_TMPDIR/limited" <<LIMITED
 #!/usr/bin/env bash
