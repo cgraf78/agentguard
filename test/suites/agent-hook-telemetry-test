@@ -1817,12 +1817,24 @@ _assert_eq "current: codex subagent shell without a launcher id resolves the roo
   "$AGENTGUARD_TELEMETRY_DIR/sessions/codex/root-two" "$CLI_OUT"
 _run_cli_as "CODEX_THREAD_ID=thread-kid" path current
 _assert_eq "current: an unnamed codex subagent exits 1" "1" "$CLI_EXIT"
-# With another agent's id beside them, and no process to decide, it is no guess.
+# With another agent's id beside them, and no process to decide, it shows the
+# other agent and says that this is a guess.
 _run_hook_as claude "" "$TELEMETRY_HOOK" "$(jq -c '.session_id = "claude-near"' <<<"$PRE_TOOL")"
-_run_cli_as "CODEX_SESSION_ID=root-two CODEX_THREAD_ID=thread-kid CLAUDE_CODE_SESSION_ID=claude-near" path current
-_assert_eq "current: an undecided shell exits 1" "1" "$CLI_EXIT"
-_assert_eq "current: an undecided shell names no session" "" "$CLI_OUT"
-_assert_contains "current: an undecided shell says why" "cannot tell whether" "$CLI_ERR"
+_both="CODEX_SESSION_ID=root-two CODEX_THREAD_ID=thread-kid CLAUDE_CODE_SESSION_ID=claude-near"
+_run_cli_as "$_both" path current
+_assert_eq "current: an undecided shell shows the other agent" \
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/claude/claude-near" "$CLI_OUT"
+_assert_contains "current: an undecided shell says that it is a guess" "showing the more likely one" "$CLI_ERR"
+# Unless the hook before the command has said who asks.
+_run_hook_as codex "CLAUDE_CODE_SESSION_ID=claude-near" "$PRE_BASH" '{"session_id":"root-two","hook_event_name":"PreToolUse","tool_name":"Bash","agent_id":"thread-kid","tool_input":{"command":"agentguard-telemetry path current"}}'
+_run_cli_as "$_both" path current
+_assert_eq "current: the session that asked" "$AGENTGUARD_TELEMETRY_DIR/sessions/codex/root-two" "$CLI_OUT"
+_assert_eq "current: the session that asked is no guess" "" "$CLI_ERR"
+# That note does not prove anything about an agent that it does not mention.
+_run_hook_as codex "" "$PRE_BASH" '{"session_id":"root-two","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"agentguard-telemetry path current"}}'
+_run_hook_as claude "" "$TELEMETRY_HOOK" "$(jq -c '.session_id = "claude-near"' <<<"$PRE_TOOL")"
+_run_cli_as "CODEX_SESSION_ID=root-two CODEX_THREAD_ID=root-two CLAUDE_CODE_SESSION_ID=claude-near" path current
+_assert_eq "current: another agent whose note is missing" "$AGENTGUARD_TELEMETRY_DIR/sessions/claude/claude-near" "$CLI_OUT"
 
 _assert_eq "event name: nested failure name in tool input is not the event" "PostToolUse" \
   "$(_event_name_for post-mcp '{"session_id":"s","hook_event_name":"PostToolUse","tool_input":{"payload":{"hook_event_name":"PostToolUseFailure"}}}')"

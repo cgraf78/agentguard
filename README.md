@@ -721,6 +721,17 @@ so SessionStart prunes their session directories with nothing written for
 removes nothing, because resumed sessions reuse their key and expect their
 markers. The tmp fallback is never pruned.
 
+An agent's tool shell cannot always tell its own session from the ids it
+inherited. So the hook that runs before a command leaves a note with its session
+in `~/.local/state/agentguard/hook-state-asks/`, for `agentguard-churn-bypass` and
+`agentguard-telemetry ... current` to read. Codex leaves one for these two commands,
+and for every command where it sees that it runs inside another kind of agent. Any
+other agent that runs inside Codex leaves one for every command, and so do Muse, Grok, and
+unknown runtimes while a Codex note is there, because they may not see where they
+run. It is a small file for each agent, which its next command there removes or
+replaces, and it counts for a day. Where the notes prove nothing, the ids and the
+process tree decide.
+
 Launchers should set `AGENTGUARD_NAME` with `AGENTGUARD_SESSION_ID` when they know
 the concrete agent. `AGENTGUARD_SESSION_ID` alone falls back to the generic
 `agent` identity.

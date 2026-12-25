@@ -585,7 +585,7 @@ _no_ids=(
   -u AGENTGUARD_NAME -u AGENTGUARD_SESSION_ID -u MUSE_SESSION_ID -u CODEX_THREAD_ID
   -u CODEX_SESSION_ID -u CODEX_INTERNAL_ORIGINATOR_OVERRIDE -u GROK_SESSION_ID
   -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u PI_SESSION_ID
-  -u AI_AGENT -u AGENT
+  -u AI_AGENT -u AGENT -u AGENTGUARD_OPENCODE_SESSION_ID
 )
 
 # Run hook $2 as runtime $1 for payload $3, with only the ids in the rest.
@@ -748,7 +748,7 @@ _CHAIN=(codex claude)
 _on_marks "older codex, unknown thread" none CODEX_THREAD_ID="$_codex_child" CLAUDE_CODE_SESSION_ID="$_other"
 _assert_contains "older codex, unknown thread: says why" "it may be a subagent" "$CLI_STDERR"
 _assert_contains "older codex, unknown thread: says what the main agent can do" \
-  "try again after its first edit" "$CLI_STDERR"
+  "try again after its next command" "$CLI_STDERR"
 _on_marks "older codex, an id that the caller gave" other CODEX_THREAD_ID="$_codex_child" \
   AGENTGUARD_SESSION_ID="$_other"
 _on_marks "older codex, main agent" codex CODEX_THREAD_ID="$_codex_root" CLAUDE_CODE_SESSION_ID="$_other"
@@ -766,6 +766,420 @@ _assert_eq "grok child: allowed with the parent's bypass" "0" "$HOOK_EXIT"
 _run_agent_cli off GROK_SESSION_ID="$_grok_root"
 _run_agent_hook grok "$PRE_EDIT" "$_grok_edit" GROK_SESSION_ID="$_grok_root"
 _assert_eq "grok child: refused again after off" "2" "$HOOK_EXIT"
+
+echo "=== churn-bypass: the hook before the command says who asks ==="
+
+PRE_BASH="$BIN_DIR/agent-hook-pre-bash"
+_state_root="$TEST_TMPDIR/agentguard/hook-state"
+
+# The hook of runtime $1 before command $4 in session $2, by subagent $3 or ""
+# for the main agent, with the ids in the rest.
+_before() {
+  local agent="$1" session="$2" child="$3" cmd="$4"
+  shift 4
+  _run_agent_hook "$agent" "$PRE_BASH" "$(jq -cn --arg sid "$session" --arg child "$child" --arg cmd "$cmd" \
+    '{session_id: $sid, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $cmd}}
+      + if $child == "" then {} else {agent_id: $child} end')" "$@"
+}
+_asks() {
+  local file count=0
+  for file in "$_AGENTGUARD_ASK_DIR"/*; do [ ! -e "$file" ] || count=$((count + 1)); done
+  printf '%s\n' "$count"
+}
+_forget() { rm -rf "$_AGENTGUARD_ASK_DIR"; }
+
+# Run `on` with the ids in the rest: it marks session $2 and no other, or
+# nothing for "none".
+_marks_only() {
+  local name="$1" want="$2" file got=''
+  shift 2
+  _run_agent_cli on "$@"
+  for file in "$_state_root"/*/edit-churn-bypass; do
+    [ -e "$file" ] || continue
+    file="${file%/edit-churn-bypass}"
+    got="${got:+$got }${file##*/}"
+    rm -f "$file/edit-churn-bypass"
+  done
+  _assert_eq "$name: marks $want" "$want" "${got:-none}"
+}
+rm -f "$_state_root"/*/edit-churn-bypass
+_forget
+_on="agentguard-churn-bypass on 'a reason'"
+_kid=(CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-kid)
+_claude=(CLAUDE_CODE_SESSION_ID=n-cl)
+_muse=(MUSE_SESSION_ID=n-mu)
+_both=("${_kid[@]}" "${_claude[@]}")
+
+# No process is visible, and the same ids can mean either nesting. Each agent
+# runs a script here, so that the hook does not see that it asks.
+_CHAIN=()
+_marks_only "without a note" none "${_both[@]}"
+_before claude n-cl "" ./script "${_both[@]}"
+_marks_only "claude in a codex child" n-cl "${_both[@]}"
+_marks_only "claude in a codex child, second question of one command" n-cl "${_both[@]}"
+_forget
+_before claude n-cl a1 ./script "${_both[@]}"
+_marks_only "a claude subagent in a codex child" n-cl "${_both[@]}"
+_forget
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_marks_only "a codex child in claude" n-cx "${_both[@]}"
+_forget
+_before codex n-cx n-kid ./script "${_muse[@]}"
+_marks_only "a codex child in muse" n-cx "${_kid[@]}" "${_muse[@]}"
+_forget
+_before opencode n-oc "" ./script AGENTGUARD_SESSION_ID=n-oc "${_kid[@]}"
+_marks_only "opencode in a codex child" n-oc "${_kid[@]}" AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID=n-oc
+_forget
+_before codex n-cx n-kid ./script GROK_SESSION_ID=n-gr
+_marks_only "a codex child in grok" n-cx "${_kid[@]}" GROK_SESSION_ID=n-gr
+_forget
+_before codex n-cx n-kid ./script PI_SESSION_ID=n-pi
+_marks_only "a codex child in pi" n-cx "${_kid[@]}" PI_SESSION_ID=n-pi
+_forget
+_before codex n-cx n-kid ./script CLAUDE_CODE_CURRENT_SESSION_ID=n-cl
+_marks_only "a codex child in claude, by its other variable" n-cx "${_kid[@]}" CLAUDE_CODE_CURRENT_SESSION_ID=n-cl
+_forget
+_before grok n-gr "" ./script GROK_SESSION_ID=n-gr "${_kid[@]}"
+_marks_only "grok in a codex child" n-gr "${_kid[@]}" GROK_SESSION_ID=n-gr
+_forget
+_before other n-other "" ./script "${_kid[@]}"
+_marks_only "an unknown agent in a codex child" n-other "${_kid[@]}" AGENTGUARD_SESSION_ID=n-other
+_forget
+_oc=(AGENTGUARD_OPENCODE_SESSION_ID=n-oc)
+_before codex n-cx n-kid ./script "${_oc[@]}"
+_marks_only "a codex child in opencode" n-cx \
+  "${_kid[@]}" "${_oc[@]}" AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID=n-oc
+_forget
+# Muse hides the ids from its hooks, which cannot know that they are nested.
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "muse in a codex child, by script" none "${_kid[@]}" "${_muse[@]}"
+_before muse n-mu "" "$_on" "${_muse[@]}"
+_marks_only "muse in a codex child" n-mu "${_kid[@]}" "${_muse[@]}"
+_forget
+
+# An older Codex names no session in its shell, and its subagent has a thread that
+# no payload names. Only its main agent's hooks show which release it is.
+_older=(CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-oldkid)
+_CHAIN=(codex bash codex)
+_before codex n-old "" ls CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-old
+_before codex n-old "" ./script "${_older[@]}"
+_marks_only "an older codex's child in a newer codex" n-old "${_older[@]}"
+_CHAIN=()
+_forget
+_before codex n-old "" "$_on" CODEX_THREAD_ID=n-oldkid
+_marks_only "an older codex's child" n-old CODEX_THREAD_ID=n-oldkid
+_forget
+_run_agent_hook codex "$MOCK_SS_DIR/bin/agent-hook-session-start" \
+  "$(_agent_payload n-old2 SessionStart)" CODEX_THREAD_ID=n-old2
+_run_agent_hook codex "$MOCK_SS_DIR/bin/agent-hook-session-start" \
+  "$(_agent_payload n-old2 SessionStart '{"source": "compact"}')" CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-oldkid2
+_before codex n-old2 "" ./script CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-oldkid2
+_marks_only "an older codex that ran no command itself" n-old2 CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-oldkid2
+_forget
+
+# The note of an outer agent still waits when an inner one asks.
+_before muse n-mu "" "$_on" "${_muse[@]}"
+_before codex n-cx n-kid ./script "${_muse[@]}"
+_marks_only "a codex child in muse that asked before" n-cx "${_kid[@]}" "${_muse[@]}"
+_forget
+_before codex n-cx n-kid "$_on"
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "muse in a codex child that asked before" n-mu "${_kid[@]}" "${_muse[@]}"
+_forget
+_before codex n-cx n-kid "$_on"
+_before claude n-cl "" ./script "${_both[@]}"
+_marks_only "claude in a codex child that asked before" n-cl "${_both[@]}"
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "muse in claude in a codex child" n-mu "${_both[@]}" "${_muse[@]}"
+_forget
+_before muse n-mu "" "$_on" "${_muse[@]}"
+_before claude n-cl "" ./script "${_both[@]}" "${_muse[@]}"
+_marks_only "claude in muse in a codex child" n-cl "${_both[@]}" "${_muse[@]}"
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "claude in muse, or that muse resumed in claude" none "${_both[@]}" "${_muse[@]}"
+_forget
+_before opencode n-oc "" ./script AGENTGUARD_SESSION_ID=n-oc "${_both[@]}"
+_before claude n-cl "" ./script "${_both[@]}"
+_marks_only "opencode in claude in a codex child" n-oc "${_both[@]}" AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID=n-oc
+_forget
+
+_before grok n-gr "" ./script GROK_SESSION_ID=n-gr "${_kid[@]}"
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "muse in grok in a codex child" n-mu "${_kid[@]}" GROK_SESSION_ID=n-gr "${_muse[@]}"
+_forget
+_before other n-other "" ./script "${_kid[@]}"
+_before opencode n-oc "" ./script AGENTGUARD_SESSION_ID=n-oc "${_kid[@]}"
+_marks_only "opencode in an unknown agent in a codex child" n-oc \
+  "${_kid[@]}" AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID=n-oc
+_forget
+
+# The note of an inner agent can be missing. This shell has its id, which the
+# others did not see, so that their notes prove nothing.
+_before codex n-cx n-kid ./script CLAUDE_CODE_SESSION_ID=n-outer
+_marks_only "claude without a note in a codex child in claude" none "${_both[@]}"
+_marks_only "muse without a note in a codex child in claude" none \
+  "${_kid[@]}" CLAUDE_CODE_SESSION_ID=n-outer "${_muse[@]}"
+_marks_only "opencode without a note in a codex child in claude" none "${_kid[@]}" CLAUDE_CODE_SESSION_ID=n-outer \
+  AGENTGUARD_NAME=opencode AGENTGUARD_SESSION_ID=n-oc AGENTGUARD_OPENCODE_SESSION_ID=n-oc
+_forget
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_marks_only "a codex child in claude in an unknown agent, which its hooks cannot see" n-cx \
+  "${_both[@]}" AGENTGUARD_SESSION_ID=n-other
+_forget
+_before codex n-cx other-kid "$_on"
+_before muse n-mu "" "codex exec x; $_on" "${_muse[@]}"
+_marks_only "muse that waits for a codex whose note is missing" none "${_kid[@]}" "${_muse[@]}"
+_forget
+_before grok n-gr "" "$_on" GROK_SESSION_ID=n-gr
+_marks_only "grok, which may show what it hides" none "${_kid[@]}" GROK_SESSION_ID=n-gr
+_forget
+_before codex n-cx other-kid "$_on"
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "muse that did not ask, with a codex child whose note is missing" none "${_kid[@]}" "${_muse[@]}"
+_forget
+
+# A script asks while the hook of the agent's next command replaces the note.
+_before claude n-cl "" ./script "${_both[@]}" CLAUDE_CODE_CURRENT_SESSION_ID=n-cl
+_before codex n-cx n-kid ./script CLAUDE_CODE_SESSION_ID=n-outer
+_slow=$(_tmpdir)
+cat >"$_slow/rm" <<'RM'
+#!/bin/sh
+case "$*" in *"$_AGENTGUARD_ASK_DIR"*) cat "$_AGENTGUARD_ASK_DIR"/* >>"${0%/*}/seen" ;; esac
+exec /bin/rm "$@"
+RM
+chmod +x "$_slow/rm"
+_before claude n-cl "" ./script "${_both[@]}" CLAUDE_CODE_CURRENT_SESSION_ID=n-cl PATH="$_slow:$PATH"
+_assert_eq "the new note is there before the old one goes" 2 "$(grep -c '^n-cl$' "$_slow/seen")"
+_assert_eq "then the old one goes" 2 "$(_asks)"
+_forget
+
+# A session that an older Codex began can go on in a newer one, which a subagent
+# started. Its hooks then have the subagent's thread, like those of a subagent.
+_run_agent_hook codex "$MOCK_SS_DIR/bin/agent-hook-session-start" "$(_agent_payload n-was SessionStart)" CODEX_THREAD_ID=n-was
+_run_agent_hook codex "$MOCK_SS_DIR/bin/agent-hook-session-start" "$(_agent_payload n-was SessionStart)" "${_kid[@]}"
+_before codex n-was "" "$_on" "${_kid[@]}"
+_CHAIN=(codex bash)
+_marks_only "a codex child after a session of an older codex went on in it" n-cx "${_kid[@]}"
+_CHAIN=()
+_forget
+_before codex n-old "" ./script CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-old
+_before codex n-old "" ./script "${_both[@]}"
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_marks_only "two sessions that show the same thread" none "${_both[@]}"
+_forget
+
+# A session that was resumed inside an agent that it had started is both.
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_before claude n-cl "" ./script "${_both[@]}"
+_marks_only "claude resumed in its own codex child" none "${_both[@]}"
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_marks_only "a codex child in which its claude was resumed" none "${_both[@]}"
+_forget
+_main=(CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=n-cx)
+_CHAIN=(codex bash claude)
+_before codex n-cx "" ./script "${_claude[@]}"
+_before claude n-cl "" ./script "${_main[@]}" "${_claude[@]}"
+_marks_only "codex in which its claude was resumed, visible" n-cx "${_main[@]}" "${_claude[@]}"
+_CHAIN=()
+_forget
+
+# So does the note of an agent that has ended, which this shell does not name.
+_before claude n-gone "" ./script "${_kid[@]}" CLAUDE_CODE_SESSION_ID=n-gone
+_before codex n-gonecx "" "$_on" "${_kid[@]}"
+_marks_only "a codex child after others that it started" n-cx "${_kid[@]}"
+_before claude n-cl "" ./script "${_both[@]}"
+_marks_only "claude after others in the same shell" n-cl "${_both[@]}"
+_forget
+_before codex n-cx other-kid "$_on"
+_marks_only "a note of another codex child" none "${_both[@]}"
+_forget
+_before codex n-cx "" "$_on"
+_marks_only "a note of the main codex agent" none "${_both[@]}"
+_forget
+_before grok n-gr "" ./script CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=other-kid GROK_SESSION_ID=n-gr
+_marks_only "a note of grok from another codex child" none "${_kid[@]}" GROK_SESSION_ID=n-gr
+_forget
+_before claude n-cl "" "$_on" CODEX_SESSION_ID=n-cx CODEX_THREAD_ID=other-kid "${_claude[@]}"
+_marks_only "claude's note from another codex child" none "${_both[@]}"
+_forget
+
+# An agent of an unknown runtime may leave no id in its shell.
+_before claude n-cl "" ./script "${_both[@]}"
+_before other n-other "" ./script
+_marks_only "an unknown agent that may run in claude" none "${_both[@]}"
+_forget
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_before muse 4242 "" ./script
+_marks_only "a muse without an id that may run in codex" none "${_both[@]}"
+_forget
+_before codex n-cx n-kid ./script "${_claude[@]}"
+_before muse n-elsewhere "" ./script MUSE_SESSION_ID=n-elsewhere
+_marks_only "a muse elsewhere, whose shell would name it" n-cx "${_both[@]}"
+_forget
+# Nor can others see that it was resumed inside them. Then its note is not the last.
+_before other n-other "" ./script "${_kid[@]}"
+_marks_only "an unknown agent in a codex child, again" n-other "${_kid[@]}" AGENTGUARD_SESSION_ID=n-other
+_before codex n-cx n-kid ./script
+_marks_only "a codex child in which its unknown agent was resumed" none "${_both[@]}" AGENTGUARD_SESSION_ID=n-other
+_forget
+# But the processes can show that Codex asks.
+_CHAIN=(codex bash claude)
+_before muse n-mu "" "$_on" "${_muse[@]}"
+_marks_only "codex below claude, with muse's note" n-cx "${_both[@]}"
+_CHAIN=()
+_forget
+
+# The next command of the same agent replaces the note.
+_before codex n-cx n-kid "$_on"
+_before codex n-cx other-kid ls
+_assert_eq "another subagent's command keeps the note" 1 "$(_asks)"
+_before codex n-cx n-kid ls
+_assert_eq "the same agent's next command removes the note" 0 "$(_asks)"
+_before claude n-cl "" ls "${_both[@]}"
+_before claude n-cl "" ls "${_both[@]}"
+_assert_eq "one note for each nested agent" 1 "$(_asks)"
+_forget
+
+# A file that is no note, or an old one, decides nothing, and the next note clears
+# it away. "08" would be an octal number.
+# shellcheck disable=SC2046 # One digit for each number.
+for _stamp in 1000000 08 x '' 99999999999999999 $(printf '9%.0s' $(seq 5000)); do
+  mkdir -p "$_AGENTGUARD_ASK_DIR"
+  printf '%s\n' "$_stamp" n-cl '' n-kid claude 'n-cx n-kid' '' >"$_AGENTGUARD_ASK_DIR/1000.1"
+  _marks_only "stamp ${_stamp:0:20}" none "${_both[@]}"
+  _assert_eq "stamp ${_stamp:0:20}: no noise" "" "$(printf '%s' "$CLI_STDERR" | grep -E 'line [0-9]+:' || true)"
+  _before claude n-cl "" ls "${_both[@]}"
+  _assert_eq "stamp ${_stamp:0:20}: cleared away" 1 "$(_asks)"
+  _forget
+done
+
+# A note counts for a day, also after the clock was set back.
+_age() {
+  for _note in "$_AGENTGUARD_ASK_DIR"/*; do
+    printf '%s\n' "$(($(date +%s) - $1))000000" >"$TEST_TMPDIR/aged"
+    sed 1d "$_note" >>"$TEST_TMPDIR/aged"
+    cat "$TEST_TMPDIR/aged" >"$_note"
+  done
+}
+_aged() {
+  _before claude n-cl "" ./script "${_both[@]}"
+  _age "$1"
+}
+_aged -3000
+_before codex n-other "" "$_on"
+_marks_only "a note from before the clock was set back" n-cl "${_both[@]}"
+_forget
+_aged 80000
+_marks_only "a note of some hours ago" n-cl "${_both[@]}"
+_aged 90000
+_marks_only "a note of the day before" none "${_both[@]}"
+_forget
+# But a question is answered at once.
+_before muse n-mu "" "$_on" "${_muse[@]}"
+_age 120
+_marks_only "a codex child without a note, some time after its muse asked" none "${_kid[@]}" "${_muse[@]}"
+_forget
+# After the clock was set back, times prove nothing.
+_before muse n-mu "" "$_on" "${_muse[@]}"
+_age -600
+_marks_only "a codex child without a note, after its muse asked and the clock was set back" none "${_kid[@]}" "${_muse[@]}"
+_forget
+_before codex n-cx n-kid ./script "${_muse[@]}"
+_age -300
+_before muse n-mu "" ./script "${_muse[@]}"
+_marks_only "muse resumed in its own codex child, after the clock was set back" none "${_kid[@]}" "${_muse[@]}"
+_forget
+
+# Other things in the directory are left alone and stop nothing.
+_dir="$_AGENTGUARD_ASK_DIR"
+mkdir -p "$_dir/3.3"
+printf 'x' >"$_dir/thesis.txt"
+mkfifo "$_dir/2.2"
+_before claude n-cl "" ls "${_both[@]}"
+_assert_eq "a pipe among the notes: allowed" 0 "$HOOK_EXIT"
+_assert_file_exists "a file that is no note stays" "$_dir/thesis.txt"
+mkfifo "$_dir/2.2" 2>/dev/null || true
+_marks_only "a pipe and a directory among the notes" n-cl "${_both[@]}"
+_forget
+_before claude n-cl "" ls "${_both[@]}"
+_assert_eq "only the user can read a note" "-rw-------" "$(find "$_dir" -type f -exec ls -l {} + | cut -c1-10)"
+_forget
+# An agent without any id has one note, not one for each hook.
+_before codex n-cx "" "$_on"
+_before other "" "" ls
+_before other "" "" ls
+_assert_eq "one note for an agent without an id" 2 "$(_asks)"
+_forget
+# A limit that kills the writer does not stop the command.
+cat >"$TEST_TMPDIR/limited" <<LIMITED
+#!/usr/bin/env bash
+ulimit -f 0
+"$PRE_BASH" 2>&1 | cat | cat >/dev/null
+exit "\${PIPESTATUS[0]}"
+LIMITED
+chmod +x "$TEST_TMPDIR/limited"
+_unlimited="$PRE_BASH"
+PRE_BASH="$TEST_TMPDIR/limited"
+_before claude n-cl "" ls "${_both[@]}"
+PRE_BASH="$_unlimited"
+_assert_eq "no file may be written: allowed" 0 "$HOOK_EXIT"
+_assert_eq "no file may be written: nothing is left" 0 "$(_asks)"
+_forget
+
+# A hook that was killed leaves its unfinished note, and one may be at work.
+mkdir -p "$_AGENTGUARD_ASK_DIR"
+_now_s=$(date +%s)
+: >"$_AGENTGUARD_ASK_DIR/$((_now_s - 100))000000.1~"
+: >"$_AGENTGUARD_ASK_DIR/${_now_s}000000.2~"
+_before claude n-cl "" ls "${_both[@]}"
+_assert_eq "an unfinished note goes" no "$([ -e "$_AGENTGUARD_ASK_DIR/$((_now_s - 100))000000.1~" ] && echo yes || echo no)"
+_assert_file_exists "a new one that is being written stays" "$_AGENTGUARD_ASK_DIR/${_now_s}000000.2~"
+_forget
+
+# Only a command that runs one of the two leaves a note.
+_asked() {
+  local want="$1" cmd="$2"
+  _before codex n-cx n-kid "$cmd"
+  _assert_eq "note for: ${cmd:0:80}" "$want" "$(_asks)"
+  _assert_eq "allowed: ${cmd:0:80}" 0 "$HOOK_EXIT"
+  _forget
+}
+_long="$(printf 'x%.0s' $(seq 4000))"
+# shellcheck disable=SC2016 # The commands are only read, not run.
+for _cmd in 'agentguard-churn-bypass on' 'agentguard-churn-bypass status' 'cd /tmp && agentguard-churn-bypass off' \
+  '/opt/bin/agentguard-churn-bypass on "big change"' 'X=1 agentguard-telemetry path current' \
+  'agentguard-telemetry show current | head' 'd=$(agentguard-telemetry path current)' \
+  $'true\nagentguard-telemetry show --json current' "agentguard-churn-bypass on 'follow-up to #270'"; do
+  _asked 1 "$_cmd"
+done
+for _cmd in 'ls' 'agentguard-telemetry sessions' 'agentguard-telemetry show latest' 'agentguard-churn-bypass --help' \
+  'echo agentguard-churn-bypass on' "claude -p 'x; agentguard-churn-bypass on'" \
+  'codex exec "run it; agentguard-churn-bypass on"' $'codex exec - <<E\nagentguard-churn-bypass on\nE' \
+  $'true # x\nagentguard-churn-bypass on' "echo \\' ; agentguard-churn-bypass on" './agentguard-churn-bypass-old on' \
+  $'agentguard-telemetry sessions\necho current' 'agentguard-telemetry show latest > current' \
+  "echo $_long; agentguard-churn-bypass on"; do
+  _asked 0 "$_cmd"
+done
+# Outside Codex, the ids are clear.
+_before claude n-cl "" "$_on" "${_claude[@]}"
+_assert_eq "claude outside codex leaves no note" 0 "$(_asks)"
+# A memory backend acts for the live session, and may not speak for it.
+_before claude n-cl "" "$_on" "${_both[@]}" HIVE_MEMORY_HOOK_ACTIVE=1
+_assert_eq "a memory backend leaves no note" 0 "$(_asks)"
+# A place that cannot take the note stops no command.
+printf 'x' >"$_AGENTGUARD_ASK_DIR"
+_before claude n-cl "" "$_on" "${_both[@]}"
+_assert_eq "no place for a note: allowed" 0 "$HOOK_EXIT"
+_marks_only "no place for a note" none "${_both[@]}"
+_forget
+# The notes are in the home directory, or nowhere.
+_home=$(_tmpdir)
+_before claude n-cl "" ls "${_both[@]}" _AGENTGUARD_ASK_DIR= HOME="$_home"
+_assert_eq "the note is in the home directory" 1 "$(find "$_home/.local/state/agentguard/hook-state-asks" -type f | wc -l | tr -d ' ')"
+_before claude n-cl "" ls "${_both[@]}" _AGENTGUARD_ASK_DIR= HOME=
+_assert_eq "no home: allowed" 0 "$HOOK_EXIT"
+_before claude n-cl "" ls "${_both[@]}" _AGENTGUARD_ASK_DIR=relative
+_assert_eq "a relative directory is not used" no "$([ -e relative ] && echo yes || echo no)"
 
 echo "=== churn: a subagent's compaction keeps the parent's counts ==="
 

@@ -114,6 +114,7 @@ _hook_hm_read_input
 if ! _hook_hm_backend; then
   if [ -n "$_HOOK_PARENT_SESSION_KEY" ] || ! _hook_payload_has_agent_id; then
     _hook_edit_churn_bypass_clear
+    _hook_remark_older_codex
     _hook_edit_churn_clear
   fi
   _hook_muse_child_reap

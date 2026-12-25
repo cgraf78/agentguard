@@ -256,6 +256,7 @@ _churn_bypass_main() {
   local cmd="${1:-}"
   case "$cmd" in
     on | off | status)
+      _hook_take_ask
       if _hook_agent_shell_codex_unknown; then
         echo "agentguard-churn-bypass: $_HOOK_SHELL_UNKNOWN. Nothing changed." >&2
         return 1

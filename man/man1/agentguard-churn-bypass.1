@@ -30,7 +30,9 @@ process otherwise, so it stays scoped to the current session. Only
 one session is ever managed: the first session id with existing
 state, or the first session id when no state exists yet. A nested
 agent manages its own session, not the outer one, wherever its ids and
-process names tell the two apart. A subagent manages its
+process names tell the two apart. Where a Codex subagent and another agent
+have the same ids and no process tells, notes of the hooks that ran before their
+commands can. A subagent manages its
 parent's session, and the bypass covers both. The command changes nothing
 and exits 1 when it cannot name that session: in a shell that may belong to
 a Codex subagent or to an agent started from it, and with a Codex release

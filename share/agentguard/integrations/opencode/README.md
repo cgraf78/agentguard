@@ -52,7 +52,9 @@ Each child otherwise inherits the caller's ordinary environment, with
 `AGENTGUARD_NAME` and `AGENTGUARD_SESSION_ID` set by the adapter. The `shell.env`
 callback (V2: `shell.create.before`) exports the same generic keys into OpenCode's actual shell tool so
 other AgentGuard-aware tools can attribute child activity without the adapter
-depending on their vocabulary. V2 does not include session identity in shell
+depending on their vocabulary. `AGENTGUARD_OPENCODE_SESSION_ID` repeats the session
+ID there, because an agent started from that shell gives its own hooks another
+`AGENTGUARD_SESSION_ID` and they have to know what they run in. V2 does not include session identity in shell
 events, so the adapter matches the command of a new shell with the shell calls
 its guards just allowed. It never wraps OpenCode's own tools, which would change
 how they behave. Shell processes launched outside a tool execution receive an

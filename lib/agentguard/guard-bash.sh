@@ -20,6 +20,8 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/runners.sh" ||
   _hook_fail_closed 'cannot load runners.sh'
 
 _hook_parse_command
+# Commands that ask for "this session" learn here whose shell they run in.
+_hook_note_ask "$AGENTGUARD_CMD_TRIMMED"
 
 _pre_bash_git_env_forces_classifier() {
   # Git env can redirect even a plain `git status --short` to a configured
