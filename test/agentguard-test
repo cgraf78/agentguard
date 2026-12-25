@@ -192,6 +192,69 @@ for suite in "$test_dir"/suites/*-test; do
   esac
 done
 
+# Every suite that takes 20 seconds or more on macOS or Termux in CI starts
+# first, longest at the top: one that starts last runs on alone while the other
+# workers have nothing left to do. The order decides only how long a run takes.
+# Every suite runs whether it is named here or not, and the times printed at the
+# end of a run show when this needs a change. Take them from CI, where the order
+# is not that of a fast machine.
+long_suites=(
+  agent-hook-session-test
+  agent-hook-watch-test
+  agent-hook-bash-credential-print-test
+  agent-hook-start-test
+  agent-hook-telemetry-test
+  agent-churn-bypass-test
+  agent-hook-fuzz-test
+  agent-hook-telemetry-store-test
+  agent-hook-edit-test
+  agent-hook-attention-test
+  agent-hook-bash-guards-test
+  agent-hook-time-limit-test
+  agent-hook-hm-delivery-test
+  opencode-agentguard-test
+  git-fixture-isolation-test
+  wait-until-test
+  agent-hook-bash-protected-git-core-test
+  agent-hook-bash-hidden-lines-test
+  agent-hook-bash-nested-scripts-test
+  bootstrap-test
+  agent-hook-bash-protected-git-dirs-test
+  agent-bash-reexec-test
+  agent-hook-perf-regression-test
+  agent-hook-bash-bounds-test
+  agent-hook-perf-char-test
+  agent-hook-bash-safety-test
+  pi-agentguard-test
+  agent-ancestry-snapshot-test
+)
+ordered_suites=()
+for name in "${long_suites[@]}"; do
+  if [[ ! -f "$test_dir/suites/$name" ]]; then
+    printf 'agentguard-test: long_suites names a missing suite: %s\n' "$name" >&2
+    exit 1
+  fi
+  ordered_suites+=("$test_dir/suites/$name")
+done
+for suite in "${parallel_suites[@]}"; do
+  case " ${long_suites[*]} " in
+    *" ${suite##*/} "*) ;;
+    *) ordered_suites+=("$suite") ;;
+  esac
+done
+# Sorted, both lists must be the same: no suite left out, none run twice.
+if [[ "$(printf '%s\n' "${ordered_suites[@]}" | LC_ALL=C sort)" != "$(printf '%s\n' "${parallel_suites[@]}" | LC_ALL=C sort)" ]]; then
+  printf 'agentguard-test: the order changes which suites run\n' >&2
+  exit 1
+fi
+
+# A failing suite ends the run here, as without the function.
+run_timed() {
+  local started=$SECONDS
+  "$1"
+  printf '%4ds %s\n' "$((SECONDS - started))" "${1##*/}"
+}
+
 # Run timing and signal-deadline suites before the worker pool so their measured
 # signal is not biased by the CPU and writeback residue of peak parallel load.
 # The performance suite runs last among them: by then the helpers and runner
@@ -201,14 +264,15 @@ done
 for suite in ${exclusive_suites[@]+"${exclusive_suites[@]}"}; do
   case "${suite##*/}" in
     agent-hook-performance-test) continue ;;
-    *) "$suite" ;;
+    *) run_timed "$suite" ;;
   esac
 done
 for suite in ${exclusive_suites[@]+"${exclusive_suites[@]}"}; do
   case "${suite##*/}" in
-    agent-hook-performance-test) "$suite" ;;
+    agent-hook-performance-test) run_timed "$suite" ;;
   esac
 done
-"$test_dir/run-suites" ${parallel_suites[@]+"${parallel_suites[@]}"}
+
+AGENTGUARD_TEST_TIMES=1 "$test_dir/run-suites" "${ordered_suites[@]}"
 
 printf 'agentguard-test: ok\n'
