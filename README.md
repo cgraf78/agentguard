@@ -176,11 +176,13 @@ if you use it.
   default, and values above `999999` are capped there. Every session start,
   and context compaction where the runtime wires `agent-hook-compact`
   (PreCompact: Claude Code, Codex, Muse, and Pi), clears the session's counts,
-  except in Hive Memory backend jobs, which share their parent's session.
+  except in Hive Memory backend jobs and at a subagent's compaction, which
+  share their parent's session.
   Older counter files from the lifetime-count format read as no recent edits
   and are rewritten on the next edit. Run
   `agentguard-churn-bypass on` for a deliberate mid-session edit
-  pass (writes a session-scoped marker the agent itself can manage);
+  pass (writes a session-scoped marker the agent itself can manage; it covers
+  the session's subagents, and a subagent can set it too);
   `AGENTGUARD_EDIT_CHURN_BYPASS=1` in the hook/launcher environment bypasses
   the same guard at launch time. An `export` in an agent tool shell cannot
   reach hook processes, so it never bypasses the guard. Edits made under
@@ -926,6 +928,7 @@ To add a new managed agent runtime:
 - `agent-hook-compact` handles PreCompact: it tells Hive Memory the host is
   about to drop earlier context (see delivery tracking below) and clears the
   session's edit-churn counts, which no longer describe what the model sees.
+  A subagent's compaction keeps its parent's counts.
 
 - `agent-hook-permission-request` (PermissionRequest) does nothing, not even
   an audit record, unless `AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` is set in

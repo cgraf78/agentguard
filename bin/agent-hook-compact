@@ -55,8 +55,9 @@ _hook_hm_context_reset
 # counted, so they stop counting. The reset above already read input today;
 # reading here again is free and keeps the clear on the payload's session
 # even if that reset stops reading it. A memory backend that inherited the
-# live parent's key leaves its counters alone, as at session start.
+# live parent's key leaves its counters alone, as at session start. So does a
+# subagent: the parent still sees its own edits.
 _hook_read_input || true
-_hook_hm_backend || _hook_edit_churn_clear
+_hook_hm_backend || _hook_shares_parent_state || _hook_edit_churn_clear
 _hook_source_extensions
 _hook_finish

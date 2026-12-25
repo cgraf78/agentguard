@@ -1192,7 +1192,7 @@ _run_hook_as() {
   read -ra extra <<<"$ids"
   # shellcheck disable=SC2034  # read by _run_hook_env via dynamic scope.
   local _RUN_HOOK_ENV=(
-    -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u GROK_SESSION_ID
+    -u AGENTGUARD_SESSION_ID -u CODEX_SESSION_ID -u CODEX_THREAD_ID -u GROK_SESSION_ID
     -u MUSE_SESSION_ID
     -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID
     AGENTGUARD_PROCESS_DETECT=0
@@ -1382,7 +1382,7 @@ _run_cli_as() {
   read -ra extra <<<"$ids"
   CLI_EXIT=0
   CLI_OUT=$(env -u XDG_STATE_HOME \
-    -u AGENTGUARD_SESSION_ID -u CODEX_THREAD_ID -u GROK_SESSION_ID \
+    -u AGENTGUARD_SESSION_ID -u CODEX_SESSION_ID -u CODEX_THREAD_ID -u GROK_SESSION_ID \
     -u MUSE_SESSION_ID \
     -u CLAUDE_CODE_CURRENT_SESSION_ID -u CLAUDE_CODE_SESSION_ID \
     AGENTGUARD_PROCESS_DETECT=0 HOME="$CLI_HOME" "${extra[@]}" \
@@ -1746,6 +1746,24 @@ _assert_eq "codex subagent: launcher key recorded" "thread-child" \
 _run_cli_as "CODEX_THREAD_ID=thread-child" path current
 _assert_eq "current: codex subagent shell resolves the root session" \
   "$AGENTGUARD_TELEMETRY_DIR/sessions/codex/root-sess" "$CLI_OUT"
+
+# Newer Codex gives its hooks no thread id, so no record names the subagent's
+# shell, but the shell names the root session itself.
+_fresh_root
+_run_hook_as codex "" "$TELEMETRY_HOOK" \
+  '{"session_id":"root-two","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"c1","agent_id":"thread-kid","tool_input":{"command":"ls"}}'
+_run_hook_as codex "" "$TELEMETRY_HOOK" "$codex_pre"
+_run_cli_as "CODEX_SESSION_ID=root-two CODEX_THREAD_ID=thread-kid" path current
+_assert_eq "current: codex subagent shell without a launcher id resolves the root session" \
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/codex/root-two" "$CLI_OUT"
+_run_cli_as "CODEX_THREAD_ID=thread-kid" path current
+_assert_eq "current: an unnamed codex subagent exits 1" "1" "$CLI_EXIT"
+# With another agent's id beside them, and no process to decide, it is no guess.
+_run_hook_as claude "" "$TELEMETRY_HOOK" "$(jq -c '.session_id = "claude-near"' <<<"$PRE_TOOL")"
+_run_cli_as "CODEX_SESSION_ID=root-two CODEX_THREAD_ID=thread-kid CLAUDE_CODE_SESSION_ID=claude-near" path current
+_assert_eq "current: an undecided shell exits 1" "1" "$CLI_EXIT"
+_assert_eq "current: an undecided shell names no session" "" "$CLI_OUT"
+_assert_contains "current: an undecided shell says why" "cannot tell whether" "$CLI_ERR"
 
 _assert_eq "event name: nested failure name in tool input is not the event" "PostToolUse" \
   "$(_event_name_for post-mcp '{"session_id":"s","hook_event_name":"PostToolUse","tool_input":{"payload":{"hook_event_name":"PostToolUseFailure"}}}')"

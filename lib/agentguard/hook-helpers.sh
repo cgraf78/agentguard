@@ -833,6 +833,7 @@ _hook_agent_ancestor_key() {
 # and Stop omit subagentType and keep the unsuffixed key.
 _hook_refresh_state_dir() {
   local session_key='' input_session='' input_subagent='' input_prompt='' input_event='' ancestor=''
+  _HOOK_PARENT_SESSION_KEY=''
   if [ -n "${_HOOK_INPUT+x}" ]; then
     # Grok's hook envelope is camelCase (sessionId, subagentType); Claude/Codex
     # remain snake_case. Prefer snake_case so an existing runtime stays
@@ -940,6 +941,8 @@ _hook_refresh_state_dir() {
   if [ -n "$input_subagent" ]; then
     if [ "${AGENTGUARD_NAME:-}" = "grok" ] ||
       { [ -z "${AGENTGUARD_NAME:-}" ] && [ -n "${GROK_SESSION_ID:-}" ]; }; then
+      # The child's tool shell can only name this one (_hook_edit_churn_bypassed).
+      _HOOK_PARENT_SESSION_KEY="$session_key"
       if [ -n "$input_session" ] &&
         [ "$input_session" != "$session_key" ] &&
         [ "$input_session" != "${GROK_SESSION_ID:-}" ] &&
@@ -960,6 +963,7 @@ _hook_refresh_state_dir() {
   # writes, and marker removal alike, so an unsafe key falls back to this
   # hook process instead of being trusted structurally anywhere downstream.
   _hook_session_key_safe "$session_key" || session_key="$$"
+  _hook_session_key_safe "$_HOOK_PARENT_SESSION_KEY" || _HOOK_PARENT_SESSION_KEY=''
 
   # Kept for telemetry, which keys durable records by the payload's own id
   # where the state key is process-scoped (see _hook_telemetry_key).
@@ -2505,6 +2509,31 @@ _hook_edit_churn_clear() {
   rm -rf -- "$_HOOK_STATE_DIR/edit-churn" 2>/dev/null || true
 }
 
+# Whether the payload names a subagent (agent_id). jq runs only for a payload
+# that can have the field.
+_hook_payload_has_agent_id() {
+  case "${_HOOK_INPUT:-}" in
+    *agent_id* | *agentId* | *\\u*)
+      printf '%s' "$_HOOK_INPUT" |
+        jq -e '(.agent_id // .agentId // "") | . != ""' >/dev/null 2>&1
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether this hook runs for a subagent under its parent's session key, so that
+# state in _HOOK_STATE_DIR is the parent's. A Grok child has a key of its own.
+# Muse names no agent_id: its hooks run under the root's key while the payload
+# names the child's session, which that child's start recorded there. Another
+# session id alone proves nothing, since /clear gives the root a new one.
+_hook_shares_parent_state() {
+  [ -z "$_HOOK_PARENT_SESSION_KEY" ] || return 1
+  _hook_payload_has_agent_id && return 0
+  [ "${AGENTGUARD_NAME:-}" = muse ] && [ "$_HOOK_INPUT_SESSION" != "$_HOOK_SESSION_KEY" ] &&
+    _hook_session_key_safe "$_HOOK_INPUT_SESSION" &&
+    [ -e "$_HOOK_STATE_DIR/muse-child/child.$_HOOK_INPUT_SESSION" ]
+}
+
 # --- Edit-churn bypass: hook predicate plus agent-shell resolver ---
 #
 # The churn guard counts per-file edits in the session state dir. The bypass
@@ -2525,7 +2554,12 @@ _hook_edit_churn_bypassed() {
   _hook_flag_enabled "${AGENTGUARD_EDIT_CHURN_BYPASS:-}" && return 0
   # Same path as _hook_edit_churn_bypass_file, spelled inline: both edit
   # hooks ask on every edit, and a `$(...)` would fork each time.
-  [ -f "$_HOOK_STATE_DIR/edit-churn-bypass" ]
+  [ -f "$_HOOK_STATE_DIR/edit-churn-bypass" ] && return 0
+  # A bypass covers a session with its subagents. Grok's have state of their
+  # own, which their shell cannot name, so the marker is in the parent's. Only
+  # their hooks pay for this lookup, whose root can differ from their own.
+  [ -n "$_HOOK_PARENT_SESSION_KEY" ] &&
+    [ -f "$(_hook_team_parent_state_dir "$_HOOK_PARENT_SESSION_KEY")/edit-churn-bypass" ]
 }
 
 # Remove this session's bypass marker from every root tier. Called from
@@ -2565,6 +2599,124 @@ _hook_state_roots() {
   done
 }
 
+# _agent_chain_find matcher. The release binary of Codex carries its platform in
+# its name.
+_hook_is_codex_process() {
+  case "$1" in codex | codex-*) return 0 ;; esac
+  return 1
+}
+
+# _agent_chain_find matcher: an agent whose tool shell this can be. Only this
+# check knows the first two: `agent` can be Grok, but is no evidence for it.
+_hook_is_shell_agent() {
+  case "$1" in opencode | agent) return 0 ;; esac
+  _hook_is_codex_process "$1" || _agent_is_pi_or_rival "$1"
+}
+
+# _agent_chain_find matcher: a process of runtime ARG above the nearest Codex.
+# The caller declares above_codex, empty for each walk.
+_hook_is_runtime_above_codex() {
+  if [ -z "$above_codex" ]; then
+    ! _hook_is_codex_process "$1" || above_codex=1
+    return 1
+  fi
+  case "$2:$1" in
+    muse:muse.real | muse:muse-bin-* | grok:agent) return 0 ;;
+  esac
+  [ "$1" = "$2" ]
+}
+
+# Whether this tool shell belongs to Codex: 0 yes, 1 no, 2 cannot tell. An agent
+# that was started from a Codex shell inherits its ids, so they prove nothing
+# alone, and a wrong yes would let that agent lift the guard of the Codex
+# session. The nearest agent process decides. If it is Codex, every other
+# runtime that left an id here must run further up, or it may be the nearest one
+# under a name that is not known. If it is another agent, Codex must run further
+# up, or it may be the nearest one. Where no agent process is visible, the ids
+# count only while no other runtime left one.
+#
+# Known limits: an agent under an unknown name, in Codex, in the same agent
+# under its usual name, reads as Codex. In a terminal server that was started
+# from a Codex shell, the ids stay but Codex is not visible above, so another
+# agent there reads as "cannot tell".
+_hook_agent_shell_is_codex() {
+  local runtime others='' above_codex=''
+  [ -n "${CODEX_SESSION_ID:-}${CODEX_THREAD_ID:-}" ] && ! _agent_is_pi || return 1
+  [ -z "${CLAUDE_CODE_CURRENT_SESSION_ID:-}${CLAUDE_CODE_SESSION_ID:-}" ] || others="$others claude"
+  [ -z "${GROK_SESSION_ID:-}" ] || others="$others grok"
+  [ -z "${MUSE_SESSION_ID:-}" ] || others="$others muse"
+  [ -z "${PI_SESSION_ID:-}" ] && [ "${AI_AGENT:-}" != pi ] || others="$others pi"
+  # Another name comes from an adapter that names its shells, as OpenCode's does.
+  case "${AGENTGUARD_NAME:-}" in
+    '' | codex) ;;
+    *[!A-Za-z0-9_-]*) return 2 ;;
+    *) others="$others $AGENTGUARD_NAME" ;;
+  esac
+  if [ "${AGENTGUARD_PROCESS_DETECT:-1}" = "0" ] || ! _agent_process_snapshot ||
+    ! _agent_chain_find _hook_is_shell_agent; then
+    [ -z "$others" ] || return 2
+    return 0
+  fi
+  if ! _hook_is_codex_process "$_AGENT_CHAIN_NAME"; then
+    _agent_chain_find _hook_is_codex_process || return 2
+    return 1
+  fi
+  for runtime in $others; do
+    above_codex=''
+    _agent_chain_find _hook_is_runtime_above_codex "$runtime" || return 2
+  done
+}
+
+# Whether session key $1 has a state dir in any root tier.
+_hook_session_has_state() {
+  local root
+  _hook_session_key_safe "$1" || return 1
+  while IFS= read -r root; do
+    [ ! -d "$root/$1" ] || return 0
+  done < <(_hook_state_roots)
+  return 1
+}
+
+# Set _HOOK_CODEX_SHELL_KEY to the session that the hooks of this Codex shell
+# use. A subagent's CODEX_THREAD_ID is its own, while its hooks key state by the
+# parent session, which CODEX_SESSION_ID names. Older releases do not set that,
+# so one that was started from a newer release inherits a foreign one; its thread
+# is a session of its own and has state, which a subagent's never has.
+_hook_resolve_codex_shell_key() {
+  local session="${CODEX_SESSION_ID:-}" thread="${CODEX_THREAD_ID:-}"
+  _HOOK_CODEX_SHELL_KEY="${session:-$thread}"
+  if [ -n "$session" ] && [ "$session" != "$thread" ] && _hook_session_has_state "$thread"; then
+    _HOOK_CODEX_SHELL_KEY="$thread"
+  fi
+}
+
+# Whether nobody can tell if this shell belongs to a Codex subagent or to an
+# agent that was started from it. Says so in _HOOK_SHELL_UNKNOWN.
+_hook_agent_shell_undecided() {
+  local session="${CODEX_SESSION_ID:-}" thread="${CODEX_THREAD_ID:-}" owner=0
+  _HOOK_SHELL_UNKNOWN=''
+  [ -n "$session" ] && [ "$session" != "$thread" ] || return 1
+  _hook_agent_shell_is_codex || owner=$?
+  [ "$owner" = 2 ] || return 1
+  _HOOK_SHELL_UNKNOWN="cannot tell whether this shell belongs to Codex subagent $thread or to an agent started from it"
+}
+
+# Whether nothing may be written for this shell's session, with the reason in
+# _HOOK_SHELL_UNKNOWN: it is undecided, or it is a Codex shell without
+# CODEX_SESSION_ID whose thread has no state and so may be a subagent. No hook
+# would read what a caller wrote for that thread, and the other ids here name
+# other agents.
+_hook_agent_shell_codex_unknown() {
+  local thread="${CODEX_THREAD_ID:-}"
+  _hook_agent_shell_undecided && return 0
+  [ -z "${CODEX_SESSION_ID:-}" ] && _hook_session_key_safe "$thread" || return 1
+  case "${AGENTGUARD_NAME:-}" in
+    '' | codex) [ -z "${AGENTGUARD_SESSION_ID:-}" ] || return 1 ;;
+  esac
+  _hook_agent_shell_is_codex && ! _hook_session_has_state "$thread" || return 1
+  _HOOK_SHELL_UNKNOWN="this shell sees no session state for Codex thread $thread; it may be a subagent, and this Codex release does not name the parent session (in the main agent, try again after its first edit)"
+}
+
 # Candidate hook session keys visible from an agent tool shell, best first:
 # explicit runtime ids (the env precedence _hook_refresh_state_dir uses when a
 # hook has no payload session_id, since a tool shell never has one, plus
@@ -2577,10 +2729,27 @@ _hook_state_roots() {
 # the ancestor can only name the agent that Pi was started from, and callers take
 # the first key that has state, so listing them would let Pi manage that agent's
 # session.
+#
+# A Codex shell does the same with the session its hooks use, and skips an
+# AGENTGUARD_SESSION_ID that another runtime's adapter set for its own shells. A
+# shell of an agent that was started from Codex skips Codex's ids.
 _hook_agent_shell_session_keys() {
-  local key ancestor seen=' '
+  local key ancestor seen=' ' explicit="${AGENTGUARD_SESSION_ID:-}" codex=0
+  local codex_session="${CODEX_SESSION_ID:-}" codex_thread="${CODEX_THREAD_ID:-}"
+  local -a own=()
+  _hook_agent_shell_is_codex || codex=$?
   if _agent_is_pi; then
-    for key in "${AGENTGUARD_SESSION_ID:-}" "${PI_SESSION_ID:-}"; do
+    own=("${PI_SESSION_ID:-}")
+  elif [ "$codex" = 0 ]; then
+    _hook_resolve_codex_shell_key
+    own=("$_HOOK_CODEX_SHELL_KEY")
+    case "${AGENTGUARD_NAME:-}" in '' | codex) ;; *) explicit='' ;; esac
+  elif [ "$codex" = 1 ]; then
+    codex_session=''
+    codex_thread=''
+  fi
+  if [ "${#own[@]}" -gt 0 ]; then
+    for key in "$explicit" "${own[@]}"; do
       _hook_session_key_safe "$key" || continue
       case "$seen" in *" $key "*) continue ;; esac
       seen="$seen$key "
@@ -2591,7 +2760,8 @@ _hook_agent_shell_session_keys() {
   for key in \
     "${AGENTGUARD_SESSION_ID:-}" \
     "${MUSE_SESSION_ID:-}" \
-    "${CODEX_THREAD_ID:-}" \
+    "$codex_session" \
+    "$codex_thread" \
     "${GROK_SESSION_ID:-}" \
     "${CLAUDE_CODE_CURRENT_SESSION_ID:-}" \
     "${CLAUDE_CODE_SESSION_ID:-}"; do
@@ -2618,6 +2788,7 @@ _hook_agent_shell_session_keys() {
 # XDG_* scrubbed while the shell does not).
 _hook_agent_shell_primary_key() {
   local key root
+  ! _hook_agent_shell_codex_unknown || return 1
   while IFS= read -r key; do
     [ -n "$key" ] || continue
     while IFS= read -r root; do

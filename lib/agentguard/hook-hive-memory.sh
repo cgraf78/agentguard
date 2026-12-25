@@ -259,14 +259,7 @@ _hook_hm_note_once() {
 _hook_hm_owns_session() {
   [ -n "$_HOOK_INPUT_SESSION" ] && [ "$_HOOK_INPUT_SESSION" = "$_HOOK_SESSION_KEY" ] ||
     return 1
-  case "${_HOOK_INPUT:-}" in
-    *'"agent_id"'* | *'"agentId"'*)
-      if printf '%s' "$_HOOK_INPUT" |
-        jq -e '(.agent_id // .agentId // "") | . != ""' >/dev/null 2>&1; then
-        return 1
-      fi
-      ;;
-  esac
+  ! _hook_payload_has_agent_id
 }
 
 # Set the delivery policy for hm event $1 (session-start, prompt-submit,

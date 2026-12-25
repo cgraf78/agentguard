@@ -25,7 +25,8 @@ compaction with a session start, which removes it (see
 A Hive Memory backend job
 .RB ( HIVE_MEMORY_HOOK_ACTIVE=1 )
 inherits the live parent's session key, so its compaction leaves the
-counts alone.
+counts alone. So does the compaction of a subagent that shares its
+parent's session; a Grok subagent has counts of its own.
 .PP
 If the reset fails, the hook leaves a marker in the session state directory and
 the next

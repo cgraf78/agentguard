@@ -205,6 +205,10 @@ _telemetry_current_keys() {
   # shellcheck source=../lib/agentguard/hook-helpers.sh
   # shellcheck disable=SC1091 # Resolved relative to this symlink-aware launcher.
   source "$_TELEMETRY_BIN_DIR/../lib/agentguard/hook-helpers.sh" || return 1
+  if _hook_agent_shell_undecided; then
+    printf 'agentguard-telemetry: %s\n' "$_HOOK_SHELL_UNKNOWN" >&2
+    return 1
+  fi
   _hook_agent_shell_session_keys
 }
 
@@ -277,7 +281,7 @@ _telemetry_resolve() {
       ;;
     current)
       _telemetry_current_match "$rows" < <(_telemetry_current_keys) && return 0
-      _telemetry_die "no telemetry for the current agent session (no runtime session id in the environment, or no records yet)"
+      _telemetry_die "no telemetry for the current agent session (no runtime session id in the environment, a subagent of a runtime that does not name its parent session, or no records yet)"
       ;;
   esac
   # Exact AGENT/KEY, then exact KEY, then unique KEY prefix.
