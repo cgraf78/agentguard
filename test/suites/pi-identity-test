@@ -223,7 +223,8 @@ _fake_bin=$(_tmpdir)
 mkdir -p "$TEST_TMPDIR/agentguard/hook-state/p1"
 if cp "$BASH" "$_fake_bin/pi" && cp "$BASH" "$_fake_bin/grok" &&
   [ "$("$_fake_bin/grok" -c 'ps -o comm= -p "$$"; :' 2>/dev/null | tr -d '[:space:]')" = grok ]; then
-  _inner_pid=$(env AI_AGENT=pi PI_SESSION_ID=p1 AGENTGUARD_PROCESS_DETECT=1 \
+  # The bypass also writes below HOME, for hooks without XDG_RUNTIME_DIR.
+  _inner_pid=$(env AI_AGENT=pi PI_SESSION_ID=p1 AGENTGUARD_PROCESS_DETECT=1 HOME="$_fake_bin" \
     XDG_RUNTIME_DIR="$TEST_TMPDIR" TMPDIR="$TEST_TMPDIR" \
     "$_fake_bin/pi" -c '"$1" -c "echo \$\$; \"\$1\" on >/dev/null 2>&1; :" _ "$2"; :' \
     _ "$_fake_bin/grok" "$CHURN_BYPASS")
