@@ -115,7 +115,11 @@ delete hook records beyond their
 share first, then events, then the rest. Records younger than 10 minutes are never
 deleted. The first pass on a store above the cap deletes its oldest records
 until it fits. The due check uses shell builtins only, so a trigger that is
-not due starts no process.
+not due starts no process. What the size cap and free space cost is logged in
+.IR sessions/.maintain.log ,
+which
+.BR "agentguard\-telemetry du"
+shows.
 .PP
 A
 .B StopFailure
@@ -271,12 +275,12 @@ maintenance passes (default 1).
 .TP
 .B AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
 Percentage of the filesystem to keep free, and never less than 1 GiB
-(default 5); while less is free, records older than a day are deleted,
+(default 5, but at most 10 GiB; a percentage you set has no such limit); while less is free, records older than a day are deleted,
 oldest first in tier order, but never below half of
 .B AGENTGUARD_TELEMETRY_MAX_MB
 or 1 GiB, whichever is smaller (1 GiB with the cap off). Skipped when df
 fails or reports a zero size. 0
-turns it off; values above 50 mean 5.
+turns it off; values above 50 mean the default.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_FIELD_KB
 Tool output, tool input, and prompt strings longer than this many KiB keep
@@ -297,6 +301,9 @@ in the AgentGuard checkout.
 .TP
 .I .../sessions/.maintain.due
 Epoch second the next automatic maintenance pass is due.
+.TP
+.I .../sessions/.maintain.log
+What a pass deleted before its retention window ended.
 .TP
 .I .../sessions/.maintain.lock/
 Present while a maintenance pass runs.
