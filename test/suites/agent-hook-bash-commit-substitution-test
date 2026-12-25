@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# agent-hook-bash-commit-substitution-test — commits that a substitution would
+# make while the shell only expands an argument.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+echo ""
+echo "=== pre-bash: commits inside substitutions ==="
+
+_run_command() {
+  _reset_state
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$1" '{"tool_input":{"command":$c}}')"
+}
+
+# The name of the program and of its subcommand can be spelled in many ways, and
+# the check that rules most commands out reads the text, not the words.
+# shellcheck disable=SC2016 # Commands as an agent sends them.
+refused=(
+  'echo $(git commit -m x)'
+  'echo "$(git commit -m x)"'
+  'echo `git commit -m x`'
+  'echo `sl commit`'
+  'cat <(git commit -m x)'
+  'tee >(sl amend)'
+  $'cat <<E\n$(sl amend)\nE'
+  $'cat <<E\n`git commit`\nE'
+  'x=$(sl commit) y'
+  'echo $(sl fold)'
+  'echo $(sl absorb)'
+  'echo $(sl rebase -d x)'
+  'echo $(true && sl fold)'
+  'echo $(if true; then git commit; fi)'
+  'echo $(echo $(sl commit))'
+  $'echo $(\nsl commit\n)'
+  $'echo $(sl\tcommit)'
+  $'echo $(git \\\n commit)'
+  'echo $(/usr/bin/git commit)'
+  'echo $(./sl commit)'
+  'echo $(command sl commit)'
+  'echo $(nohup git commit)'
+  'echo $(A=1 git commit)'
+  'echo $(git -c a=b commit)'
+  'echo $(git --no-pager commit)'
+  # Quotes and backslashes inside the names.
+  'echo $(s\l amend)'
+  "echo \$('sl' commit)"
+  'echo $("git" "commit")'
+  "echo \"\$(g'i't com'mi't -m x)\""
+  'echo $(git com\mit)'
+  "echo \$(\$'sl' commit)"
+  "echo \$(\$'git' \$'commit')"
+  'echo $(g""it comm""it)'
+  "echo \$(g\$'i't commit)"
+  'echo $(g""""""it commit)'
+  # A letter right before the name.
+  'echo $(env -Ssl commit -m x)'
+  "echo \$(env '-Ssl commit -m x')"
+  'echo $(env -iSsl amend)'
+  'echo $(/usr/bin/env -Ssl commit)'
+  "echo \$(env -S'git commit' -m x)"
+  'echo $(env -Sgit commit -m x)'
+  # A shell inside the substitution, or around it.
+  "echo \$(bash -c 'sl commit -m x')"
+  "bash -c 'echo \$(git commit)'"
+  "eval 'echo \$(sl commit)'"
+  "echo \$(wait-until --cmd 'sl commit')"
+)
+for command in "${refused[@]}"; do
+  _run_command "$command"
+  _assert_eq "refused: $command" "2" "$HOOK_EXIT"
+  _assert_contains "says why: $command" \
+    "commands inside command substitutions are not allowed" "$HOOK_STDERR"
+done
+
+# shellcheck disable=SC2016 # Commands as an agent sends them.
+allowed=(
+  'echo $(git log) # commit'
+  'echo "$(git log --oneline)" sl'
+  'echo $(isl x) slow'
+  'echo $(echo git; echo commit)'
+  "echo '\$(git commit)'"
+  $'cat <<\'E\'\n$(sl amend)\nE'
+  'echo $((1 + 2)) git commit'
+  'echo $(sl status)'
+  'echo $(sl metaedit)'
+  'echo $(sl rebase --abort)'
+  'for f in a b; do echo "$(wc -l <"$f")"; done | sort'
+  'git commit -m "$(cat message)"'
+)
+for command in "${allowed[@]}"; do
+  _run_command "$command"
+  _assert_eq "allowed: $command" "0" "$HOOK_EXIT"
+  _assert_not_contains "says nothing of substitutions: $command" \
+    "command substitutions are not allowed" "$HOOK_STDERR"
+done
+
+_test_summary

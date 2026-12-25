@@ -591,6 +591,21 @@ _scan_vcs_authoring_expansions() {
   return 1
 }
 
+# Whether the text can name a command that _vcs_authoring_fragment looks for. The
+# scan for those walks the whole command again, which most commands need not pay
+# for. "Yes" may be wrong, "no" never: before a word is compared it loses only
+# quotes, backslashes, and the `$` of `$'...'`, so the letters of its name are in
+# the text, in order, with nothing else between them.
+_may_author_commits() {
+  # Bytes: in a UTF-8 locale, some systems match nothing after an invalid one.
+  local LC_ALL=C
+  local q="[\\\\'\"\$]*"
+  local sl="s${q}l" git="g${q}i${q}t" commit="c${q}o${q}m${q}m${q}i${q}t"
+  # Letters may stand right before the name: `env -Ssl commit` runs sl.
+  [[ "$1" =~ $sl($|[^A-Za-z0-9_]) ]] && return 0
+  [[ "$1" =~ $git && "$1" =~ $commit ]]
+}
+
 _command_text_has_shell_expansion() {
   case "$1" in
     *\$\(* | *\`* | *\<\(* | *\>\(* | *\<\<*)
@@ -990,6 +1005,7 @@ _hook_run_guards() {
   done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
 
   if _command_text_has_shell_expansion "$AGENTGUARD_CMD_TRIMMED" &&
+    _may_author_commits "$AGENTGUARD_CMD_TRIMMED" &&
     _vcs_authoring_in_shell_expansions "$AGENTGUARD_CMD_TRIMMED"; then
     _GUARD_VCS_AUTHORING_IN_EXPANSION=1
   fi

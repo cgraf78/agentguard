@@ -64,6 +64,7 @@ program	test/suites/agent-bash-reexec-test
 program	test/suites/agent-command-classifier-test
 program	test/suites/agent-churn-bypass-test
 program	test/suites/agent-hook-attention-test
+program	test/suites/agent-hook-bash-commit-substitution-test
 program	test/suites/agent-hook-bash-credential-print-test
 program	test/suites/agent-hook-bash-fast-test
 program	test/suites/agent-hook-bash-bounds-test
