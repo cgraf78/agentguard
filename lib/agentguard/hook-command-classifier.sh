@@ -40,12 +40,14 @@ _emit_result() {
   fi
 }
 
+# Look for the quote before removing it: without one, Bash tries every position,
+# which took 8 seconds for an assignment of 200 KB.
 _strip_outer_quotes() {
   local _soq_value="$1"
-  _soq_value="${_soq_value%\"}"
-  _soq_value="${_soq_value#\"}"
-  _soq_value="${_soq_value%\'}"
-  _soq_value="${_soq_value#\'}"
+  [[ "$_soq_value" != *\" ]] || _soq_value="${_soq_value%\"}"
+  [[ "$_soq_value" != \"* ]] || _soq_value="${_soq_value#\"}"
+  [[ "$_soq_value" != *\' ]] || _soq_value="${_soq_value%\'}"
+  [[ "$_soq_value" != \'* ]] || _soq_value="${_soq_value#\'}"
   _emit_result "${2:-}" "$_soq_value"
 }
 
@@ -55,10 +57,10 @@ _strip_outer_quotes() {
 # about as much as the string work itself.
 _shell_word_token() {
   local _swt_value="$1"
-  _swt_value="${_swt_value%\"}"
-  _swt_value="${_swt_value#\"}"
-  _swt_value="${_swt_value%\'}"
-  _swt_value="${_swt_value#\'}"
+  [[ "$_swt_value" != *\" ]] || _swt_value="${_swt_value%\"}"
+  [[ "$_swt_value" != \"* ]] || _swt_value="${_swt_value#\"}"
+  [[ "$_swt_value" != *\' ]] || _swt_value="${_swt_value%\'}"
+  [[ "$_swt_value" != \'* ]] || _swt_value="${_swt_value#\'}"
   while [[ "$_swt_value" == *$'\n' ]]; do
     _swt_value="${_swt_value%$'\n'}"
   done

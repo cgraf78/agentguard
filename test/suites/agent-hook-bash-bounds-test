@@ -178,6 +178,9 @@ done
 { printf 'printenv PATH; D=' && _bounds_filler $((200 * 1024)); } >"$_bounds_command"
 _bounds_run 60
 _assert_eq "harmless variable before a long assignment: allowed" "0" "$HOOK_EXIT"
+# Every step that looks at the whole word must be quick: the limit of 30 seconds
+# is for slower machines than this one.
+_bounds_assert_within "harmless variable before a long assignment" 25
 { printf 'echo ps ' && head -c 1200000 /dev/zero | tr '\0' ' ' && printf '.'; } >"$_bounds_command"
 _bounds_run 60 LC_ALL=C.UTF-8
 _assert_eq "ps before a long run of blanks: allowed" "0" "$HOOK_EXIT"
