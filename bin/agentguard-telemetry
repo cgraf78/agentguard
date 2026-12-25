@@ -69,16 +69,21 @@ Commands:
                           raw records as JSONL (one record per line) for jq.
                           SESSION `all` covers every session.
   path [SESSION]          Print a session's record directory.
-  du                      Show on-disk usage per agent against the size cap.
+  du                      Show on-disk usage per agent against the size cap,
+                          and what was last deleted before its retention
+                          window ended.
   prune [--days N] [--hook-days N]
                           Delete events older than N days (default:
-                          AGENTGUARD_TELEMETRY_RETENTION_DAYS or 90) and hook
+                          AGENTGUARD_TELEMETRY_RETENTION_DAYS or 30) and hook
                           records older than --hook-days (default:
                           AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS or 30),
                           then the oldest records until the store fits
-                          AGENTGUARD_TELEMETRY_MAX_MB (default 8192) and the
+                          AGENTGUARD_TELEMETRY_MAX_MB (default 5% of the
+                          disk, at least 8 GiB and at most 24 GiB; 24 GiB
+                          when its size is unknown) and the
                           filesystem keeps AGENTGUARD_TELEMETRY_KEEP_FREE_PCT
-                          (default 5, at least 1 GiB) free. Hook records over
+                          free (default 5, at most 10 GiB; at least 1 GiB in
+                          any case). Hook records over
                           their AGENTGUARD_TELEMETRY_HOOK_MAX_PCT share of the
                           cap (default 25) go first, then events, then the
                           rest. Keep-free only takes records older than a day
@@ -577,20 +582,37 @@ _telemetry_human_kb() {
   }'
 }
 
+# Print the last early deletions logged under root $1 (see
+# _agentguard_telemetry_log_deleted), and nothing when there are none. Lines
+# that are not in the log's form are skipped, whoever wrote them.
+_telemetry_early_deletions() {
+  local log="$1/sessions/.maintain.log" at phase records hooks kb header=''
+  [ -f "$log" ] && [ ! -L "$log" ] || return 0
+  while IFS=$'\t' read -r at phase records hooks kb; do
+    case "$phase" in size-cap | keep-free) ;; *) continue ;; esac
+    case "$at" in '' | *[!0-9T:+-]*) continue ;; esac
+    case "$records:$hooks:$kb" in :* | *: | *::* | *[!0-9:]* | *:*:*:*) continue ;; esac
+    [ -n "$header" ] || printf '  deleted before the retention window ended (last 5 lines of the log):\n'
+    header=1
+    printf '    %s  %s: %s records, %s of them hook records (%s)\n' \
+      "$at" "$phase" "$records" "$hooks" "$(_telemetry_human_kb "$kb")"
+  done < <(tail -n 5 "$log" 2>/dev/null)
+}
+
 # On-disk usage per agent and in total for each root, against the size cap
-# and the filesystem's keep-free target. Sizes are allocated blocks (du), the
-# same measure the cap enforces.
+# and the filesystem's keep-free target, then the last early deletions. Sizes
+# are allocated blocks (du), the same measure the cap enforces.
 _telemetry_cmd_du() {
   [ $# -eq 0 ] || _telemetry_die "du takes no arguments" 2
   local root max_mb found='' total avail kb dir sum cap keep need
   local -a agents
-  _agentguard_telemetry_max_mb max_mb
-  cap='no size cap'
-  [ "$max_mb" -eq 0 ] || cap="cap $(_telemetry_human_kb $((max_mb * 1024)))"
   while IFS= read -r root; do
     [ -d "$root/sessions" ] || continue
     found=1
     printf '%s\n' "${root//[[:cntrl:]]/?}"
+    _agentguard_telemetry_max_mb max_mb "$root/sessions"
+    cap='no size cap'
+    [ "$max_mb" -eq 0 ] || cap="cap $(_telemetry_human_kb $((max_mb * 1024)))"
     sum=0
     # Real agent directories only: a trailing-slash glob (or du on a
     # symlink) would count whatever a symlinked entry points at.
@@ -605,11 +627,13 @@ _telemetry_cmd_du() {
       sum=$((sum + kb))
     done < <([ "${#agents[@]}" -eq 0 ] || du -sk -- "${agents[@]}" 2>/dev/null)
     printf '  %12s  total (%s)\n' "$(_telemetry_human_kb "$sum")" "$cap"
-    _agentguard_telemetry_space "$root/sessions" total avail need || continue
-    keep='keep-free off'
-    [ "$need" -eq 0 ] || keep="keeps $(_telemetry_human_kb "$need") free"
-    printf '  filesystem: %s free of %s (%s)\n' \
-      "$(_telemetry_human_kb "$avail")" "$(_telemetry_human_kb "$total")" "$keep"
+    if _agentguard_telemetry_space "$root/sessions" total avail need; then
+      keep='keep-free off'
+      [ "$need" -eq 0 ] || keep="keeps $(_telemetry_human_kb "$need") free"
+      printf '  filesystem: %s free of %s (%s)\n' \
+        "$(_telemetry_human_kb "$avail")" "$(_telemetry_human_kb "$total")" "$keep"
+    fi
+    _telemetry_early_deletions "$root"
   done < <(_agentguard_telemetry_roots)
   [ -n "$found" ] || printf 'no telemetry store under: %s\n' "$(_agentguard_telemetry_roots | paste -sd ' ' -)"
 }

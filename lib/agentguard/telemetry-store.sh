@@ -6,7 +6,8 @@
 # cap (AGENTGUARD_TELEMETRY_MAX_MB, oldest records first in tier order, with
 # hook records keeping AGENTGUARD_TELEMETRY_HOOK_MAX_PCT of it), and the
 # keep-free target (AGENTGUARD_TELEMETRY_KEEP_FREE_PCT of the filesystem, at
-# least 1 GiB). See docs/telemetry.md.
+# least 1 GiB). What the last two delete is logged, because it goes before its
+# retention window ends. See docs/telemetry.md.
 #
 # Only the read-side CLI and agent-hook-telemetry's background maintenance
 # job source this file. It is kept apart from telemetry.sh because every hook
@@ -23,7 +24,7 @@ source "${BASH_SOURCE[0]%/*}/telemetry-due.sh" || return 1
 # pruning by accident.
 _agentguard_telemetry_retention_days() {
   local days
-  _agentguard_telemetry_knob days AGENTGUARD_TELEMETRY_RETENTION_DAYS 90
+  _agentguard_telemetry_knob days AGENTGUARD_TELEMETRY_RETENTION_DAYS 30
   printf '%s\n' "$days"
 }
 
@@ -36,6 +37,17 @@ _AGENTGUARD_TELEMETRY_STALE_TMP_MIN=1440
 # Keep-free never asks for less than this much free space (1 GiB, in KiB):
 # 5% of a small filesystem is too little headroom to matter.
 _AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB=1048576
+# The default percentage never asks for more than this much (10 GiB, in KiB):
+# 5% of a 1 TB disk is over 50 GiB, and history was deleted for a disk that was
+# far from full. A percentage the user sets is taken as it is.
+_AGENTGUARD_TELEMETRY_KEEP_FREE_CEILING_KB=10485760
+# The default size cap follows the disk: 5% of it, within these bounds (MiB).
+# A month of a busy host needs about 20 GiB, which a small disk cannot spare.
+_AGENTGUARD_TELEMETRY_CAP_PCT=5
+_AGENTGUARD_TELEMETRY_CAP_MIN_MB=8192
+_AGENTGUARD_TELEMETRY_CAP_MAX_MB=24576
+# Lines kept in the log of early deletions: weeks of hourly passes.
+_AGENTGUARD_TELEMETRY_LOG_LINES=1000
 # The size cap and keep-free never delete a record younger than this many
 # seconds: its session may still be writing next to it.
 _AGENTGUARD_TELEMETRY_SPOOL_AGE_S=600
@@ -167,21 +179,27 @@ _agentguard_telemetry_expired() {
 # Store the size and available space (KiB) of the filesystem holding path $1
 # into the variables named by $2 and $3, and the keep-free target into $4:
 # AGENTGUARD_TELEMETRY_KEEP_FREE_PCT of the size, but at least the floor, or
-# 0 when the knob is 0. Values above 50 would vacuum ordinary disks, so they
-# count as invalid and fall back to 5. Fails when df gives no usable answer,
-# including a zero size (some virtual filesystems), which turns keep-free off.
+# 0 when the knob is 0. Without a valid knob it is 5% and at most the ceiling.
+# Values above 50 would vacuum ordinary disks, so they count as invalid. Fails
+# when df gives no usable answer, including a zero size (some virtual
+# filesystems), which turns keep-free off.
 _agentguard_telemetry_space() {
-  local _sp_total='' _sp_avail='' _sp_pct _sp_free=0
+  local _sp_total='' _sp_avail='' _sp_pct _sp_free=0 _sp_ceiling=''
   # POSIX output never wraps: header, then device, size, used, available.
   { read -r _ && read -r _ _sp_total _ _sp_avail _; } < <(df -Pk "$1" 2>/dev/null)
   case "$_sp_total:$_sp_avail" in
     :* | *: | *[!0-9:]*) return 1 ;;
   esac
   [ "$_sp_total" -gt 0 ] || return 1
-  _agentguard_telemetry_knob _sp_pct AGENTGUARD_TELEMETRY_KEEP_FREE_PCT 5
-  [ "$_sp_pct" -le 50 ] || _sp_pct=5
+  # An unset knob reads as a value above 50, so both get the default.
+  _agentguard_telemetry_knob _sp_pct AGENTGUARD_TELEMETRY_KEEP_FREE_PCT 100
+  if [ "$_sp_pct" -gt 50 ]; then
+    _sp_pct=5
+    _sp_ceiling=$_AGENTGUARD_TELEMETRY_KEEP_FREE_CEILING_KB
+  fi
   if [ "$_sp_pct" -gt 0 ]; then
     _sp_free=$((_sp_total * _sp_pct / 100))
+    [ -z "$_sp_ceiling" ] || [ "$_sp_free" -le "$_sp_ceiling" ] || _sp_free=$_sp_ceiling
     [ "$_sp_free" -ge "$_AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB" ] ||
       _sp_free=$_AGENTGUARD_TELEMETRY_KEEP_FREE_FLOOR_KB
   fi
@@ -192,9 +210,10 @@ _agentguard_telemetry_space() {
 
 # Store the KiB the size cap must free under root $4 into the variable named
 # by $1, the KiB keep-free must free into $2, and the store's on-disk usage
-# into $3. Usage is allocated blocks (du), not apparent size: one-record
-# files on a filesystem with 4 KiB blocks use far more disk than their bytes,
-# and disk is what both limits protect.
+# into $3. $5 is the size cap in MiB, when the caller has looked it up. Usage
+# is allocated blocks (du), not apparent size: one-record files on a
+# filesystem with 4 KiB blocks use far more disk than their bytes, and disk is
+# what both limits protect.
 #
 # Keep-free stops at a store floor (half the size cap, but never more than
 # 1 GiB, and 1 GiB with the cap off): when something else fills the disk,
@@ -208,7 +227,8 @@ _agentguard_telemetry_budget() {
   printf -v "$1" '%s' 0
   printf -v "$2" '%s' 0
   printf -v "$3" '%s' 0
-  _agentguard_telemetry_max_mb _bu_max_mb
+  _bu_max_mb="${5:-}"
+  [ -n "$_bu_max_mb" ] || _agentguard_telemetry_max_mb _bu_max_mb "$4/sessions"
   _agentguard_telemetry_knob _bu_pct AGENTGUARD_TELEMETRY_KEEP_FREE_PCT 5
   # Both limits off: skip the tree walk entirely.
   [ "$_bu_max_mb" -gt 0 ] || [ "$_bu_pct" -gt 0 ] || return 0
@@ -231,10 +251,23 @@ _agentguard_telemetry_budget() {
   fi
 }
 
-# Store the size cap in MiB (default 8192; 0 = no cap) into the variable
-# named by $1.
+# Store the size cap in MiB (0 = no cap) into the variable named by $1: the
+# knob, or without a valid one the default for the filesystem holding path $2.
+# When df gives no answer the default is the largest one: a smaller one would
+# delete most of a store that its disk has room for, for one failed df.
 _agentguard_telemetry_max_mb() {
-  _agentguard_telemetry_knob "$1" AGENTGUARD_TELEMETRY_MAX_MB 8192
+  local _mm_cap _mm_total _mm_avail _mm_free
+  # A valid knob has at most 15 digits, so this default cannot be one.
+  _agentguard_telemetry_knob _mm_cap AGENTGUARD_TELEMETRY_MAX_MB 1000000000000000
+  if [ "$_mm_cap" -eq 1000000000000000 ]; then
+    _mm_cap=$_AGENTGUARD_TELEMETRY_CAP_MAX_MB
+    if _agentguard_telemetry_space "$2" _mm_total _mm_avail _mm_free; then
+      _mm_cap=$((_mm_total * _AGENTGUARD_TELEMETRY_CAP_PCT / 100 / 1024))
+      [ "$_mm_cap" -ge "$_AGENTGUARD_TELEMETRY_CAP_MIN_MB" ] || _mm_cap=$_AGENTGUARD_TELEMETRY_CAP_MIN_MB
+      [ "$_mm_cap" -le "$_AGENTGUARD_TELEMETRY_CAP_MAX_MB" ] || _mm_cap=$_AGENTGUARD_TELEMETRY_CAP_MAX_MB
+    fi
+  fi
+  printf -v "$1" '%s' "$_mm_cap"
 }
 
 # Free $2 KiB under root $1 from records stamped at or before $3
@@ -317,9 +350,42 @@ _agentguard_telemetry_free_tiers() {
   printf '%s\n' "$result"
 }
 
+# Log what the size cap and keep-free just deleted under root $1, one line per
+# phase that deleted anything: "<local time> <phase> <records> <hook records>
+# <KiB>", tab-separated, in `sessions/.maintain.log`. A background pass has no
+# other way to say that history went before its retention window ended. $2 is
+# the caller's own pid for the temp name, $3 to $5 are the size cap's numbers
+# and $6 to $8 those of keep-free. Best-effort: retention must not depend on
+# a log. The caller holds the maintenance lock, so there is one writer, and the
+# rename means a reader never sees a partial file.
+_agentguard_telemetry_log_deleted() {
+  local log="$1/sessions/.maintain.log" tmp="$1/sessions/.maintain.log.$2.tmp" now
+  local cap_n="$3" cap_h="$4" cap_kb="$5" kf_n="$6" kf_h="$7" kf_kb="$8"
+  [ "$cap_n" -gt 0 ] || [ "$kf_n" -gt 0 ] || return 0
+  # As for the due file: never through a symlink, and no FIFO to block on.
+  if [ -e "$log" ] || [ -L "$log" ]; then
+    [ -f "$log" ] && [ ! -L "$log" ] || return 1
+  fi
+  now=$(date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null) || return 1
+  {
+    {
+      { [ ! -e "$log" ] || tail -n "$((_AGENTGUARD_TELEMETRY_LOG_LINES - 2))" "$log"; } &&
+        { [ "$cap_n" -eq 0 ] ||
+          printf '%s\tsize-cap\t%s\t%s\t%s\n' "$now" "$cap_n" "$cap_h" "$cap_kb"; } &&
+        { [ "$kf_n" -eq 0 ] ||
+          printf '%s\tkeep-free\t%s\t%s\t%s\n' "$now" "$kf_n" "$kf_h" "$kf_kb"; }
+    } >"$tmp" && mv -f -- "$tmp" "$log"
+  } 2>/dev/null || {
+    rm -f -- "$tmp" 2>/dev/null
+    return 1
+  }
+}
+
 # Enforce the size cap and keep-free on root $1. Prints "<cap-records>
 # <cap-KiB> <keep-free-records> <keep-free-KiB> <KiB-before>
-# <cap-hook-records> <keep-free-hook-records>".
+# <cap-hook-records> <keep-free-hook-records>", and logs what was deleted. $2
+# is the caller's own pid. Never call this in a command substitution: when the
+# pass is killed, the child would go on deleting without the lock.
 #
 # The size cap may take any record older than the spool age; keep-free then
 # frees what is still missing from its target, from records older than a
@@ -333,13 +399,14 @@ _agentguard_telemetry_cap() {
   local root="$1" cap kf usage cap_now max_mb pct share=-1 r
   local cap_h=0 cap_e=0 cap_kb=0 kf_h=0 kf_e=0 kf_kb=0
   _agentguard_telemetry_store_ok "$root" || return 1
-  _agentguard_telemetry_budget cap kf usage "$root"
+  # Once, so that both phases and the share follow the same cap.
+  _agentguard_telemetry_max_mb max_mb "$root/sessions"
+  _agentguard_telemetry_budget cap kf usage "$root" "$max_mb"
   if [ "$cap" -le 0 ] && [ "$kf" -le 0 ]; then
     printf '0 0 0 0 %s 0 0\n' "$usage"
     return 0
   fi
   _agentguard_telemetry_now_us cap_now
-  _agentguard_telemetry_max_mb max_mb
   _agentguard_telemetry_knob pct AGENTGUARD_TELEMETRY_HOOK_MAX_PCT 25
   [ "$pct" -le 100 ] || pct=25
   [ "$max_mb" -eq 0 ] || share=$((max_mb * 1024 * pct / 100))
@@ -357,6 +424,9 @@ _agentguard_telemetry_cap() {
   fi
   printf '%s %s %s %s %s %s %s\n' $((cap_h + cap_e)) "$cap_kb" \
     $((kf_h + kf_e)) "$kf_kb" "$usage" "$cap_h" "$kf_h"
+  _agentguard_telemetry_log_deleted "$root" "$2" $((cap_h + cap_e)) "$cap_h" "$cap_kb" \
+    $((kf_h + kf_e)) "$kf_h" "$kf_kb"
+  return 0
 }
 
 # Remove empty session directories under root $1 (the cap and retention
@@ -366,14 +436,14 @@ _agentguard_telemetry_cap() {
 # goes on a later pass.
 _agentguard_telemetry_sweep() {
   local min=$((_AGENTGUARD_TELEMETRY_SPOOL_AGE_S / 60))
-  # Temp files a killed writer (or due-file update) left behind. A writer
+  # Temp files a killed writer (or due-file or log update) left behind. A writer
   # renames its temp file within seconds, so a day-old one is abandoned; the
   # per-record age prune would only reach it after the whole retention
   # window. Runs before the directory sweep so a session holding only an
   # abandoned temp file can go too, on a later pass.
   find "$1/sessions" -mindepth 3 -maxdepth 3 -type f -name '.*.tmp' \
     -mmin "+$_AGENTGUARD_TELEMETRY_STALE_TMP_MIN" -exec rm -f {} + 2>/dev/null
-  find "$1/sessions" -mindepth 1 -maxdepth 1 -type f -name '.maintain.due.*.tmp' \
+  find "$1/sessions" -mindepth 1 -maxdepth 1 -type f -name '.maintain.*.tmp' \
     -mmin "+$_AGENTGUARD_TELEMETRY_STALE_TMP_MIN" -exec rm -f {} + 2>/dev/null
   find "$1/sessions" -mindepth 2 -maxdepth 2 -type d -empty -mmin "+$min" \
     -exec rmdir {} + 2>/dev/null
@@ -487,7 +557,7 @@ _agentguard_telemetry_maintain() (
     _agentguard_telemetry_due "$root" || exit 0
   fi
   _agentguard_telemetry_prune "$root" "$days"
-  _agentguard_telemetry_cap "$root" || exit 5
+  _agentguard_telemetry_cap "$root" "$pid" || exit 5
   _agentguard_telemetry_sweep "$root"
   # The hourly stamp file of earlier versions; the due file replaces it.
   [ ! -f "$1/sessions/.maintain.stamp" ] || [ -L "$1/sessions/.maintain.stamp" ] ||
