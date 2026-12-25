@@ -149,11 +149,15 @@ function add_heredoc(strip,   d, ch) {
 }
 
 # At a line end with heredocs pending: move past their bodies.
-function skip_heredocs(   k, line) {
+function skip_heredocs(   k, line, part) {
   for (k = 1; k <= delims; k++) {
     while (i < n) {
-      line = ""
-      while (i < n && c[i + 1] != "\n") line = line c[++i]
+      line = part = ""
+      while (i < n && c[i + 1] != "\n") {
+        part = part c[++i]
+        if (length(part) == 256) { line = line part; part = "" }
+      }
+      line = line part
       if (i < n) i++
       if (strips[k]) sub(/^\t+/, "", line)
       if (line == delim[k]) break
@@ -164,6 +168,19 @@ function skip_heredocs(   k, line) {
 
 function add_plain(ch) { add_char(ch == "$" ? DOLLAR : ch) }
 function add_char(ch) { word[level] = word[level] ch; has[level] = 1 }
+
+# Add ch and the characters after it that are plain here too, 256 at most. Some
+# awks copy the whole word for each addition: 256 KB took them half a minute.
+function add_run(ch,   k, x) {
+  for (k = 1; k < 256 && i < n; k++) {
+    x = c[i + 1]
+    # The slash apart: BusyBox takes the backslash of `[\/]` for a plain one.
+    if (q == "" ? x !~ /^[A-Za-z0-9_.,:=+@%-]$/ && x != "/" : x ~ /^['"\\$`]$/) break
+    ch = ch x
+    i++
+  }
+  add_char(ch)
+}
 
 function set_redirect(kind) {
   # A number right before the operator names the descriptor.
@@ -187,7 +204,8 @@ END {
     if (q == "'") {
       if (ch == "'") q = ""
       else if (ansi && ch == "\\") { i++; add_char(ch nx) }
-      else add_plain(ch)
+      else if (ch == "$") add_plain(ch)
+      else add_run(ch)
       continue
     }
     if (ch == "\\") {
@@ -234,7 +252,7 @@ END {
       open_level("`")
       continue
     }
-    if (q == "\"") { add_char(ch); continue }
+    if (q == "\"") { add_run(ch); continue }
 
     if (ch == "'") { ansi = 0; q = "'"; has[level] = quoted[level] = 1; continue }
     if (ch == " " || ch == "\t") { end_word(); continue }
@@ -317,7 +335,7 @@ END {
       if (level > 1) { close_level(); q = saved[level] }
       continue
     }
-    add_char(ch)
+    add_run(ch)
   }
   while (level > 1) close_level()
   end_pipeline()

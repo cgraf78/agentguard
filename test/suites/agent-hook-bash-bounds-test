@@ -150,6 +150,71 @@ _assert_eq "over the byte limit: blocked" "2" "$HOOK_EXIT"
 _assert_contains "over the byte limit: reason" "larger than 262144 bytes" "$HOOK_STDERR"
 _bounds_assert_within "over the byte limit" 10
 
+# The check for commands that print a credential has the same limit. It used to
+# pass over a command of more than 64 KiB.
+_bounds_filler() { head -c "$1" /dev/zero | tr '\0' 'x'; }
+for _kib in 60 70 200; do
+  { printf 'gh auth token; echo ' && _bounds_filler $((_kib * 1024)); } >"$_bounds_command"
+  _bounds_run 60
+  _assert_eq "credential before $_kib KiB of text: blocked" "2" "$HOOK_EXIT"
+  _assert_contains "credential before $_kib KiB of text: reason" "would print a GitHub token" "$HOOK_STDERR"
+  _bounds_assert_within "credential before $_kib KiB of text" 30
+  { printf "cat >/dev/null <<'EOF'\n" && _bounds_filler $((_kib * 1024)) && printf '\nEOF\ngh auth token\n'; } \
+    >"$_bounds_command"
+  _bounds_run 60
+  _assert_eq "credential after $_kib KiB of data: blocked" "2" "$HOOK_EXIT"
+  _assert_contains "credential after $_kib KiB of data: reason" "would print a GitHub token" "$HOOK_STDERR"
+  # The same words as data, and a command that prints no credential.
+  { printf "cat >/dev/null <<'EOF'\ngh auth token\n" && _bounds_filler $((_kib * 1024)) && printf '\nEOF\n'; } \
+    >"$_bounds_command"
+  _bounds_run 60
+  _assert_eq "credential words in $_kib KiB of data: allowed" "0" "$HOOK_EXIT"
+  { printf 'printenv PATH ' && _bounds_filler $((_kib * 1024)); } >"$_bounds_command"
+  _bounds_run 60
+  _assert_eq "harmless variable before $_kib KiB of text: allowed" "0" "$HOOK_EXIT"
+done
+# A long word without a slash, and a long text in UTF-8, once took so long that a
+# harmless command was refused.
+{ printf 'printenv PATH; D=' && _bounds_filler $((200 * 1024)); } >"$_bounds_command"
+_bounds_run 60
+_assert_eq "harmless variable before a long assignment: allowed" "0" "$HOOK_EXIT"
+# Every step that looks at the whole word must be quick: the limit of 30 seconds
+# is for slower machines than this one.
+_bounds_assert_within "harmless variable before a long assignment" 25
+{ printf 'echo ps ' && head -c 1200000 /dev/zero | tr '\0' ' ' && printf '.'; } >"$_bounds_command"
+_bounds_run 60 LC_ALL=C.UTF-8
+_assert_eq "ps before a long run of blanks: allowed" "0" "$HOOK_EXIT"
+_bounds_assert_within "ps before a long run of blanks" 30
+# One simple command has no limit of its own, so only this check refuses it.
+{ printf 'printenv PATH ' && _bounds_filler $((262144 - 14)); } >"$_bounds_command"
+_bounds_run 60
+_assert_eq "possible credential at the byte limit: allowed" "0" "$HOOK_EXIT"
+_bounds_assert_within "possible credential at the byte limit" 25
+# Android reads UTF-8 in the C locale too, so there every size limit counts
+# characters.
+if [ "$(LC_ALL=C bash -c 'x=é; echo "${#x}"')" = 2 ]; then
+  { printf 'printenv PATH é' && _bounds_filler $((262144 - 15)); } >"$_bounds_command"
+  _bounds_run 60
+  _assert_eq "one byte over the limit, not one character: blocked" "2" "$HOOK_EXIT"
+fi
+{ printf 'gh auth token; echo ' && _bounds_filler 262144; } >"$_bounds_command"
+_bounds_run 60
+_assert_eq "credential over the byte limit: blocked" "2" "$HOOK_EXIT"
+_assert_contains "credential over the byte limit: refused for its size" "larger than 262144 bytes" "$HOOK_STDERR"
+_assert_not_contains "credential over the byte limit: refused unread" "would print a GitHub token" "$HOOK_STDERR"
+# The locale of the caller may be missing here, which Bash says when it returns
+# to it. That changes no verdict.
+{ printf 'echo ' && _bounds_filler $((70 * 1024)); } >"$_bounds_command"
+_bounds_run 60 LC_ALL=xx_XX.UTF-8
+_assert_eq "long command with a missing locale: allowed" "0" "$HOOK_EXIT"
+{ printf 'printenv PATH ' && _bounds_filler 262144; } >"$_bounds_command"
+_bounds_run 60
+_assert_eq "possible credential over the byte limit: blocked" "2" "$HOOK_EXIT"
+_assert_contains "possible credential over the byte limit: reason" "larger than 262144 bytes" "$HOOK_STDERR"
+{ printf 'echo ' && _bounds_filler 262144; } >"$_bounds_command"
+_bounds_run 60
+_assert_eq "plain command over the byte limit: allowed" "0" "$HOOK_EXIT"
+
 {
   for ((_i = 0; _i < 2100; _i++)); do printf 'true; '; done
 } >"$_bounds_command"

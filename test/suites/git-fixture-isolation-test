@@ -164,6 +164,42 @@ for suite in "$test_dir"/agentguard-test "$test_dir"/helpers.sh "$test_dir"/suit
 done
 _assert_eq "every suite loads a test helper, and stops when that fails" "" "$unguarded"
 
+# A hook that loses the folder for its records writes to those of real agents.
+# Every suite looks for that at its end, so every suite has to reach the end.
+unchecked=""
+for suite in "$test_dir"/suites/*-test; do
+  # The Node suites start their hooks in a home directory of their own.
+  case "${suite##*/}" in opencode-agentguard-test | pi-agentguard-test | pi-native-test) continue ;; esac
+  grep -qE '^[[:space:]]*_test_(summary|skip_suite)' "$suite" || unchecked+=" ${suite##*/}"
+done
+_assert_eq "every suite ends with the check for real audit records" "" "$unchecked"
+# shellcheck disable=SC2016 # for the shell that it starts
+record_fixture='. "$1/helpers.sh" || exit 1
+"$2"
+printf "{\"cwd\":\"/\",\"command\":\"ls %s/start\"}\n" "$_TEST_TMP_ROOT" >"$HOME/.local/state/agentguard/telemetry/sessions/claude/real/1.json"
+echo "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/x/a.txt\",\"content\":\"x\"}}" |
+  AGENTGUARD_SESSION_ID=record AGENTGUARD_NAME=claude "$1/../bin/agent-hook-pre-edit" >/dev/null 2>&1
+_test_summary'
+mkdir "$outside/record-home"
+# What a real agent does at the same time does not count, whatever it names.
+mkdir -p "$outside/record-home/.local/state/agentguard/telemetry/sessions/claude/real"
+for records in sealed lost; do
+  status=0
+  case "$records" in
+    sealed) loses=true ;;
+    lost) loses='unset AGENTGUARD_TELEMETRY_DIR' ;;
+  esac
+  output=$(HOME="$outside/record-home" "$BASH" -c "${record_fixture/\"\$2\"/$loses}" _ "$test_dir" 2>&1) || status=$?
+  if [[ "$records" = sealed ]]; then
+    _assert_eq "records of a suite stay with it" "0 real" \
+      "$status $(ls "$outside/record-home/.local/state/agentguard/telemetry/sessions/claude")"
+  else
+    _assert_exit "a suite fails when a hook writes into the real audit records" 1 "$status"
+    _assert_not_contains "it does not count a real agent's record" "/claude/real/" "$output"
+    _assert_contains "it names the record" "$outside/record-home/.local/state/agentguard/telemetry/sessions/claude/record/" "$output"
+  fi
+done
+
 status=0
 output=$(cd -- "$outside" && TMPDIR=tmp "$BASH" "$test_dir/suites/install-test" 2>&1) || status=$?
 _assert_exit "fixture rejects a relative TMPDIR" 2 "$status"

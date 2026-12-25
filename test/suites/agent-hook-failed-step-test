@@ -193,12 +193,15 @@ for program in rm mkdir date mv cat jq; do
   printf '#!/bin/sh\necho %s >>"%s"\nexit 1\n' "$program" "$TEST_TMPDIR/started" >"$TEST_TMPDIR/programs/$program"
 done
 chmod +x "$TEST_TMPDIR"/programs/*
+# Never unset this folder: the hooks would then write into the real store.
+_sealed_records=$AGENTGUARD_TELEMETRY_DIR
 export AGENTGUARD_TELEMETRY=1 AGENTGUARD_TELEMETRY_DIR="$TEST_TMPDIR/no-record"
 _run_extended edit "$_failed; PATH='$TEST_TMPDIR/programs'"
 _assert_eq "the refusal needs no program: status" "2" "$HOOK_EXIT"
 _assert_eq "the refusal needs no program: none started" "no" "$([ -e "$TEST_TMPDIR/started" ] && cat "$TEST_TMPDIR/started" || echo no)"
 _assert_eq "the refusal empties the file with the errors" "" "$(cat "$XDG_RUNTIME_DIR"/agentguard/hook-state-stderr/* 2>/dev/null)"
-unset AGENTGUARD_TELEMETRY AGENTGUARD_TELEMETRY_DIR
+unset AGENTGUARD_TELEMETRY
+AGENTGUARD_TELEMETRY_DIR=$_sealed_records
 
 # As the registered commands call a guard: they give a reason of their own, and
 # refuse, for every status that is not a verdict.
@@ -214,7 +217,8 @@ _run_extended edit "set -e; $_failed; _hook_block 'own reason'; exit 2"
 _assert_eq "a rule's refusal stands when another step failed" "2" "$HOOK_EXIT"
 _assert_eq "it keeps its reason" $'/a/hook: fork: Cannot allocate memory\nBLOCKED: own reason' "$HOOK_STDERR"
 _assert_contains "it keeps its record" "own reason" "$(cat "$TEST_TMPDIR"/own-record/sessions/*/*/* 2>/dev/null)"
-unset AGENTGUARD_CONFIRM_ALLOW AGENTGUARD_TELEMETRY AGENTGUARD_TELEMETRY_DIR
+unset AGENTGUARD_CONFIRM_ALLOW AGENTGUARD_TELEMETRY
+AGENTGUARD_TELEMETRY_DIR=$_sealed_records
 
 # --- Real failures ---
 

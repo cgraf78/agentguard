@@ -162,8 +162,9 @@ _credential_stage_command() {
     return 0
   fi
   for ((i = ${#_STAGE_WORDS[@]} - 1; i >= 0; i--)); do
-    case "${_STAGE_WORDS[i]##*/}" in
-      env | xargs)
+    # Not `${word##*/}`: Bash takes half a minute for it on a word of 250 KB.
+    case "${_STAGE_WORDS[i]}" in
+      env | xargs | */env | */xargs)
         _STAGE_AT="$i" _STAGE_CMD="${_STAGE_WORDS[i]##*/}"
         return 0
         ;;
