@@ -174,7 +174,8 @@ function add_char(ch) { word[level] = word[level] ch; has[level] = 1 }
 function add_run(ch,   k, x) {
   for (k = 1; k < 256 && i < n; k++) {
     x = c[i + 1]
-    if (q == "" ? x !~ /^[A-Za-z0-9_.\/,:=+@%-]$/ : x ~ /^['"\\$`]$/) break
+    # The slash apart: BusyBox takes the backslash of `[\/]` for a plain one.
+    if (q == "" ? x !~ /^[A-Za-z0-9_.,:=+@%-]$/ && x != "/" : x ~ /^['"\\$`]$/) break
     ch = ch x
     i++
   }
