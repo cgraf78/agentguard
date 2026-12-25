@@ -61,7 +61,7 @@ Run a maintenance pass now: delete event records older than
 .B \-\-days
 (default
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
-or 90) and hook records older than
+or 30) and hook records older than
 .B \-\-hook\-days
 (default
 .B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
@@ -140,7 +140,7 @@ still runs one.
 .B AGENTGUARD_TELEMETRY_RETENTION_DAYS
 Event retention in days, the default for
 .BR "prune \-\-days" ;
-90 when unset.
+30 when unset.
 .TP
 .B AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS
 Hook-record retention in days, the default for
@@ -148,7 +148,8 @@ Hook-record retention in days, the default for
 30 when unset.
 .TP
 .B AGENTGUARD_TELEMETRY_MAX_MB
-Size cap in MiB of disk use (default 8192); 0 turns it off.
+Size cap in MiB of disk use (default 5% of the disk, at least 8192 and at most
+24576, which also counts while df gives no answer); 0 turns it off.
 .TP
 .B AGENTGUARD_TELEMETRY_HOOK_MAX_PCT
 Hook records' share of the size cap (default 25): beyond it they are deleted

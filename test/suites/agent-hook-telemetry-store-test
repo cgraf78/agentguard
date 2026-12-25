@@ -538,16 +538,16 @@ _kind_store() {
   _hook_record "$s" 1900000001000000 1
 }
 _kind_store
-_run_cli prune
-_assert_eq "retention: events keep 90 days, hook records 30" "1700000002000000 1700000004000000 1900000000000000 1900000001000000" \
+AGENTGUARD_TELEMETRY_RETENTION_DAYS=90 _run_cli prune
+_assert_eq "retention: each kind has its own window" "1700000002000000 1700000004000000 1900000000000000 1900000001000000" \
   "$(_stamps | paste -sd ' ' -)"
 _assert_contains "retention: prune names both windows" "hook records older than 30 days" "$CLI_OUT"
 _kind_store
-_run_cli prune --hook-days 10
+_run_cli prune --days 90 --hook-days 10
 _assert_eq "retention: --hook-days sets the hook window" "1700000002000000 1900000000000000 1900000001000000" \
   "$(_stamps | paste -sd ' ' -)"
 _kind_store
-AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS=0 _run_cli prune
+AGENTGUARD_TELEMETRY_HOOK_RETENTION_DAYS=0 _run_cli prune --days 90
 _assert_eq "retention: hook window 0 keeps hook records of any age" \
   "1700000002000000 1700000003000000 1700000004000000 1900000000000000 1900000001000000" "$(_stamps | paste -sd ' ' -)"
 _kind_store
@@ -565,7 +565,7 @@ _hook_record "$idle" 1700000002000000 1
 _touch_ago 40 "$idle/1700000001000000-1-telemetry.json"
 _touch_ago 40 "$idle/1700000002000000-1-pre-bash.json"
 _touch_ago 40 "$idle"
-_run_cli prune
+_run_cli prune --days 90
 _assert_eq "retention: a directory goes only once idle past both windows" "1700000001000000" "$(_stamps)"
 
 echo ""
@@ -811,6 +811,20 @@ _run_cli prune --days 1
 _assert_eq "deletion log: retention is no early deletion" "false" "$(_exists "$SESSIONS/.maintain.log")"
 _assert_eq "deletion log: (the record did go)" "0 0" "$(_kinds)"
 
+# Without a setting both kinds keep 30 days: 29 days old stays, 31 goes. What
+# is 30 days and some seconds old goes on macOS only: its find rounds ages up.
+_fresh_root
+now_s=$(date +%s)
+for i in 29 31; do
+  _record "$SESSIONS/agent/s" "$((now_s - i * 86400))000000" 1
+  _hook_record "$SESSIONS/agent/s" "$((now_s - i * 86400))000000" 1
+  _touch_ago "$i" "$SESSIONS/agent/s/$((now_s - i * 86400))000000-1-telemetry.json"
+  _touch_ago "$i" "$SESSIONS/agent/s/$((now_s - i * 86400))000000-1-pre-bash.json"
+done
+_run_cli prune
+_assert_eq "default retention: 30 days for events and hook records" "1 1" "$(_kinds)"
+_assert_eq "default retention: the younger ones stay" "$((now_s - 29 * 86400))000000" "$(_stamps | sort -u)"
+
 # The log stays bounded and drops its oldest lines.
 _deletion_store() {
   _fresh_root
@@ -896,6 +910,59 @@ for log_kind in symlink directory fifo; do
   _run_cli du
   _assert_not_contains "deletion log: $log_kind: du does not read it" "deleted before" "$CLI_OUT"
 done
+
+echo ""
+echo "=== default size cap by disk ==="
+
+# The cap in MiB for a disk of $1 GiB with MAX_MB=$2 (unset when empty).
+# DF_TOTAL is empty for a disk of `none`, which no caller can use.
+_cap_mb() {
+  (
+    unset AGENTGUARD_TELEMETRY_MAX_MB
+    [ -z "$2" ] || export AGENTGUARD_TELEMETRY_MAX_MB="$2"
+    total=''
+    [ "$1" = none ] || total=$(($1 * 1048576))
+    env PATH="$DF_BIN:$PATH" DF_TOTAL="$total" DF_AVAIL=0 \
+      bash -c 'source "$1"; source "$2"; _agentguard_telemetry_max_mb m /; echo "$m"' _ \
+      "$TELEMETRY_LIB" "$TELEMETRY_STORE_LIB"
+  )
+}
+for cap_case in "32 8192" "160 8192" "200 10240" "480 24576" "1200 24576"; do
+  _assert_eq "default cap: a disk of ${cap_case% *} GiB" "${cap_case#* }" "$(_cap_mb "${cap_case% *}" '')"
+done
+_assert_eq "cap: a value the user sets counts on any disk" "100 90000 100" \
+  "$(_cap_mb 1200 100) $(_cap_mb 32 90000) $(_cap_mb none 100)"
+_assert_eq "cap: 0 is off on any disk" "0 0" "$(_cap_mb 1200 0) $(_cap_mb none 0)"
+_assert_eq "cap: an invalid value means the default" "24576 8192" "$(_cap_mb 1200 8g) $(_cap_mb 32 -1)"
+_assert_eq "default cap: the largest one while df gives no answer" "24576" "$(_cap_mb none '')"
+# The same through whole passes: the du stub reports a store of 20 GiB or, in
+# the last case, of 30, which holds three old records. $1 is the size of the
+# disk in KiB, $2 that of the store; prints how many records are left.
+_default_cap_pass() {
+  _fresh_root
+  local i
+  for i in 1 2 3; do _record "$SESSIONS/agent/s" "17000000${i}0000000" 4; done
+  (
+    unset AGENTGUARD_TELEMETRY_MAX_MB
+    env -u XDG_STATE_HOME PATH="$DF_BIN:$DU_BIN:$PATH" DF_TOTAL="$1" DF_AVAIL=52428800 DU_KB="$2" \
+      "$TELEMETRY_CLI" prune --days 0 >/dev/null 2>&1
+  )
+  _stamps | grep -c . || true
+}
+_assert_eq "default cap: a pass keeps 20 GiB on a large disk" "3" "$(_default_cap_pass 1258291200 20971520)"
+_assert_eq "default cap: a pass keeps 20 GiB while df fails" "3" "$(_default_cap_pass '' 20971520)"
+_assert_eq "default cap: a pass deletes from 20 GiB on a small disk" "0" "$(_default_cap_pass 104857600 20971520)"
+_assert_eq "default cap: a pass deletes from 30 GiB while df fails" "0" "$(_default_cap_pass '' 31457280)"
+# The store passes the 24 GiB of a large disk by 1 KiB: one event goes, and no
+# hook record, although those are the oldest and well within their share.
+_fresh_root
+for i in 1 2 3; do
+  _record "$SESSIONS/agent/s" "17000000${i}0000000" 4
+  _hook_record "$SESSIONS/agent/s" "16000000${i}0000000" 4
+done
+env -u XDG_STATE_HOME PATH="$DF_BIN:$DU_BIN:$PATH" DF_TOTAL=1258291200 DF_AVAIL=52428800 DU_KB=25165825 \
+  "$TELEMETRY_CLI" prune --days 0 --hook-days 0 >/dev/null 2>&1
+_assert_eq "default cap: events go before hook records within their share" "2 3" "$(_kinds)"
 
 # Ages measured from now, in record-stamp form.
 NOW_S=$(date +%s)
@@ -1051,7 +1118,7 @@ printf '%s\n' 4242 >"\$TAKEOVER_LOCK/pid"
 exec $(command -v du) "\$@"
 SCRIPT
 chmod +x "$takeover_bin/du"
-PATH="$takeover_bin:$PATH" TAKEOVER_LOCK="$LOCK" _maintain 30
+PATH="$takeover_bin:$PATH" TAKEOVER_LOCK="$LOCK" AGENTGUARD_TELEMETRY_MAX_MB=8192 _maintain 30
 _assert_eq "unlock: a pass leaves a successor's lock in place" "4242" \
   "$(cat "$LOCK/pid" 2>/dev/null)"
 
@@ -1393,6 +1460,8 @@ _assert_contains "du: per-agent row" "claude" "$CLI_OUT"
 _assert_contains "du: per-agent row (codex)" "codex" "$CLI_OUT"
 _assert_contains "du: total against the default cap" "total (cap 8.0 GiB)" "$CLI_OUT"
 _assert_contains "du: filesystem and keep-free target" "filesystem: 50.0 GiB free of 100.0 GiB (keeps 5.0 GiB free)" "$CLI_OUT"
+CLI_OUT=$(env -u XDG_STATE_HOME PATH="$DF_BIN:$PATH" DF_TOTAL=1258291200 DF_AVAIL=52428800 "$TELEMETRY_CLI" du 2>&1)
+_assert_contains "du: the default cap of a large disk" "total (cap 24.0 GiB)" "$CLI_OUT"
 AGENTGUARD_TELEMETRY_MAX_MB=0 _run_cli du
 _assert_contains "du: cap off" "no size cap" "$CLI_OUT"
 _assert_not_contains "du: silent about deletions when there were none" "deleted before" "$CLI_OUT"
