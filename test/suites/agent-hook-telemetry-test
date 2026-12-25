@@ -1589,6 +1589,12 @@ _current_is "newest record right after the digits change" muse/crossing
 _fresh_root
 _stamped_session muse/crossing 4242 100 199
 _current_is "newest record right before the digits change" muse/crossing
+# The directory's own time can trail the record's: both sides hold records then.
+_fresh_root
+_stamped_session muse/crossing 4242 199 201
+python3 -c 'import os, sys; os.utime(sys.argv[1], (1577836999,) * 2)' \
+  "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/crossing"
+_current_is "newest record when the directory's time trails it" muse/crossing
 _fresh_root
 _stamped_session muse/quiet 4242 100 5000
 touch "$AGENTGUARD_TELEMETRY_DIR/sessions/muse/quiet"
