@@ -560,6 +560,10 @@ done
 
 # Starting a program fails when an argument is over 128 KiB (Linux) or when all
 # of them are over 1 MiB (macOS). `hm` then gets both ends of the prompt.
+# _over is the number of five-byte words that is too long here. macOS needs a
+# megabyte, which takes its old Bash seconds a call, so fewer runtimes there.
+_over=30000 _long_agents='claude codex muse pi grok opencode'
+case "$OSTYPE" in darwin*) _over=215000 _long_agents='claude codex' ;; esac
 # Payload with the prompt $1, a filler of $2 times the text $3, and $4.
 _long_payload() {
   jq -cn --arg first "$1" --argjson count "$2" --arg fill "$3" --arg last "$4" \
@@ -576,10 +580,10 @@ _logged_text() {
 }
 _logged_calls() { grep -c 'args=hook prompt-submit' "$case_dir/hm.log" || :; }
 
-for _agent in claude codex muse pi grok opencode; do
+for _agent in $_long_agents; do
   _delivery_case
   _out=$(_run_hook agent-hook-prompt-submit "$_agent" delivery-long \
-    "$(_long_payload 'Look at parser.cpp ' 250000 'word ' 'and keep in mind the tests')")
+    "$(_long_payload 'Look at parser.cpp ' "$_over" 'word ' 'and keep in mind the tests')")
   _text=$(_logged_text)
   _assert_eq "$_agent: hm runs once for a very long prompt" 1 "$(_logged_calls)"
   _assert_eq "$_agent: a very long prompt keeps its beginning" 'Look at parser.cpp word' "${_text:0:23}"
@@ -599,7 +603,7 @@ _assert_eq "a prompt of 130 KB is passed whole" 130010 "$(_logged_text | wc -c |
 # A cut never leaves half a word or half a character.
 _delivery_case
 _run_hook agent-hook-prompt-submit claude delivery-long \
-  "$(_long_payload 'first ' 100000 'wörd€😀 abcdefg ' last)" >/dev/null
+  "$(_long_payload 'first ' $((_over / 4)) 'wörd€😀 abcdefg ' last)" >/dev/null
 _assert_eq "a long prompt is cut between words" '... abcdefg first last wörd€😀' \
   "$(_logged_text | tr ' ' '\n' | LC_ALL=C sort -u | LC_ALL=C grep . | tr '\n' ' ' | sed 's/ $//')"
 
@@ -607,7 +611,7 @@ _assert_eq "a long prompt is cut between words" '... abcdefg first last wörd€
 # could split. The call still works.
 for _fill in q '€'; do
   _delivery_case
-  _run_hook agent-hook-prompt-submit claude delivery-long "$(_long_payload '' 1200000 "$_fill" '')" >/dev/null
+  _run_hook agent-hook-prompt-submit claude delivery-long "$(_long_payload '' $((_over * 5)) "$_fill" '')" >/dev/null
   _assert_eq "hm runs for a long prompt without a blank ($_fill)" 1 "$(_logged_calls)"
   _assert_eq "a long prompt without a blank stays valid UTF-8 ($_fill)" true \
     "$(_logged_text | jq -n --rawfile text /dev/stdin '$text | contains("\ufffd") | not')"
@@ -631,25 +635,25 @@ _secret_case() { # name, words before, words after, secret, what must not be lef
   _assert_eq "$1: hm runs" 1 "$(_logged_calls)"
   _assert_not_contains "$1: no part of it is left" "$5" "$text"
 }
-_secret_case "token across the first cut" 3196 250000 "$_made_up" Zz9
-_secret_case "token across the last cut" 250000 3194 "$_made_up" Zz9
-_secret_case "private key across the last cut" 250000 3100 \
+_secret_case "token across the first cut" 3196 "$_over" "$_made_up" Zz9
+_secret_case "token across the last cut" "$_over" 3194 "$_made_up" Zz9
+_secret_case "private key across the last cut" "$_over" 3100 \
   "${_key_mark}BEGIN $_key_name$_key_mark
 $(for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "$_key_line"; done)
 ${_key_mark}END $_key_name$_key_mark" Qq7
 _label=password
-_secret_case "password across the last cut" 250000 3194 "$_label: 'Xx8 Xx8 Xx8 Xx8 Xx8 Xx8 Xx8 Xx8 Xx8'" Xx8
+_secret_case "password across the last cut" "$_over" 3194 "$_label: 'Xx8 Xx8 Xx8 Xx8 Xx8 Xx8 Xx8 Xx8 Xx8'" Xx8
 
 # A paste without a blank, before a short question.
 _delivery_case
 _run_hook agent-hook-prompt-submit claude delivery-long \
-  "$(_long_payload 'Explain this: ' 300000 'QUJD' ' what does it do?')" >/dev/null
+  "$(_long_payload 'Explain this: ' $((_over * 5 / 4)) 'QUJD' ' what does it do?')" >/dev/null
 _assert_eq "a long word gives way to the words around it" 'Explain this: ... what does it do?' \
   "$(_logged_text | tr -s '\n' ' ')"
 
 # A failure of `hm` itself is reported as for a short prompt.
 _delivery_case
-_run_hook agent-hook-prompt-submit claude delivery-long "$(_long_payload 'first ' 250000 'word ' last)" \
+_run_hook agent-hook-prompt-submit claude delivery-long "$(_long_payload 'first ' "$_over" 'word ' last)" \
   HM_FAIL=1 >/dev/null
 _assert_eq "a failing hm runs once for a long prompt" 1 "$(_logged_calls)"
 _delivery_case
