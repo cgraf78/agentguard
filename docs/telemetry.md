@@ -169,7 +169,9 @@ Two hook entry points write records, and both share one schema.
 
 A hook records on every exit path, including no-op early exits and fail-closed
 parse errors, because recording runs from an `EXIT` trap rather than from the
-normal finish path.
+normal finish path. The one exception is a guard that refuses because a step of
+its check could not start: writing the record needs a process as well, and if
+that failed too, the refusal would be lost. Its call has an `event` record only.
 
 ## Schema `agentguard.telemetry.v1`
 

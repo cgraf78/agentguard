@@ -194,14 +194,19 @@ if you use it.
   other status as a non-blocking hook error that runs the tool unguarded, so
   an unexpected exit status, a Bash runtime error raised inside AgentGuard's
   own files (even one a command substitution swallowed), or a missing
-  library becomes a block with an `AgentGuard internal error` reason. The
-  registered commands add the case that a guard does not start at all. They set
-  `AGENTGUARD_CONFIRM_ALLOW=1`, which makes a guard end an allowed call with
-  status 10, and refuse unless it ends with 10 or 2. A guard also refuses a call
-  whose payload is missing, empty, cut short, or not valid JSON.
-  Advisory hooks (post-tool, lifecycle, prompt, Stop, notification) keep their
-  status: they cannot undo a completed call, and blocking a prompt or a Stop
-  would trap the session.
+  library becomes a block with an `AgentGuard internal error` reason. When Bash
+  cannot start a process, open a pipe, or make a temporary file for a step of
+  the check, the guard refuses the call, says so, and asks to try again. It
+  learns that from Bash's error messages, so not with Bash before 4.1, and not
+  yet from the filters of the credential check, which hide them. Bash first
+  tries for 15 seconds to start a process; that is longer than most agents wait
+  for the edit, search and MCP guards. The registered commands add the case that
+  a guard does not start at all. They set `AGENTGUARD_CONFIRM_ALLOW=1`, which
+  makes a guard end an allowed call with status 10, and refuse unless it ends
+  with 10 or 2. A guard also refuses a call whose payload is missing, empty, cut
+  short, or not valid JSON. Advisory hooks (post-tool, lifecycle, prompt, Stop,
+  notification) keep their status: they cannot undo a completed call, and
+  blocking a prompt or a Stop would trap the session.
 - Hooks wait for the first byte of input: `agent-hook-pre-bash` up to 10
   seconds, other tool hooks up to 4, all others up to 2. A closed pipe or a
   terminal ends the wait at once. Set

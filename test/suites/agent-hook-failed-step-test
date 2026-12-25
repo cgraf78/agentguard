@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# agent-hook-failed-step-test — a guard that cannot start a process or open a
+# pipe refuses the call and says why.
+#
+# The rules run in subshells. One that cannot start gives its caller nothing,
+# which reads like "nothing found". No test here uses up the machine: messages
+# come from an extension, and the failing calls are a library loaded into one
+# guard.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+echo ""
+echo "=== guards: a step that cannot start ==="
+
+# A copy of the installation, so that extensions can be added to it.
+_step_root="$TEST_TMPDIR/step"
+mkdir -p "$_step_root"
+cp -R "$AGENTGUARD_ROOT/bin" "$AGENTGUARD_ROOT/lib" "$AGENTGUARD_ROOT/share" "$_step_root/"
+_REASON="a step of the check could not start"
+_INPUT_bash='{"tool_name":"Bash","tool_input":{"command":"ls | cat"}}'
+_INPUT_edit='{"tool_name":"Write","tool_input":{"file_path":"/x/a.txt","content":"x"}}'
+_INPUT_mcp='{"tool_name":"mcp__a__b","tool_input":{}}'
+_INPUT_search='{"tool_name":"Grep","tool_input":{"pattern":"x"}}'
+
+# Judge the harmless call of guard $1 with extension text $2. An extension runs
+# in the guard's own shell.
+_run_extended() {
+  local input="_INPUT_$1"
+  printf '%s\n' "$2" >"$_step_root/bin/agent-hook-pre-$1-agent"
+  _reset_state
+  _run_hook "$_step_root/bin/agent-hook-pre-$1" "${!input}"
+  rm -f "$_step_root/bin/agent-hook-pre-$1-agent"
+}
+
+# A guard's stderr goes through a file only where Bash has named descriptors.
+# shellcheck disable=SC2016 # Expanded by the other shell.
+if [ "$(env bash -c 'echo "$((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"')" -lt 401 ]; then
+  echo "  SKIP: this Bash cannot read back the errors of a guard"
+  _test_summary
+  exit
+fi
+
+# --- Bash's messages, printed by an extension of each guard ---
+
+failures=(
+  '/a/hook: fork: Resource temporarily unavailable'
+  '/a/hook: fork: Cannot allocate memory'
+  '/a b/lib/rule.sh: cannot make pipe for command substitution: Too many open files'
+  '/a/hook: cannot make pipe for process substitution: Too many open files'
+  '/a/hook: pipe error: Too many open files in system'
+  '/a/hook: line 12: cannot create temp file for here-document: No space left on device'
+  '/a/hook: line 12: redirection error: cannot duplicate fd: Too many open files'
+  'agent-hook-x: fork: Resource temporarily unavailable'
+  'rule.sh: cannot make pipe for command substitution: Too many open files'
+  '_: fork: Resource temporarily unavailable'
+  'environment: line 3: fork: Resource temporarily unavailable'
+  '/a/hook: start_pipeline: pgrp pipe: Too many open files'
+  '/a/hook: cannot make child for command substitution: Resource temporarily unavailable'
+  '/a/hook: command_substitute: cannot duplicate pipe as fd 1: Too many open files'
+  '/a/hook: cannot duplicate named pipe /dev/fd/63 as fd 0: Too many open files'
+  '/a/hook: cannot open named pipe /tmp/sh-np for reading: Too many open files'
+)
+# None of these says that a step of the guard failed.
+harmless=(
+  '/a/hook: fork: retry: Resource temporarily unavailable'
+  'note: the log has /a/hook: fork: Resource temporarily unavailable'
+  'fork: Resource temporarily unavailable'
+  'WARNING: fork: a word in a text'
+  'BLOCKED by a/b: fork: a word in a text'
+  'see rule.sh: fork: a word in a text'
+  '/a/hook: line 12: sl: command not found'
+  '/a/hook: line 12: read: read error: 0: Resource temporarily unavailable'
+  '/a/tool: line 3: flock: Resource temporarily unavailable'
+  '/usr/bin/git: fatal: cannot open a pipe'
+)
+for guard in bash edit mcp search; do
+  for line in "${failures[@]}"; do
+    _run_extended "$guard" "echo '$line' >&2"
+    _assert_eq "pre-$guard refuses: $line" "2" "$HOOK_EXIT"
+    _assert_contains "pre-$guard says why: $line" "BLOCKED: AgentGuard could not check this call, because $_REASON (${line##*: })" "$HOOK_STDERR"
+    _assert_eq "pre-$guard answers: $line" "{}" "$HOOK_STDOUT"
+  done
+  for line in "${harmless[@]}"; do
+    _run_extended "$guard" "echo '$line' >&2"
+    _assert_eq "pre-$guard allows: $line" "0" "$HOOK_EXIT"
+    _assert_eq "pre-$guard only passes it on: $line" "$line" "$HOOK_STDERR"
+  done
+done
+# No longer: the whole line is searched for a word at its start as well, which
+# takes seconds on Alpine.
+_run_extended edit 'printf "%050000d\n\n/a: %050000d: cannot make x\nlast" 0 0 >&2'
+_assert_eq "a long line of errors is no reason to refuse" "0" "$HOOK_EXIT"
+_assert_eq "it is passed on, with the lines after it" $'100026 : cannot make x\nlast' "${#HOOK_STDERR} ${HOOK_STDERR:100006}"
+
+# --- The end of a guard ---
+
+_failed="echo '/a/hook: fork: Cannot allocate memory' >&2"
+# shellcheck disable=SC2016 # Expanded by the extension.
+_lose='eval "exec $_HOOK_STDERR_FD>&-"'
+_run_extended edit "set -e; $_failed"
+_assert_eq "set -e in an extension does not change the refusal" "2" "$HOOK_EXIT"
+_run_extended edit "$_lose; echo 'BLOCKED: own' >&2; exit 2"
+_assert_eq "a refusal without stderr ends with 2" "2" "$HOOK_EXIT"
+_run_extended edit 'readonly _captured=5 _fs_file=5 _fs_message=5; echo "/a/b: cannot make x" >&2'
+_assert_eq "an extension can have readonly names" "0" "$HOOK_EXIT"
+_assert_eq "they cause no message" "/a/b: cannot make x" "$HOOK_STDERR"
+
+# Any program would do for these: from the failed start on none may be needed.
+mkdir "$TEST_TMPDIR/programs"
+for program in rm mkdir date mv cat jq; do
+  printf '#!/bin/sh\necho %s >>"%s"\nexit 1\n' "$program" "$TEST_TMPDIR/started" >"$TEST_TMPDIR/programs/$program"
+done
+chmod +x "$TEST_TMPDIR"/programs/*
+export AGENTGUARD_TELEMETRY=1 AGENTGUARD_TELEMETRY_DIR="$TEST_TMPDIR/no-record"
+_run_extended edit "$_failed; PATH='$TEST_TMPDIR/programs'"
+_assert_eq "the refusal needs no program: status" "2" "$HOOK_EXIT"
+_assert_eq "the refusal needs no program: none started" "no" "$([ -e "$TEST_TMPDIR/started" ] && cat "$TEST_TMPDIR/started" || echo no)"
+_assert_eq "the refusal empties the file with the errors" "" "$(cat "$XDG_RUNTIME_DIR"/agentguard/hook-state-stderr/* 2>/dev/null)"
+unset AGENTGUARD_TELEMETRY AGENTGUARD_TELEMETRY_DIR
+
+# As the registered commands call a guard: they give a reason of their own, and
+# refuse, for every status that is not a verdict.
+export AGENTGUARD_CONFIRM_ALLOW=1
+_run_extended edit "$_lose; echo 'BLOCKED: own' >&2; exit 2"
+_assert_eq "a refusal that cannot be shown is no verdict" "1" "$HOOK_EXIT"
+_run_extended edit "$_lose; $_failed"
+_assert_eq "neither is one for a step that cannot start" "1" "$HOOK_EXIT"
+
+# A rule that refused has judged the call.
+export AGENTGUARD_TELEMETRY=1 AGENTGUARD_TELEMETRY_DIR="$TEST_TMPDIR/own-record"
+_run_extended edit "set -e; $_failed; _hook_block 'own reason'; exit 2"
+_assert_eq "a rule's refusal stands when another step failed" "2" "$HOOK_EXIT"
+_assert_eq "it keeps its reason" $'/a/hook: fork: Cannot allocate memory\nBLOCKED: own reason' "$HOOK_STDERR"
+_assert_contains "it keeps its record" "own reason" "$(cat "$TEST_TMPDIR"/own-record/sessions/*/*/* 2>/dev/null)"
+unset AGENTGUARD_CONFIRM_ALLOW AGENTGUARD_TELEMETRY AGENTGUARD_TELEMETRY_DIR
+
+# --- Real failures ---
+
+# Prints one line for each problem and a last line with the number of runs.
+_step_result=$(
+  python3 -I - "$_step_root" "$TEST_TMPDIR/real" <<'PY'
+import concurrent.futures
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root, scratch = map(pathlib.Path, sys.argv[1:])
+scratch.mkdir()
+# In each, a different step finds what is forbidden.
+CALLS = (
+    ("bash", {"command": "echo a\ngit reset --hard"}),
+    ("bash", {"command": 'echo "$(git clean -f)"'}),
+    ("bash", {"command": "gh auth token"}),
+    ("edit", {"file_path": "/x/.env", "content": "x"}),
+)
+
+# The n-th fork or pipe of all Bash processes in one guard fails.
+SOURCE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static atomic_int *count;
+static int nth, retries, pipes;
+__attribute__((constructor)) static void start(void) {
+  char exe[4096];
+  ssize_t size = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  const char *file = getenv("STEP_FILE"), *at = getenv("STEP_NTH");
+  if (size < 0 || !file || !at) return;
+  exe[size] = 0;
+  if (!strstr(exe, "bash")) return;
+  int fd = open(file, O_RDWR | O_CLOEXEC);
+  if (fd < 0) return;
+  void *map = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (map == MAP_FAILED) return;
+  count = map, nth = atoi(at), pipes = getenv("STEP_PIPES") != NULL;
+}
+pid_t fork(void) {
+  pid_t (*real)(void) = dlsym(RTLD_NEXT, "fork");
+  if (count && !pipes) {
+    if (retries > 0) return retries--, errno = EAGAIN, -1;
+    if (atomic_fetch_add(count, 1) + 1 == nth) return retries = 4, errno = EAGAIN, -1;
+  }
+  pid_t pid = real();
+  if (pid == 0) retries = 0;
+  return pid;
+}
+int pipe(int ends[2]) {
+  int (*real)(int *) = dlsym(RTLD_NEXT, "pipe");
+  if (count && pipes && atomic_fetch_add(count, 1) + 1 == nth) return errno = EMFILE, -1;
+  return real(ends);
+}
+/* Bash waits between its tries to fork. */
+unsigned sleep(unsigned seconds) {
+  unsigned (*real)(unsigned) = dlsym(RTLD_NEXT, "sleep");
+  return count ? 0 : real(seconds);
+}
+"""
+
+
+def guard(call, nth, pipes):
+    """Return the status, the errors, and the number of forks or pipes for CALL."""
+    kind, tool_input = call
+    home = pathlib.Path(tempfile.mkdtemp(dir=scratch))
+    (home / "run").mkdir(mode=0o700)
+    (home / "count").write_bytes(bytes(4096))
+    env = {
+        "HOME": str(home), "PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": str(home / "run"), "TMPDIR": str(home),
+        "AGENTGUARD_NAME": "agent", "AGENTGUARD_SESSION_ID": "s", "AGENTGUARD_CONFIRM_ALLOW": "1", "AGENTGUARD_TELEMETRY": "0",
+        "LD_PRELOAD": str(library), "STEP_FILE": str(home / "count"), "STEP_NTH": str(nth),
+    }
+    if pipes:
+        env["STEP_PIPES"] = "1"
+    done = subprocess.run(
+        [root / f"bin/agent-hook-pre-{kind}"], env=env, capture_output=True, text=True, errors="replace",
+        input=json.dumps({"tool_name": "Bash", "tool_input": tool_input}), timeout=120,
+    )
+    count = int.from_bytes((home / "count").read_bytes()[:4], sys.byteorder)
+    shutil.rmtree(home, ignore_errors=True)
+    return done.returncode, done.stderr, count
+
+
+library = scratch / "step.so"
+compiler = shutil.which("cc")
+built = False
+if sys.platform == "linux" and compiler and "LD_PRELOAD" not in os.environ:
+    (scratch / "step.c").write_text(SOURCE)
+    built = subprocess.run(
+        [compiler, "-shared", "-fPIC", "-o", library, scratch / "step.c", "-ldl"], capture_output=True,
+    ).returncode == 0
+if not built or guard(CALLS[0], 0, False)[2] == 0:
+    print("  SKIP: every fork and pipe in turn (needs Linux, a C compiler, and a Bash that loads a library)", file=sys.stderr)
+    print("runs: True")
+    sys.exit()
+runs = 0
+pool = concurrent.futures.ThreadPoolExecutor(4)
+for pipes in (False, True):
+    what = "pipe" if pipes else "fork"
+    for call in CALLS:
+        status, errors, total = guard(call, 0, pipes)
+        if status != 2:
+            print(f"{call}: expected a refusal, got {status} {errors!r}")
+        tries = {pool.submit(guard, call, nth, pipes): nth for nth in range(1, total + 1)}
+        for job in concurrent.futures.as_completed(tries):
+            status, errors, _ = job.result()
+            runs += 1
+            # The registered command refuses for every status but 10.
+            if status in (0, 10):
+                print(f"{call}, {what} {tries[job]} of {total} fails: allowed, {errors[-300:]!r}")
+            if status == 2 and not errors.strip():
+                print(f"{call}, {what} {tries[job]} of {total} fails: refused without a reason")
+print(f"runs: {runs > 100}")
+PY
+)
+_assert_eq "forbidden calls stay refused, whichever fork or pipe fails" "runs: True" "$_step_result"
+
+_test_summary
