@@ -1110,6 +1110,13 @@ _before other "" "" ls
 _before other "" "" ls
 _assert_eq "one note for an agent without an id" 2 "$(_asks)"
 _forget
+# Nor has a tool that calls the guard for a command of its own.
+_before claude n-cl "" ./script "${_both[@]}"
+_run_agent_hook "" "$PRE_BASH" '{"tool_input": {"command": "ls", "workdir": "/"}}'
+_assert_eq "a check that no agent asked for: allowed" 0 "$HOOK_EXIT"
+_assert_eq "a check that no agent asked for leaves no note" 1 "$(_asks)"
+_marks_only "claude in a codex child, after such a check" n-cl "${_both[@]}"
+_forget
 # A limit that kills the writer does not stop the command.
 cat >"$TEST_TMPDIR/limited" <<LIMITED
 #!/usr/bin/env bash
