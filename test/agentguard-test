@@ -1,13 +1,139 @@
 #!/usr/bin/env bash
 # Run all repo-owned agentguard test suites.
+#
+#   agentguard-test                 every suite
+#   agentguard-test --half 1|2      one of two halves that take about as long;
+#                                   CI runs them side by side where it is slow
+#   agentguard-test [...] --list    name the suites, run nothing
 
 set -euo pipefail
+
+usage() {
+  printf 'usage: agentguard-test [--half 1|2] [--list]\n' >&2
+  exit 2
+}
+half=0
+list=0
+while (($#)); do
+  case "$1" in
+    --half)
+      [[ "${2:-}" == [12] ]] || usage
+      half=$2
+      shift
+      ;;
+    --list) list=1 ;;
+    *) usage ;;
+  esac
+  shift
+done
 
 test_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="${test_dir%/test}"
 
 # shellcheck source=test/git-fixture-env.sh
 . "$test_dir/git-fixture-env.sh" || exit 1
+
+parallel_suites=()
+exclusive_suites=()
+for suite in "$test_dir"/suites/*-test; do
+  case "${suite##*/}" in
+    agent-hook-helpers-test | agent-hook-performance-test | runner-test)
+      # Gross hook-latency budgets and signal-cleanup deadlines need a quiet
+      # host signal. Running them beside CPU-heavy policy suites would make the
+      # aggregate faster by weakening the measurements that protect production
+      # hook responsiveness and cleanup behavior.
+      exclusive_suites+=("$suite")
+      ;;
+    *) parallel_suites+=("$suite") ;;
+  esac
+done
+
+# Every suite that takes 20 seconds or more on macOS or Termux in CI starts
+# first, longest at the top: one that starts last runs on alone while the other
+# workers have nothing left to do. The order decides only how long a run takes.
+# Every suite runs whether it is named here or not, and the times printed at the
+# end of a run show when this needs a change. Take them from CI, where the order
+# is not that of a fast machine.
+long_suites=(
+  agent-hook-session-test
+  agent-hook-watch-test
+  agent-hook-bash-credential-print-test
+  agent-hook-start-test
+  agent-hook-telemetry-test
+  agent-churn-bypass-test
+  agent-hook-fuzz-test
+  agent-hook-telemetry-store-test
+  agent-hook-edit-test
+  agent-hook-attention-test
+  agent-hook-bash-guards-test
+  agent-hook-time-limit-test
+  agent-hook-hm-delivery-test
+  agent-hook-failed-step-test
+  ci-halves-test
+  opencode-agentguard-test
+  git-fixture-isolation-test
+  wait-until-test
+  agent-hook-bash-protected-git-core-test
+  agent-hook-bash-hidden-lines-test
+  agent-hook-bash-nested-scripts-test
+  bootstrap-test
+  agent-hook-bash-protected-git-dirs-test
+  agent-bash-reexec-test
+  agent-hook-perf-regression-test
+  agent-hook-bash-bounds-test
+  agent-hook-perf-char-test
+  agent-hook-bash-safety-test
+  pi-agentguard-test
+  agent-ancestry-snapshot-test
+)
+ordered_suites=()
+for name in "${long_suites[@]}"; do
+  if [[ ! -f "$test_dir/suites/$name" ]]; then
+    printf 'agentguard-test: long_suites names a missing suite: %s\n' "$name" >&2
+    exit 1
+  fi
+  ordered_suites+=("$test_dir/suites/$name")
+done
+for suite in "${parallel_suites[@]}"; do
+  case " ${long_suites[*]} " in
+    *" ${suite##*/} "*) ;;
+    *) ordered_suites+=("$suite") ;;
+  esac
+done
+# Sorted, both lists must be the same: no suite left out, none run twice.
+if [[ "$(printf '%s\n' "${ordered_suites[@]}" | LC_ALL=C sort)" != "$(printf '%s\n' "${parallel_suites[@]}" | LC_ALL=C sort)" ]]; then
+  printf 'agentguard-test: the order changes which suites run\n' >&2
+  exit 1
+fi
+
+# A failing suite ends the run here, as without the function.
+run_timed() {
+  local started=$SECONDS
+  "$1"
+  printf '%4ds %s\n' "$((SECONDS - started))" "${1##*/}"
+}
+
+# Divide the ordered list, so that a suite always lands in exactly one half. The
+# first gets two of every five and the suites that run alone, which take about as
+# long as the difference.
+if ((half)); then
+  chosen=()
+  for index in "${!ordered_suites[@]}"; do
+    case $((index % 5)) in
+      1 | 3) owner=1 ;;
+      *) owner=2 ;;
+    esac
+    ((owner != half)) || chosen+=("${ordered_suites[index]}")
+  done
+  ordered_suites=("${chosen[@]}")
+  ((half == 1)) || exclusive_suites=()
+fi
+if ((list)); then
+  for suite in ${exclusive_suites[@]+"${exclusive_suites[@]}"} "${ordered_suites[@]}"; do
+    printf '%s\n' "${suite##*/}"
+  done
+  exit
+fi
 
 # Keep runtime entry points explicit so additions require a lint review.
 runtime_shell_files=(
@@ -176,84 +302,6 @@ if [[ "${AGENTGUARD_SKIP_SHELLCHECK:-0}" != 1 ]]; then
 fi
 
 "$root/support/sync-hook-bootstrap" --check
-
-parallel_suites=()
-exclusive_suites=()
-for suite in "$test_dir"/suites/*-test; do
-  case "${suite##*/}" in
-    agent-hook-helpers-test | agent-hook-performance-test | runner-test)
-      # Gross hook-latency budgets and signal-cleanup deadlines need a quiet
-      # host signal. Running them beside CPU-heavy policy suites would make the
-      # aggregate faster by weakening the measurements that protect production
-      # hook responsiveness and cleanup behavior.
-      exclusive_suites+=("$suite")
-      ;;
-    *) parallel_suites+=("$suite") ;;
-  esac
-done
-
-# Every suite that takes 20 seconds or more on macOS or Termux in CI starts
-# first, longest at the top: one that starts last runs on alone while the other
-# workers have nothing left to do. The order decides only how long a run takes.
-# Every suite runs whether it is named here or not, and the times printed at the
-# end of a run show when this needs a change. Take them from CI, where the order
-# is not that of a fast machine.
-long_suites=(
-  agent-hook-session-test
-  agent-hook-watch-test
-  agent-hook-bash-credential-print-test
-  agent-hook-start-test
-  agent-hook-telemetry-test
-  agent-churn-bypass-test
-  agent-hook-fuzz-test
-  agent-hook-telemetry-store-test
-  agent-hook-edit-test
-  agent-hook-attention-test
-  agent-hook-bash-guards-test
-  agent-hook-time-limit-test
-  agent-hook-hm-delivery-test
-  opencode-agentguard-test
-  git-fixture-isolation-test
-  wait-until-test
-  agent-hook-bash-protected-git-core-test
-  agent-hook-bash-hidden-lines-test
-  agent-hook-bash-nested-scripts-test
-  bootstrap-test
-  agent-hook-bash-protected-git-dirs-test
-  agent-bash-reexec-test
-  agent-hook-perf-regression-test
-  agent-hook-bash-bounds-test
-  agent-hook-perf-char-test
-  agent-hook-bash-safety-test
-  pi-agentguard-test
-  agent-ancestry-snapshot-test
-)
-ordered_suites=()
-for name in "${long_suites[@]}"; do
-  if [[ ! -f "$test_dir/suites/$name" ]]; then
-    printf 'agentguard-test: long_suites names a missing suite: %s\n' "$name" >&2
-    exit 1
-  fi
-  ordered_suites+=("$test_dir/suites/$name")
-done
-for suite in "${parallel_suites[@]}"; do
-  case " ${long_suites[*]} " in
-    *" ${suite##*/} "*) ;;
-    *) ordered_suites+=("$suite") ;;
-  esac
-done
-# Sorted, both lists must be the same: no suite left out, none run twice.
-if [[ "$(printf '%s\n' "${ordered_suites[@]}" | LC_ALL=C sort)" != "$(printf '%s\n' "${parallel_suites[@]}" | LC_ALL=C sort)" ]]; then
-  printf 'agentguard-test: the order changes which suites run\n' >&2
-  exit 1
-fi
-
-# A failing suite ends the run here, as without the function.
-run_timed() {
-  local started=$SECONDS
-  "$1"
-  printf '%4ds %s\n' "$((SECONDS - started))" "${1##*/}"
-}
 
 # Run timing and signal-deadline suites before the worker pool so their measured
 # signal is not biased by the CPU and writeback residue of peak parallel load.
