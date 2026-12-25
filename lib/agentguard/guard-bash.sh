@@ -238,6 +238,13 @@ _pre_bash_command_bytes() {
   _PRE_BASH_BYTES=${#AGENTGUARD_CMD_TRIMMED}
 }
 
+# Refuse a command that is too long to be read in time.
+_pre_bash_check_size() {
+  _pre_bash_command_bytes 2>/dev/null
+  [ "$_PRE_BASH_BYTES" -le "$_PRE_BASH_MAX_BYTES" ] ||
+    _pre_bash_block_unbounded "it is larger than $_PRE_BASH_MAX_BYTES bytes"
+}
+
 _pre_bash_check_deadline() {
   _agentguard_deadline_ok ||
     _pre_bash_block_unbounded "classification did not finish within ${_PRE_BASH_CLASSIFY_TIMEOUT}s"
@@ -339,8 +346,9 @@ _pre_bash_warn_long_sleep() {
 _pre_bash_may_print_credentials() {
   local text="$1" re
   local start='(^|[^[:alnum:]_.$-])' end=$'[[:blank:]]*($|[;|&<>()}"\'`\n])'
-  # A command this long carries data, and reading it would take too long.
-  [ "${#text}" -le 65536 ] || return 1
+  # Bytes for a long text: in UTF-8 the match below for `ps` takes a minute on a
+  # megabyte. A letter beyond ASCII then ends a word, so more texts pass here.
+  if [ "${#text}" -gt 65536 ]; then local LC_ALL=C; fi
   case "$text" in
     */environ* | *printenv* | *show-env* | *showenv* | *hosts.yml* | *.config/gh* | \
       *'auth token'* | *'auth status'*-*t*)
@@ -378,6 +386,7 @@ _pre_bash_may_print_credentials() {
 
 _HOOK_CREDENTIAL_PRINT_LOADED=''
 if _pre_bash_may_print_credentials "$AGENTGUARD_CMD_TRIMMED"; then
+  _pre_bash_check_size
   # The classifier finds a command behind its wrappers. Source it here and not
   # in a function, where its tables (`declare -A`) would be local.
   # shellcheck source=hook-command-classifier.sh
@@ -389,9 +398,7 @@ if _pre_bash_may_print_credentials "$AGENTGUARD_CMD_TRIMMED"; then
 fi
 
 if _pre_bash_needs_classifier "$AGENTGUARD_CMD_TRIMMED"; then
-  _pre_bash_command_bytes 2>/dev/null
-  [ "$_PRE_BASH_BYTES" -le "$_PRE_BASH_MAX_BYTES" ] ||
-    _pre_bash_block_unbounded "it is larger than $_PRE_BASH_MAX_BYTES bytes"
+  _pre_bash_check_size
   # Loading the classifier and splitting the command is its own audit
   # phase, apart from the guards that then read the split fragments.
   _hook_phase classify

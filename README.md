@@ -826,7 +826,8 @@ To add a new managed agent runtime:
   `env | grep '^PATH='`, `gh auth token | wc -c`. Output captured in `$(...)` or
   piped into a program the hook does not know is allowed too. This prevents
   accidents only: a program that reads the environment itself, or a shell on
-  another host, is not covered. The refusal names variables, never values. When
+  another host, is not covered. The refusal names variables, never values. A
+  command over 256 KiB whose text looks like one of these is refused unread. When
   a program that the check needs cannot start or is killed, the hook refuses the
   command and says so.
 
