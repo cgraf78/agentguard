@@ -66,6 +66,27 @@ class NativeRunnerTest(unittest.TestCase):
         pid, group, session = json.loads(result.stdout)
         self.assertEqual((group, session), (pid, pid))
 
+    def test_times_are_printed_on_request_and_longest_first(self) -> None:
+        quick = self.suite("quick-suite", "print('quick')\n")
+        slow = self.suite("slow-suite", "import time\ntime.sleep(0.5)\nprint('slow')\n")
+        silent = self.run_suites(quick, slow)
+        self.assertEqual((silent.stdout, silent.stderr), ("quick\nslow\n", ""))
+        self.env["AGENTGUARD_TEST_TIMES"] = "1"
+        failing = self.suite("failing-suite", "raise SystemExit(3)\n")
+        timed = self.run_suites(quick, slow, failing)
+        self.assertEqual((timed.returncode, timed.stderr), (3, ""))
+        output = timed.stdout.splitlines()
+        self.assertEqual(output[:2], ["quick", "slow"])
+        rows = [line.split() for line in output[2:]]
+        self.assertEqual(
+            sorted(name for _, name in rows), ["failing-suite", "quick-suite", "slow-suite"]
+        )
+        seconds = [float(value.rstrip("s")) for value, _ in rows]
+        self.assertEqual(seconds, sorted(seconds, reverse=True))
+        slow_seconds = seconds[[name for _, name in rows].index("slow-suite")]
+        self.assertGreaterEqual(slow_seconds, 0.5)
+        self.assertLess(slow_seconds, CASE_TIMEOUT)
+
     @unittest.skipUnless(sys.platform == "darwin", "stock macOS Python compatibility")
     def test_stock_system_python_runs_the_public_cli(self) -> None:
         stock = Path("/usr/bin/python3")

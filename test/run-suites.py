@@ -176,12 +176,16 @@ class Worker:
     process: subprocess.Popen[bytes] | None = None
     status: int | None = None
     observed: bool = False
+    started: float = 0.0
+    seconds: float = 0.0
 
     def exited(self) -> bool:
         """Observe completion without freeing a PID that cleanup still needs."""
         if self.process is None or self.observed:
             return True
         self.observed = wait_exited(self.process.pid)
+        if self.observed:
+            self.seconds = time.monotonic() - self.started
         return self.observed
 
     def send(self, signum: int) -> None:
@@ -250,6 +254,19 @@ class Runner:
                     raise
         return self.interrupted is not None
 
+    def times_log(self) -> Path:
+        """Write the seconds of every suite, longest first, to a file.
+
+        A run takes about as long as its slowest suites, and without this a
+        log shows one block of output at the end and not which ones they are.
+        The caller replays the file like the output of a suite, so a reader
+        that stalls cannot hold up a signal here either.
+        """
+        log = self.root / "times.log"
+        rows = sorted(self.workers, key=lambda worker: -worker.seconds)
+        log.write_text("".join(f"{row.seconds:6.1f}s {Path(row.suite).name}\n" for row in rows))
+        return log
+
     def launch(self, suite: str) -> Worker:
         """Use one child-side setsid; Bash monitor mode races on Darwin 27."""
         worker = Worker(suite, self.root / f"{len(self.workers)}.log")
@@ -265,6 +282,7 @@ class Runner:
             if self.interrupted is not None:
                 worker.status = 128 + self.interrupted
                 return worker
+            worker.started = time.monotonic()
             with worker.log.open("wb") as output:
                 try:
                     worker.process = subprocess.Popen(
@@ -394,6 +412,10 @@ class Runner:
                         return 128 + self.interrupted
                 if failed == 0 and worker.status:
                     failed = worker.status
+            if os.environ.get("AGENTGUARD_TEST_TIMES") == "1":
+                with self.times_log().open("rb") as output:
+                    if self.replay_log(output):
+                        return 128 + self.interrupted
         finally:
             self.replaying = False
             if nonblocking:
