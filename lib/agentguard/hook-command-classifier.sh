@@ -1437,30 +1437,18 @@ _split_command_fragments() {
 }
 
 # `${2//$3/$4}` for two single characters, in the variable named by $1. In a
-# UTF-8 locale Bash counts the text again for every match, which takes a minute
-# on Android for a text of 250 KB with 1200 lines. `read` splits it in one pass.
-# $3 must not be white space, which `read` would trim and join. Both must be
-# ASCII: the split works on bytes, because in a multibyte locale `read` can miss
-# a separator behind an incomplete character and \1 or \177.
+# UTF-8 locale Bash counts the rest of the text again for every match, which
+# takes a minute on Android for a text of 250 KB with 1200 lines. In a block it
+# counts only the block. Splitting the text with `read` is no way around that:
+# in a multibyte locale it can miss a separator behind an incomplete character,
+# and Android's Bash knows no other locale, whatever LC_ALL says.
 _replace_char() {
-  local -a _rc_parts=()
-  local IFS _rc_text
-  if [ "${#2}" -le 4096 ]; then
-    printf -v "$1" '%s' "${2//"$3"/"$4"}"
-    return 0
-  fi
-  local LC_ALL=C
-  # The here-string ends with a newline, which also keeps an empty last part. It
-  # is cut by its position, as in _fragment_token_words.
-  IFS="$3" read -r -d '' -a _rc_parts <<<"$2"
-  IFS="$4"
-  _rc_text="${_rc_parts[*]}"
-  if [ -n "$_rc_text" ]; then
-    printf -v "$1" '%s' "${_rc_text:0:${#_rc_text}-1}"
-  else
-    # No room for the here-string.
-    printf -v "$1" '%s' "${2//"$3"/"$4"}"
-  fi
+  local _rc_text="" _rc_block _rc_at _rc_length=${#2}
+  for ((_rc_at = 0; _rc_at < _rc_length; _rc_at += 8192)); do
+    _rc_block="${2:_rc_at:8192}"
+    _rc_text+="${_rc_block//"$3"/"$4"}"
+  done
+  printf -v "$1" '%s' "$_rc_text"
 }
 
 # Fragment $1 of _split_command_fragments as one line of plain text, in the

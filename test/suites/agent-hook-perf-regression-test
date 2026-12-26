@@ -772,32 +772,27 @@ _assert_eq "lines: an escaped quote does not close a quote on the next line" 'ec
 _assert_eq "lines: empty lines in a quote are kept" "echo 'a~~~b'|d|" \
   "$(_line_ends $'echo \'a\n\n\nb\'\nd')"
 
-# `_replace_char` against Bash's own replacement, on both sides of the length
-# from which it splits the text instead.
+# `_replace_char` against Bash's own replacement, with each part at every
+# position around the end of a block.
 _replace_wrong=$(LC_ALL=C.UTF-8 _scan_case '
   # Without this locale Bash falls back to C, which needs no care with bytes.
   accent=é
   [ "${#accent}" -eq 1 ] || printf "no UTF-8 locale " >&2
-  long=$(printf "%5000s" "")
-  for part in "a:b" ":a" "a:" "::a::b::" ":" "" "a" $'"'"'a:\n'"'"' $'"'"'\n:\n'"'"' $'"'"'a\1:\177b:\\c'"'"' "é:€:" "a *:?" \
-    $'"'"'a\xc3\1:b'"'"' $'"'"'a\xe2\x82\177:b'"'"' $'"'"'\xff:\xc3:'"'"'; do
-    for text in "$part" "$long$part" "$part$long$part"; do
-      for to in " " $'"'"'\n'"'"'; do
-        text=${text//:/$'"'"'\2'"'"'}
-        _replace_char got "$text" $'"'"'\2'"'"' "$to"
-        [ "$got" = "${text//$'"'"'\2'"'"'/"$to"}" ] || printf "%q " "$part"
+  long=$(printf "%8192s" "")
+  for part in "a:b" ":a" "a:" "::a::b::" ":" "" "a" $'"'"'a:\n'"'"' $'"'"'\n:\n'"'"' $'"'"'a\1:\177b:\\c'"'"' "é:€:" "a *:?&" \
+    $'"'"'a\xc3:b'"'"' $'"'"'a\xc3\1:b'"'"' $'"'"'a\xe2\x82\177:b'"'"' $'"'"'\xff:\xc3:'"'"'; do
+    part=${part//:/$'"'"'\2'"'"'}
+    for pad in 0 8183 8184 8185 8186 8187 8188 8189 8190 8191 8192; do
+      for text in "${long:0:pad}$part" "$part${long:0:pad}$part$long$part"; do
+        for to in " " $'"'"'\n'"'"'; do
+          _replace_char got "$text" $'"'"'\2'"'"' "$to"
+          [ "$got" = "${text//$'"'"'\2'"'"'/"$to"}" ] || printf "%s:%q " "$pad" "$part"
+        done
       done
     done
   done
 ')
 _assert_eq "replace: the same text as Bash's own replacement" "" "$_replace_wrong"
-# A full disk leaves no room for the here-string, and `read` gets nothing.
-_assert_eq "replace: a failed split falls back to Bash's own replacement" "same" "$(_scan_case '
-  read() { return 1; }
-  text=$(printf "%5000s" "")$'"'"'a\2b\2'"'"'
-  _replace_char got "$text" $'"'"'\2'"'"' " "
-  [ "$got" = "${text//$'"'"'\2'"'"'/ }" ] && printf same
-')"
 
 echo "=== perf-regression: long text is read in blocks ==="
 
