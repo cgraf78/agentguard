@@ -352,7 +352,11 @@ _after_pids=$(wc -l <"$_after_half/pids" | tr -d ' ')
 _assert_eq "stuck in its last words as well: it tried twice" 2 "$_after_pids"
 _after_left=''
 while read -r _limit_pid; do
-  ! kill -0 "$_limit_pid" 2>/dev/null || _after_left+=" $_limit_pid"
+  kill -0 "$_limit_pid" 2>/dev/null || continue
+  # In a container without an init process, one that has ended stays in the list,
+  # without a command line.
+  [ ! -r /proc/self/cmdline ] || [ -n "$(tr -d '\0' 2>/dev/null <"/proc/$_limit_pid/cmdline")" ] || continue
+  _after_left+=" $_limit_pid"
 done <"$_after_half/pids"
 _assert_eq "stuck in its last words as well: no program is left" "" "$_after_left"
 _after_run agent-hook-post-mcp claude ':' AGENTGUARD_POST_HOOK_TIMEOUT=60
