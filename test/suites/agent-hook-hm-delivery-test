@@ -33,6 +33,8 @@ cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-prompt-submit-work" <<'SCRIPT'
 if [ "${TEST_BLOCK_PROMPT:-0}" = 1 ]; then
   _hook_block "blocked by test"
 fi
+# TEST_STOP=1: the host's time limit ends the hook here. $$ is the hook.
+[ "${TEST_STOP:-0}" != 1 ] || kill -TERM $$
 # TEST_PREPEND=1 rewrites the context in front of Hive Memory's block, so
 # the tail after it cannot be measured.
 if [ "${TEST_PREPEND:-0}" = 1 ]; then
@@ -51,7 +53,10 @@ cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-session-start-work" <<'SCRIPT'
 if [ -n "${TEST_TAIL_BYTES:-}" ]; then
   _hook_context "status $(head -c "$TEST_TAIL_BYTES" /dev/zero | tr '\0' t)"
 fi
+# TEST_EXT_HM=1: the extension asks `hm` something of its own.
+[ "${TEST_EXT_HM:-0}" != 1 ] || _hook_hm_tool_complete
 [ "${TEST_FINISH_EARLY:-0}" != 1 ] || _hook_finish
+[ "${TEST_STOP:-0}" != 1 ] || kill -TERM $$
 SCRIPT
 
 # Stop notifications must never reach the real terminal.
@@ -65,6 +70,8 @@ chmod +x "$DELIVERY_STUB/term-notify-sound"
 cat >"$DELIVERY_STUB/hm" <<'SCRIPT'
 #!/usr/bin/env bash
 printf 'args=%s|session=%s\n' "$*" "${HIVE_MEMORY_SESSION_ID:-}" >>"$HM_LOG"
+# The host's time limit ends the hook while `hm` still works (_run_stopped).
+[ "${HM_STOP:-0}" != 1 ] || kill -TERM "$(cat "$TMPDIR/hook.pid")"
 if [ "${HM_FAIL:-0}" = 1 ]; then
   echo "store offline" >&2
   exit 1
@@ -379,6 +386,132 @@ _run_hook agent-hook-prompt-submit muse s-muse "$(_prompt_payload s-muse)" \
   HM_RESPONSE="$case_dir/response.json" TEST_BLOCK_PROMPT=1 >/dev/null
 _assert_file_missing "muse: a blocked turn-lifetime prompt needs no reset" \
   "$(_state_dir s-muse)/hm-context-dirty"
+
+# The host stops a hook with a signal when it takes too long, and drops what it
+# collected. `hm` counts that memory as delivered, so it has to come again.
+# Runs like _run_hook, but leaves the hook's pid for the `hm` stub.
+_run_stopped() {
+  local name="$1" agent="$2" payload="$3"
+  shift 3
+  # shellcheck disable=SC2016 # expanded by the inner shell.
+  _run_hook "$name" "$agent" "s-$agent" "$payload" HM_RESPONSE="$case_dir/response.json" "$@" \
+    sh -c 'echo $$ >"$TMPDIR/hook.pid"; exec "$0"'
+}
+for stop_agent in claude codex pi grok; do
+  for stop_where in TEST_STOP=1 HM_STOP=1; do
+    _delivery_case
+    _respond_with_context 500
+    stop_marker="$(_state_dir "s-$stop_agent")/hm-context-dirty"
+    out=$(_run_stopped agent-hook-prompt-submit "$stop_agent" "$(_prompt_payload "s-$stop_agent")" "$stop_where" 2>/dev/null)
+    _assert_eq "$stop_agent prompt, $stop_where: ends by the signal, without an answer" "143 " "$? $out"
+    _assert_file_exists "$stop_agent prompt, $stop_where: leaves a reset pending" "$stop_marker"
+    : >"$case_dir/hm.log"
+    _run_hook agent-hook-prompt-submit "$stop_agent" "s-$stop_agent" "$(_prompt_payload "s-$stop_agent")" \
+      HM_RESPONSE="$case_dir/response.json" >/dev/null
+    _assert_contains "$stop_agent prompt, $stop_where: the next prompt asks for all again" "--reset" "$(_log)"
+    _assert_file_missing "$stop_agent prompt, $stop_where: which settles it" "$stop_marker"
+  done
+
+  # Nothing was lost, so nothing may be sent twice.
+  _delivery_case
+  _run_hook agent-hook-prompt-submit "$stop_agent" "s-$stop_agent" "$(_prompt_payload "s-$stop_agent")" TEST_STOP=1 >/dev/null 2>&1
+  _assert_eq "$stop_agent prompt stopped, but \`hm\` had no memory: status" "143" "$?"
+  _assert_contains "$stop_agent prompt stopped, but \`hm\` had no memory: it was asked" "hook prompt-submit" "$(_log)"
+  _assert_file_missing "$stop_agent prompt stopped, but \`hm\` had no memory: no reset" \
+    "$(_state_dir "s-$stop_agent")/hm-context-dirty"
+
+  # Startup memory comes last, so a start can be stopped before it was requested.
+  for stop_where in TEST_STOP=1 HM_STOP=1; do
+    _delivery_case
+    _respond_with_context 500
+    _run_stopped agent-hook-session-start "$stop_agent" "$(_start_payload "s-$stop_agent" resume)" "$stop_where" >/dev/null 2>&1
+    _assert_eq "$stop_agent start, $stop_where: status" "143" "$?"
+    _assert_file_exists "$stop_agent start, $stop_where: leaves a reset pending" \
+      "$(_state_dir "s-$stop_agent")/hm-context-dirty"
+  done
+done
+
+# A start that owes no memory: this session has it.
+_delivery_case
+_respond_with_context 500
+_run_hook agent-hook-session-start claude s-claude "$(_start_payload s-claude startup)" HM_RESPONSE="$case_dir/response.json" >/dev/null
+_run_hook agent-hook-session-start claude s-claude "$(_start_payload s-claude startup)" TEST_STOP=1 >/dev/null 2>&1
+_assert_eq "second start stopped: status" "143" "$?"
+_assert_file_missing "second start stopped: nothing to send again" "$(dirty_marker)"
+
+# Muse shows a prompt's memory for one turn only, and `hm` never counts it.
+_delivery_case
+_respond_with_context 500
+for stop_where in TEST_STOP=1 HM_STOP=1; do
+  _run_stopped agent-hook-prompt-submit muse "$(_prompt_payload s-muse)" "$stop_where" >/dev/null 2>&1
+  _assert_eq "muse prompt, $stop_where: status" "143" "$?"
+  _assert_file_missing "muse prompt, $stop_where: needs no reset" "$(_state_dir s-muse)/hm-context-dirty"
+done
+
+# Untracked hooks have nothing to reset: tracking switched off, a runtime
+# without it, and a subagent, whose marker would land in its parent's session.
+for stop_where in TEST_STOP=1 HM_STOP=1; do
+  for stop_hook in agent-hook-prompt-submit agent-hook-session-start; do
+    stop_payload=$(_prompt_payload s-claude | jq -c '. + {source: "resume"}')
+    _delivery_case
+    _respond_with_context 500
+    _run_stopped "$stop_hook" claude "$stop_payload" "$stop_where" AGENTGUARD_HIVE_MEMORY_DELIVERY=0 >/dev/null 2>&1
+    _assert_eq "$stop_hook, $stop_where, tracking off: status" "143" "$?"
+    _assert_file_missing "$stop_hook, $stop_where, tracking off: no reset" "$(dirty_marker)"
+    _delivery_case
+    _respond_with_context 500
+    _run_stopped "$stop_hook" claude "$(jq -c '. + {agent_id: "sub"}' <<<"$stop_payload")" "$stop_where" >/dev/null 2>&1
+    _assert_eq "$stop_hook, $stop_where, subagent: status" "143" "$?"
+    _assert_file_missing "$stop_hook, $stop_where, subagent: no reset for its parent" "$(dirty_marker)"
+    _delivery_case
+    _respond_with_context 500
+    _run_stopped "$stop_hook" opencode "$(jq -c '.session_id = "s-opencode"' <<<"$stop_payload")" "$stop_where" >/dev/null 2>&1
+    _assert_eq "$stop_hook, $stop_where, opencode: status" "143" "$?"
+    _assert_file_missing "$stop_hook, $stop_where, opencode: no reset" "$(_state_dir s-opencode)/hm-context-dirty"
+  done
+done
+_delivery_case
+_run_hook agent-hook-session-start claude s-claude "$(_start_payload s-claude resume)" HIVE_MEMORY_HOOK_ACTIVE=1 TEST_STOP=1 >/dev/null 2>&1
+_assert_eq "memory backend's start stopped: status" "143" "$?"
+_assert_file_missing "memory backend's start stopped: no reset for the session" "$(dirty_marker)"
+
+# Before the payload is read: the status of the repository can be slow.
+# shellcheck disable=SC2016 # expanded by the stub.
+printf '#!/bin/sh\n[ "${SL_STOP:-0}" != 1 ] || kill -TERM "$(cat "$TMPDIR/hook.pid")"\nexit 1\n' >"$DELIVERY_STUB/sl"
+chmod +x "$DELIVERY_STUB/sl"
+_delivery_case
+_respond_with_context 500
+_run_stopped agent-hook-session-start claude "$(_start_payload s-claude resume)" SL_STOP=1 >/dev/null 2>&1
+_assert_eq "start stopped before it read its payload: status" "143" "$?"
+_assert_eq "start stopped before it read its payload: \`hm\` was not asked" "" "$(_log)"
+_assert_file_exists "start stopped before it read its payload: leaves a reset pending" "$(dirty_marker)"
+rm -f "$DELIVERY_STUB/sl"
+
+# While it looks for the session in the payload that it has read: the first `jq`
+# after the start. The hook runs from a folder without a repository.
+stop_jq=$(command -v jq)
+# shellcheck disable=SC2016 # expanded by the stub.
+printf '#!/bin/sh\nif [ "${JQ_STOP:-0}" = 1 ] && [ ! -e "$TMPDIR/jq.stopped" ]; then\n  : >"$TMPDIR/jq.stopped"\n  kill -TERM "$(cat "$TMPDIR/hook.pid")"\nfi\nexec "%s" "$@"\n' \
+  "$stop_jq" >"$DELIVERY_STUB/jq"
+chmod +x "$DELIVERY_STUB/jq"
+for stop_agent in claude codex pi grok; do
+  _delivery_case
+  _respond_with_context 500
+  _run_stopped agent-hook-session-start "$stop_agent" "$(_start_payload "s-$stop_agent" resume)" JQ_STOP=1 >/dev/null 2>&1
+  _assert_eq "$stop_agent start stopped in its first \`jq\`: status" "143" "$?"
+  _assert_file_exists "$stop_agent start stopped in its first \`jq\`: leaves a reset pending" \
+    "$(_state_dir "s-$stop_agent")/hm-context-dirty"
+done
+rm -f "$DELIVERY_STUB/jq"
+
+# An extension's own question to `hm` does not stand for the startup memory.
+_delivery_case
+_respond_with_context 500
+out=$(_run_hook agent-hook-session-start claude s-claude "$(_start_payload s-claude startup)" \
+  HM_RESPONSE="$case_dir/response.json" TEST_EXT_HM=1)
+_assert_contains "start whose extension asks \`hm\`: it does" "hook tool-complete" "$(_log)"
+_assert_contains "start whose extension asks \`hm\`: startup memory is requested" "hook session-start" "$(_log)"
+_assert_contains "start whose extension asks \`hm\`: and delivered" "Hive Memory Context" "$(_ctx "$out")"
 
 _delivery_case
 _respond_with_context 500

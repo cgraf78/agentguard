@@ -48,6 +48,9 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 }
 # END GENERATED LAUNCHER BOOTSTRAP
 
+# shellcheck disable=SC2034 # Both read by the exit trap in hook-helpers.sh.
+_HOOK_UNFINISHED=1 _HOOK_HM_START_OWED=1
+
 # Print the first lines of a VCS status, or say that it took too long. The host
 # stops this hook after about 10 seconds and drops everything it collected,
 # startup memory included, so a slow status may only use a part. Its output goes
