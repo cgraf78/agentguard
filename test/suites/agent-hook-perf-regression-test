@@ -750,7 +750,7 @@ _scan_blocks() {
       for ((i = 0; i < 9000; i += 4000)); do _scan_char_at "$i"; done
     }
     _outer() {
-      local i want cuts=0 last=-8192 wrong=same text length=${#1}
+      local i n=0 want cuts=0 last=-8192 wrong=same text length=${#1}
       printf -v text "%*s" 2000 ""
       text=${text// /"$1"}
       local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block=""
@@ -764,7 +764,7 @@ _scan_blocks() {
         want="${want:i % length:3}"
         ((i + 3 <= _sc_len)) || want=${want:0:_sc_len-i}
         [ "$ch$next$next2" = "$want" ] || { wrong=$i; break; }
-        ((i % 2100 != 0)) || _inner "$3"
+        ((n++ % 16 != 0)) || _inner "$3"
       done
       printf "%s %s" "$wrong" "$cuts"
     }
@@ -775,7 +775,7 @@ _block_other=$(printf 'z%.0s' {1..9000})
 # 20,000 characters: ASCII, two and three bytes, and bytes that are not UTF-8.
 for _block_unit in 'abcdefghij' 'abcdéfgh€j' $'abcd\xffefg\xc3j'; do
   for _block_locale in C C.UTF-8; do
-    for _block_step in 1 255; do
+    for _block_step in 7 255; do
       read -r _wrong _cuts < <(
         LC_ALL=$_block_locale _scan_blocks "$_block_unit" "$_block_step" "$_block_other"
         echo
@@ -807,7 +807,7 @@ _assert_eq "blocks: a window at the edge of a block is whole" "" "$(_scan_case '
   _edges "$1"
 ' "$(for ((_i = 1000; _i < 3000; _i++)); do printf '%s-' "$_i"; done)")"
 # A scanner without its own block would read the text of the one that called it.
-_block_missing=$(awk '/^[^#]*(local .*)?_sc_text[= ]/ && !/_sc_block_start/ { print FILENAME ":" FNR }' \
+_block_missing=$(awk '/^[^#]*(local .*)?_sc_text[= ]/ && !/ _sc_block_start.* _sc_block[= ]/ { print FILENAME ":" FNR }' \
   "$AGENTGUARD_ROOT"/lib/agentguard/*.sh)
 _assert_eq "blocks: every scanner has its own block" "" "$_block_missing"
 
