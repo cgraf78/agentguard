@@ -1153,7 +1153,7 @@ _hook_command_lines() {
     [ -n "$text" ] && printf '%s\0' "$text"
     return 0
   fi
-  local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs
+  local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs _pending_rest
   _pending_reset
 
   while IFS= read -r line || [ -n "$line" ]; do
@@ -1199,29 +1199,33 @@ _pending_command_complete() {
 }
 
 # Incremental form for the line loops, which keep the pending command in
-# `pending` and `_pending_bs` (see _pending_append) and reset `_LC_*` whenever
-# `pending` starts over.
+# `pending`, `_pending_bs`, and `_pending_rest` (see _pending_append) and reset
+# `_LC_*` whenever `pending` starts over. Only the part that is not scanned yet
+# is looked at: a look at all of `pending` for each line, even at its length,
+# took minutes on Android for a quoted text of 1200 lines.
 _pending_command_complete_incremental() {
   local commit_end
-  local s_quote s_outer s_escaped s_backtick s_paren s_arith s_pdepth s_adepth s_pos
+  local s_quote s_outer s_escaped s_backtick s_paren s_arith s_pdepth s_adepth
   [ "$_pending_bs" -eq 0 ] || return 1
-  commit_end=$((${#pending} - 2))
-  _lc_scan "$pending" "$commit_end"
+  commit_end=$((${#_pending_rest} - 2))
+  _lc_scan "$_pending_rest" "$commit_end"
+  _pending_rest="${_pending_rest:_LC_POS}"
+  _LC_POS=0
   # Only a quote, a backtick, or `)` closes what is open, and nearly every line
   # of a long quoted text ends in two other characters.
-  if _lc_open && [[ "${pending:commit_end}" != *[\'\"\`\)]* ]]; then
+  if _lc_open && [[ "$_pending_rest" != *[\'\"\`\)]* ]]; then
     return 1
   fi
   # The last two characters are scanned on a copy: their lookahead runs off
   # the end of the text, which the next appended line may change.
   s_quote="$_LC_QUOTE" s_outer="$_LC_OUTER" s_escaped="$_LC_ESCAPED"
   s_backtick="$_LC_BACKTICK" s_paren="$_LC_PAREN" s_arith="$_LC_ARITH"
-  s_pdepth="$_LC_PDEPTH" s_adepth="$_LC_ADEPTH" s_pos="$_LC_POS"
-  _lc_scan "$pending" "${#pending}"
+  s_pdepth="$_LC_PDEPTH" s_adepth="$_LC_ADEPTH"
+  _lc_scan "$_pending_rest" "${#_pending_rest}"
   if _lc_open; then
     _LC_QUOTE="$s_quote" _LC_OUTER="$s_outer" _LC_ESCAPED="$s_escaped"
     _LC_BACKTICK="$s_backtick" _LC_PAREN="$s_paren" _LC_ARITH="$s_arith"
-    _LC_PDEPTH="$s_pdepth" _LC_ADEPTH="$s_adepth" _LC_POS="$s_pos"
+    _LC_PDEPTH="$s_pdepth" _LC_ADEPTH="$s_adepth" _LC_POS=0
     return 1
   fi
   return 0
@@ -1232,7 +1236,8 @@ _pending_command_complete_incremental() {
 # `printf -v`) was quadratic in the command length. A trailing backslash is a
 # line continuation: it is held back in `_pending_bs` instead of being
 # appended and stripped later, which would also copy the whole command.
-# _pending_text reproduces it when the command ends at EOF.
+# _pending_text reproduces it when the command ends at EOF. `_pending_rest` is
+# the end of `pending` that no scan has passed yet.
 _pending_append() {
   local line="$1" continued="$_pending_bs"
   _pending_bs=0
@@ -1241,16 +1246,17 @@ _pending_append() {
     _pending_bs=1
   fi
   if [ "$continued" -eq 1 ]; then
-    pending+=" $line"
-  elif [ -n "$pending" ]; then
-    pending+=$'\n'"$line"
-  else
-    pending="$line"
+    line=" $line"
+  elif [[ -n $pending ]]; then
+    line=$'\n'"$line"
   fi
+  pending+="$line"
+  _pending_rest+="$line"
 }
 
 _pending_reset() {
   pending=""
+  _pending_rest=""
   _pending_bs=0
   _lc_reset
 }
@@ -1430,11 +1436,38 @@ _split_command_fragments() {
   [ -z "$fragment" ] || printf '%s\n' "$fragment"
 }
 
+# `${2//$3/$4}` for two single characters, in the variable named by $1. In a
+# UTF-8 locale Bash counts the text again for every match, which takes a minute
+# on Android for a text of 250 KB with 1200 lines. `read` splits it in one pass.
+# $3 must not be white space, which `read` would trim and join. Both must be
+# ASCII: the split works on bytes, because in a multibyte locale `read` can miss
+# a separator behind an incomplete character and \1 or \177.
+_replace_char() {
+  local -a _rc_parts=()
+  local IFS _rc_text
+  if [ "${#2}" -le 4096 ]; then
+    printf -v "$1" '%s' "${2//"$3"/"$4"}"
+    return 0
+  fi
+  local LC_ALL=C
+  # The here-string ends with a newline, which also keeps an empty last part. It
+  # is cut by its position, as in _fragment_token_words.
+  IFS="$3" read -r -d '' -a _rc_parts <<<"$2"
+  IFS="$4"
+  _rc_text="${_rc_parts[*]}"
+  if [ -n "$_rc_text" ]; then
+    printf -v "$1" '%s' "${_rc_text:0:${#_rc_text}-1}"
+  else
+    # No room for the here-string.
+    printf -v "$1" '%s' "${2//"$3"/"$4"}"
+  fi
+}
+
 # Fragment $1 of _split_command_fragments as one line of plain text, in the
 # variable named by $2.
 _fragment_line() {
   case "$1" in
-    *$'\2'*) printf -v "$2" '%s' "${1//$'\2'/ }" ;;
+    *$'\2'*) _replace_char "$2" "$1" $'\2' ' ' ;;
     *) printf -v "$2" '%s' "$1" ;;
   esac
 }
@@ -1443,7 +1476,7 @@ _fragment_line() {
 # named by $2.
 _payload_lines() {
   case "$1" in
-    *$'\2'*) printf -v "$2" '%s' "${1//$'\2'/$'\n'}" ;;
+    *$'\2'*) _replace_char "$2" "$1" $'\2' $'\n' ;;
     *) printf -v "$2" '%s' "$1" ;;
   esac
 }
@@ -1866,7 +1899,7 @@ _active_heredoc_payloads() {
   [[ "$text" == *"<<"* ]] || return 0
   _hook_code_text "$text"
   text="$_HOOK_CODE_TEXT"
-  local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs
+  local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs _pending_rest
   _pending_reset
 
   while IFS= read -r line || [ -n "$line" ]; do
@@ -5970,7 +6003,7 @@ _scan_protected_bare_git_text() {
     [ -n "$text" ] && _block_protected_bare_git_line "$text" "$depth"
     return 0
   fi
-  local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs
+  local _LC_QUOTE _LC_OUTER _LC_ESCAPED _LC_BACKTICK _LC_PAREN _LC_ARITH _LC_PDEPTH _LC_ADEPTH _LC_POS _pending_bs _pending_rest
   _pending_reset
 
   while IFS= read -r line || [ -n "$line" ]; do

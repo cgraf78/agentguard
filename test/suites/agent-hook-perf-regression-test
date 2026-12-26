@@ -737,6 +737,68 @@ _assert_eq "skip: a substitution opened at a line end is counted" 'echo $(a~b $(
 _assert_eq "skip: a quote opened at a line end hides the next close" "echo \$(a~b '~c)~d')|e|" \
   "$(_line_ends $'echo $(a\nb \'\nc)\nd\')\ne')"
 
+echo "=== perf-regression: each line of a long command is scanned once ==="
+
+# Every line of an open quote used to pass the whole command so far to the
+# scanner. Count the characters that it gets, for 400 lines of 40.
+_line_scan_text=$(for ((_i = 1000; _i < 1400; _i++)); do printf 'line %s of a text that a quote holds.\n' "$_i"; done)
+for _open in 'echo "' "echo '" 'echo $(' "echo \"\$(cat <<'EOF'"$'\n'; do
+  _line_scan_size=$(_scan_case '
+    eval "_real_$(declare -f _lc_scan)"
+    size=0
+    _lc_scan() { size=$((size + ${#1})); _real__lc_scan "$@"; }
+    _hook_command_lines "$1" >/dev/null
+    printf "%s" "$size"
+  ' "$_open$_line_scan_text")
+  if [ "$_line_scan_size" -gt 0 ] && [ "$_line_scan_size" -le $((2 * ${#_line_scan_text})) ]; then
+    _pass "lines: 400 lines after [${_open%%$'\n'*}] are scanned once"
+  else
+    _fail "lines: ${#_line_scan_text} characters after [${_open%%$'\n'*}] took $_line_scan_size"
+  fi
+done
+
+# A jump over `$((` can pass the place where a scan of all but the last two
+# characters stops, so what is left of the line is then shorter than that.
+_assert_eq "lines: arithmetic opened at a line end is counted" 'echo $((~1))|d|' \
+  "$(_line_ends $'echo $((\n1))\nd')"
+_assert_eq "lines: arithmetic opened inside a quote is counted" 'echo "$((~1))"|d|' \
+  "$(_line_ends $'echo "$((\n1))"\nd')"
+_assert_eq "lines: a continued line is scanned with the next one" 'echo "a b"|d|' \
+  "$(_line_ends $'echo "a\\\nb"\nd')"
+_assert_eq "lines: each of several commands starts with nothing left over" 'echo "a"|b|echo "c~d"|e|' \
+  "$(_line_ends $'echo "a"\nb\necho "c\nd"\ne')"
+_assert_eq "lines: an escaped quote does not close a quote on the next line" 'echo "a\"b~c"|d|e|' \
+  "$(_line_ends $'echo "a\\"b\nc"\nd\ne')"
+_assert_eq "lines: empty lines in a quote are kept" "echo 'a~~~b'|d|" \
+  "$(_line_ends $'echo \'a\n\n\nb\'\nd')"
+
+# `_replace_char` against Bash's own replacement, on both sides of the length
+# from which it splits the text instead.
+_replace_wrong=$(LC_ALL=C.UTF-8 _scan_case '
+  # Without this locale Bash falls back to C, which needs no care with bytes.
+  accent=é
+  [ "${#accent}" -eq 1 ] || printf "no UTF-8 locale " >&2
+  long=$(printf "%5000s" "")
+  for part in "a:b" ":a" "a:" "::a::b::" ":" "" "a" $'"'"'a:\n'"'"' $'"'"'\n:\n'"'"' $'"'"'a\1:\177b:\\c'"'"' "é:€:" "a *:?" \
+    $'"'"'a\xc3\1:b'"'"' $'"'"'a\xe2\x82\177:b'"'"' $'"'"'\xff:\xc3:'"'"'; do
+    for text in "$part" "$long$part" "$part$long$part"; do
+      for to in " " $'"'"'\n'"'"'; do
+        text=${text//:/$'"'"'\2'"'"'}
+        _replace_char got "$text" $'"'"'\2'"'"' "$to"
+        [ "$got" = "${text//$'"'"'\2'"'"'/"$to"}" ] || printf "%q " "$part"
+      done
+    done
+  done
+')
+_assert_eq "replace: the same text as Bash's own replacement" "" "$_replace_wrong"
+# A full disk leaves no room for the here-string, and `read` gets nothing.
+_assert_eq "replace: a failed split falls back to Bash's own replacement" "same" "$(_scan_case '
+  read() { return 1; }
+  text=$(printf "%5000s" "")$'"'"'a\2b\2'"'"'
+  _replace_char got "$text" $'"'"'\2'"'"' " "
+  [ "$got" = "${text//$'"'"'\2'"'"'/ }" ] && printf same
+')"
+
 echo "=== perf-regression: long text is read in blocks ==="
 
 # Read 2000 times the text $1 with `_scan_char_at`, stepping by $2, with a second
