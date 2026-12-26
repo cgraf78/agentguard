@@ -2429,21 +2429,26 @@ _fragment_prime_token_cache() {
 # token holding a quoted newline therefore spans two elements, and that
 # behavior is kept. A here-string adds the final newline the stream already
 # had, and an empty stream must yield no elements rather than one empty one.
+# Cut the last character by its position: `${text%x}` takes a second on Android
+# for a text of 200 KiB, and guards call this dozens of times.
 _fragment_token_words() {
-  local _ftw_lines
+  local _ftw_lines _ftw_length
   _fragment_prime_token_cache "$1"
-  _ftw_lines="${_FRAGMENT_TOKENS_CACHE_LINES%x}"
-  case "$_ftw_lines" in
-    *$'\n') mapfile -t "$2" <<<"${_ftw_lines%$'\n'}" ;;
-    *$'\n'*) mapfile -t "$2" <<<"${_ftw_lines%$'\n'*}" ;;
-    *) mapfile -t "$2" </dev/null ;;
-  esac
+  _ftw_length=$((${#_FRAGMENT_TOKENS_CACHE_LINES} - 1))
+  _ftw_lines="${_FRAGMENT_TOKENS_CACHE_LINES:0:_ftw_length}"
+  if ((_ftw_length > 0)) && [ "${_ftw_lines:_ftw_length-1}" = $'\n' ]; then
+    mapfile -t "$2" <<<"${_ftw_lines:0:_ftw_length-1}"
+  elif [[ "$_ftw_lines" == *$'\n'* ]]; then
+    mapfile -t "$2" <<<"${_ftw_lines%$'\n'*}"
+  else
+    mapfile -t "$2" </dev/null
+  fi
 }
 
 _fragment_tokens() {
   local tokens
   if [ -n "$_FRAGMENT_TOKENS_CACHE_SET" ] && [ "$_FRAGMENT_TOKENS_CACHE_FRAG" = "$1" ]; then
-    printf '%s' "${_FRAGMENT_TOKENS_CACHE_LINES%x}"
+    printf '%s' "${_FRAGMENT_TOKENS_CACHE_LINES:0:${#_FRAGMENT_TOKENS_CACHE_LINES}-1}"
     return 0
   fi
   _fragment_tokens_scan "$1" tokens
