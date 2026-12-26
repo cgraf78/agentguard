@@ -183,11 +183,12 @@ _assert_eq "harmless variable before a long assignment: allowed" "0" "$HOOK_EXIT
 _bounds_assert_within "harmless variable before a long assignment" 25
 # Every line of a quoted text once cost a look at the whole command so far:
 # 240 KiB took 25 seconds on a fast machine, and a commit message of that length
-# was refused.
-{ printf "printenv PATH; python3 -c '" && yes "$(_bounds_filler 190)=é234" | head -n 600 && printf "'\n"; } >"$_bounds_command"
+# was refused. This length took more than 50 seconds on Android and takes about
+# 5; twice the length came close to the limit there.
+{ printf "printenv PATH; python3 -c '" && yes "$(_bounds_filler 190)=é234" | head -n 300 && printf "'\n"; } >"$_bounds_command"
 _bounds_run 60
-_assert_eq "harmless variable before 115 KiB of quoted lines: allowed" "0" "$HOOK_EXIT"
-_bounds_assert_within "harmless variable before 115 KiB of quoted lines" 25
+_assert_eq "harmless variable before 58 KiB of quoted lines: allowed" "0" "$HOOK_EXIT"
+_bounds_assert_within "harmless variable before 58 KiB of quoted lines" 25
 { printf 'echo ps ' && head -c 1200000 /dev/zero | tr '\0' ' ' && printf '.'; } >"$_bounds_command"
 _bounds_run 60 LC_ALL=C.UTF-8
 _assert_eq "ps before a long run of blanks: allowed" "0" "$HOOK_EXIT"
