@@ -176,8 +176,9 @@ _credential_stage_command() {
 # Remember the assignment $1 (`NAME=value`), so that a path which starts with
 # the variable can be read. Newest first; past the limit the older value stays.
 _credential_assign() {
-  local name="${1%%=*}" value="${1#*=}"
+  local name value
   [ "${#1}" -le "$_CREDENTIAL_ARGUMENT_MAX" ] && [ "${#_CREDENTIAL_VARS}" -le 4096 ] || return 0
+  name="${1%%=*}" value="${1#*=}"
   case "$value$_CREDENTIAL_VARS" in
     [~/\$]* | *$'\n'"$name="*) ;;
     *) return 0 ;;
@@ -309,11 +310,17 @@ _credential_all_names() {
 # `env` option or a new plain value: `*` for everything, else names, each on
 # its own line. Also remembers the values they assign.
 _credential_drop_env() {
-  local i word seen=0
+  local i word name seen=0
   for ((i = 0; i < $1; i++)); do
     word="${_STAGE_WORDS[i]}"
     if [[ "$word" == [A-Za-z_]*=* ]]; then
-      [ "${_STAGE_OPAQUE[i]}" = 1 ] || _credential_drop "${word%%=*}"
+      if [ "${_STAGE_OPAQUE[i]}" != 1 ]; then
+        # From the start of the word, if the name ends there: see
+        # _fragment_token_words.
+        name="${word:0:256}"
+        [[ "$name" == *=* ]] || name="$word"
+        _credential_drop "${name%%=*}"
+      fi
       _credential_assign "$word"
       continue
     fi

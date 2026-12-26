@@ -31,7 +31,7 @@ _mask_substitutions() {
   local quote="" inner="" escaped=0 depth=0 tick=0 brace=0 _ms_out="" prev=" "
   # shellcheck disable=SC2034 # next2 scopes the scanner helper's output.
   local ch next next2 i
-  local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_len _sc_run
+  local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
