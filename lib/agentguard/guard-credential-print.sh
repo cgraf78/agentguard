@@ -129,7 +129,9 @@ _credential_stage_load() {
     [[ "$plain" != *$'\034'* ]] || plain="${plain//$'\034'/\$}"
     script="$plain"
     if [[ "$item" == *$'\2'* ]]; then
-      script="${plain//$'\2'/$'\n'}" plain="${plain//$'\2'/ }" item="${item//$'\2'/ }"
+      _replace_char script "$plain" $'\2' $'\n'
+      _replace_char plain "$plain" $'\2' ' '
+      _replace_char item "$item" $'\2' ' '
     fi
     case "$item" in w* | v*) _STAGE_SCRIPT+=("$script") ;; esac
     case "$item" in
