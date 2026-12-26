@@ -737,6 +737,80 @@ _assert_eq "skip: a substitution opened at a line end is counted" 'echo $(a~b $(
 _assert_eq "skip: a quote opened at a line end hides the next close" "echo \$(a~b '~c)~d')|e|" \
   "$(_line_ends $'echo $(a\nb \'\nc)\nd\')\ne')"
 
+echo "=== perf-regression: long text is read in blocks ==="
+
+# Read 2000 times the text $1 with `_scan_char_at`, stepping by $2, with a second
+# scanner on the text $3 in between. Prints the first wrong index or "same", and
+# how often a block was cut from the whole text.
+_scan_blocks() {
+  _scan_case '
+    _inner() {
+      local i _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block=""
+      local ch next next2
+      for ((i = 0; i < 9000; i += 4000)); do _scan_char_at "$i"; done
+    }
+    _outer() {
+      local i want cuts=0 last=-8192 wrong=same text length=${#1}
+      printf -v text "%*s" 2000 ""
+      text=${text// /"$1"}
+      local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block=""
+      local ch next next2 _sc_len
+      _sc_len=${#_sc_text}
+      for ((i = 0; i < _sc_len; i += $2)); do
+        _scan_char_at "$i"
+        [ "$_sc_block_start" = "$last" ] || { cuts=$((cuts + 1)); last=$_sc_block_start; }
+        # The text repeats, so this needs no slow look at all of it.
+        want="$1$1"
+        want="${want:i % length:3}"
+        ((i + 3 <= _sc_len)) || want=${want:0:_sc_len-i}
+        [ "$ch$next$next2" = "$want" ] || { wrong=$i; break; }
+        ((i % 2100 != 0)) || _inner "$3"
+      done
+      printf "%s %s" "$wrong" "$cuts"
+    }
+    _outer "$1" "$2" "$3"
+  ' "$1" "$2" "$3"
+}
+_block_other=$(printf 'z%.0s' {1..9000})
+# 20,000 characters: ASCII, two and three bytes, and bytes that are not UTF-8.
+for _block_unit in 'abcdefghij' 'abcdéfgh€j' $'abcd\xffefg\xc3j'; do
+  for _block_locale in C C.UTF-8; do
+    for _block_step in 1 255; do
+      read -r _wrong _cuts < <(
+        LC_ALL=$_block_locale _scan_blocks "$_block_unit" "$_block_step" "$_block_other"
+        echo
+      )
+      _assert_eq "blocks: $(printf %q "$_block_unit") in $_block_locale, step $_block_step: same characters" \
+        same "$_wrong"
+      # Up to 26,000 characters (bytes in the C locale), 7936 new ones in a block.
+      if [ "$_cuts" -ge 3 ] && [ "$_cuts" -le 4 ]; then
+        _pass "blocks: $(printf %q "$_block_unit") in $_block_locale, step $_block_step: few cuts"
+      else
+        _fail "blocks: $(printf %q "$_block_unit") in $_block_locale, step $_block_step: $_cuts cuts"
+      fi
+    done
+  done
+done
+# Scanners skip ahead by any distance, so a window can start at every position
+# near the end of a block. Its last characters must still be there.
+_assert_eq "blocks: a window at the edge of a block is whole" "" "$(_scan_case '
+  _edges() {
+    local start i _sc_text="$1" ch next next2 _sc_start _sc_chunk _sc_block_start _sc_block
+    for ((start = 7930; start < 8200; start++)); do
+      _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block=""
+      for i in 0 "$start" $((start + 253)); do
+        _scan_char_at "$i"
+        [ "$ch$next$next2" = "${1:i:3}" ] || printf "%s " "$start:$i"
+      done
+    done
+  }
+  _edges "$1"
+' "$(for ((_i = 1000; _i < 3000; _i++)); do printf '%s-' "$_i"; done)")"
+# A scanner without its own block would read the text of the one that called it.
+_block_missing=$(awk '/^[^#]*(local .*)?_sc_text[= ]/ && !/_sc_block_start/ { print FILENAME ":" FNR }' \
+  "$AGENTGUARD_ROOT"/lib/agentguard/*.sh)
+_assert_eq "blocks: every scanner has its own block" "" "$_block_missing"
+
 echo "=== perf-regression: generator prefilters never hide a payload ==="
 
 # Callers skip a payload generator's process substitution when a cheap text

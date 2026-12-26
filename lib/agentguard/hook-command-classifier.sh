@@ -147,9 +147,13 @@ _word_after_first() {
 # copies the whole string, and in multibyte locales recounts it, on every
 # call, so a per-character loop over it is quadratic: a 16 KiB command took
 # tens of seconds, long enough to outlive host hook timeouts. Scanners copy the
-# text into `_sc_text` once (with `_sc_start=-256 _sc_chunk=` locals) and call
-# this per index; it refills a 256-character window and sets `ch`, `next`, and
-# `next2` in the caller's scope.
+# text into `_sc_text` once, with the locals
+# `_sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block=""`, and call this
+# per index; it refills a 256-character window and sets `ch`, `next`, and `next2`
+# in the caller's scope. The window is cut from a block of 8192 characters,
+# because a cut from the whole text costs as much as the text is long, and every
+# scanner made 800 of them for 200 KiB. A scanner that forgets the block's locals
+# would read the text of the scanner that called it.
 _scan_char_at() {
   local k
   if (($1 + 2 >= _sc_start + 256)); then
@@ -161,7 +165,11 @@ _scan_char_at() {
       return 0
     fi
     _sc_start=$1
-    _sc_chunk="${_sc_text:$1:256}"
+    if (($1 + 256 > _sc_block_start + 8192)); then
+      _sc_block_start=$1
+      _sc_block="${_sc_text:$1:8192}"
+    fi
+    _sc_chunk="${_sc_block:$1-_sc_block_start:256}"
   fi
   k=$(($1 - _sc_start))
   ch="${_sc_chunk:k:1}"
@@ -299,7 +307,7 @@ _heredoc_specs() {
   local i
   local _HD_DELIM _HD_STRIP _HD_ACTIVE _HD_END
 
-  local _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -452,7 +460,7 @@ _hook_code_text() {
   local -a hd_delims=() hd_strips=() hd_actives=() hd_frames=() hd_nested=()
   local in_body=0
   local _HD_DELIM _HD_STRIP _HD_ACTIVE _HD_END
-  local _sc_text _sc_start _sc_chunk _sc_len _sc_run
+  local _sc_text _sc_start _sc_chunk _sc_block_start _sc_block _sc_len _sc_run
 
   while [ "$unclear" -eq 0 ] && { IFS= read -r line || [ -n "$line" ]; }; do
     _agentguard_deadline_ok || break
@@ -502,7 +510,7 @@ _hook_code_text() {
 
     kept=""
     keep=0
-    _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_len=${#line}
+    _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len=${#line}
     for ((i = 0; i < _sc_len && unclear == 0; i++)); do
       _scan_char_at "$i"
       if [ "$escaped" -eq 1 ]; then
@@ -902,7 +910,7 @@ _lc_scan() {
   local in_backtick="$_LC_BACKTICK" in_paren="$_LC_PAREN" in_arith="$_LC_ARITH"
   local paren_depth="$_LC_PDEPTH" arith_depth="$_LC_ADEPTH"
 
-  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_run
+  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_run
   for ((i = _LC_POS; i < end; i++)); do
     _scan_char_at "$i"
 
@@ -1352,7 +1360,7 @@ _split_command_fragments() {
   # The command's own \002 is no mark.
   [[ "$line" != *$'\2'* ]] || line="${line//$'\2'/$'\1'}"
 
-  local _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$line" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -1456,7 +1464,7 @@ _unquoted_char_index() {
   local text="$1" needle="$2" quote="" ch next escaped=0
   local i
 
-  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -1597,7 +1605,7 @@ _executable_expansion_payloads() {
     quote='"'
   fi
 
-  local _sc_text="$fragment" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$fragment" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -2127,7 +2135,7 @@ _agentguard_json_string() {
   local value="$1" out="" ch ord escaped
   local i
 
-  local _sc_text="$value" _sc_start=-256 _sc_chunk="" _sc_len next next2
+  local _sc_text="$value" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -2205,7 +2213,7 @@ _agentguard_direct_simple_fragment_command_word() {
   # Control syntax outside quotes and substitutions inside double quotes can
   # introduce another command. A backslash inside a single-quoted format string
   # is inert; double-quoted escapes remain on the conservative parser path.
-  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -2449,7 +2457,7 @@ _fragment_tokens_scan() {
   local fragment="$1" ch quote="" word="" escaped=0 started=0 _fts_out=""
   local i
 
-  local _sc_text="$fragment" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$fragment" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -4098,7 +4106,7 @@ _first_shell_word() {
   local i
   _trim_hook_fragment "$1" text
 
-  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
@@ -4167,7 +4175,7 @@ _first_shell_word_with_remainder() {
   local i j
   _trim_hook_fragment "$1" text
 
-  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_len next next2 _sc_run
+  local _sc_text="$text" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len next next2 _sc_run
   _sc_len=${#_sc_text}
   for ((i = 0; i < _sc_len; i++)); do
     _scan_char_at "$i"
