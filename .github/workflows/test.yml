@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@83ceb1401462bd088f98def3a2f86e07b841be11
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e63932a92b055bb3cd179deed2acc9ea597c2cc2
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -27,6 +27,7 @@ jobs:
       # four vCPUs of the hosted runner instead of the default two.
       termux-cores: 4
       shellcheck-inventory-path: .github/shellcheck-files.txt
+      checkrun: true
       test-command: AGENTGUARD_SKIP_SHELLCHECK=1 test/agentguard-test
       # macOS and Termux take about twice as long as the other platforms, so
       # they alone decided how long a pull request waits. Run the suites there
@@ -62,7 +63,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@83ceb1401462bd088f98def3a2f86e07b841be11
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e63932a92b055bb3cd179deed2acc9ea597c2cc2
 
   opencode:
     name: Public OpenCode adapter (${{ matrix.version }})
