@@ -1070,4 +1070,46 @@ _run_hook agent-hook-prompt-submit claude s-claude "$(_prompt_payload s-claude)"
 _assert_file_content "prompt-driven reset: tail kept (it may be what overflowed)" "4000" \
   "$(tail_file)"
 
+# An answer without actions and warnings needs no `jq`. Any other one does, and an
+# answer that only looks like that must not lose its message.
+_answer_jq=$(_tmpdir)
+printf '#!/bin/sh\necho run >>"%s/runs"\nexec "%s" "$@"\n' "$_answer_jq" "$(command -v jq)" >"$_answer_jq/jq"
+chmod +x "$_answer_jq/jq"
+# Print how often `jq` ran for answer $1, then what the agent gets of it.
+_answer_result() {
+  rm -f "$_answer_jq/runs"
+  # shellcheck disable=SC2016 # for the shell that it starts
+  PATH="$_answer_jq:$PATH" bash -c 'source "$1"; _hook_load_hive_memory; _hook_hm_apply_response "$2"; printf "%s" "$_HOOK_CTX"' \
+    _ "$HELPERS" "$1" 2>/dev/null >"$_answer_jq/text"
+  printf '%s|%s' "$(cat "$_answer_jq/runs" 2>/dev/null | wc -l | tr -d ' ')" "$(cat "$_answer_jq/text")"
+}
+_answer_empty=$'{\n  "event": "tool-complete",\n  "actions": [],\n  "warnings": [],\n  "memory_pending": false,\n  "recall": null\n}'
+_assert_eq "answer without a message: no jq" "0|" "$(_answer_result "$_answer_empty")"
+_assert_eq "answer without a message, other order: no jq" "0|" \
+  "$(_answer_result $'{\n  "warnings": [],\n  "actions": [],\n  "event": "stop"\n}')"
+_assert_eq "answer without a message, on one line: as before" "2|" "$(_answer_result '{"actions":[],"warnings":[]}')"
+_assert_contains "answer with a warning only" "careful" \
+  "$(_answer_result $'{\n  "actions": [],\n  "warnings": [\n    "careful"\n  ],\n  "recall": null\n}')"
+_assert_contains "answer with an action only" "write it down" \
+  "$(_answer_result $'{\n  "actions": [\n    {\n      "kind": "remind",\n      "body": "write it down"\n    }\n  ],\n  "warnings": [],\n  "recall": null\n}')"
+_assert_contains "answer whose text has the same lines" 'careful' \
+  "$(_answer_result '{
+  "event": "\n  \"actions\": [],\n  \"warnings\": [],\n",
+  "warnings": ["careful"]
+}')"
+_assert_contains "answer with the same lines further in" "careful" \
+  "$(_answer_result $'{\n  "recall": {\n    "actions": [],\n    "warnings": [],\n    "x": 1\n  },\n  "warnings": [\n    "careful"\n  ]\n}')"
+_assert_contains "two answers, the second with a warning" "careful" \
+  "$(_answer_result "$_answer_empty"$'\n{\n  "warnings": [\n    "careful"\n  ]\n}')"
+_assert_contains "two answers, the second on the same line" "careful" \
+  "$(_answer_result "$_answer_empty"$' {\n  "warnings": [\n    "careful"\n  ]\n}')"
+_assert_contains "two answers, the first on one line" "careful" \
+  "$(_answer_result '{"warnings": ["careful"]} '"$_answer_empty")"
+_assert_contains "answer with a field twice: the last one counts" "careful" \
+  "$(_answer_result $'{\n  "actions": [],\n  "warnings": [],\n  "warnings": [\n    "careful"\n  ]\n}')"
+_assert_contains "answer with deeper fields not indented further" "careful" \
+  "$(_answer_result $'{\n  "recall": {\n  "actions": [],\n  "warnings": [],\n  "x": 1\n  },\n  "warnings": [\n    "careful"\n  ]\n}')"
+_assert_eq "answer that quotes the names in a text: no jq" "0|" \
+  "$(_answer_result $'{\n  "actions": [],\n  "warnings": [],\n  "recall": "a \\"actions\\" and \\"warnings\\" b"\n}')"
+
 _test_summary
