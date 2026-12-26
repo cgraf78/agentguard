@@ -1074,14 +1074,16 @@ lose context is reported:
   When the host will not show it after all, AgentGuard leaves a reset pending
   so the next prompt re-sends: `_hook_finish` drops memory context that would
   exceed the limit and records the overflowing tail. A failed tracked `hm`
-  call, a response the hook could not write, or a prompt it blocks get the
-  same treatment. A blocked Muse prompt is the exception: Muse prompt context
-  never counts as delivered, so it has nothing to re-send. A pending reset is
-  cleared once a tracked response re-sent memory context under it (even a
-  header-only block when everything is already visible).
+  call, a response the hook could not write, a prompt it blocks, or a hook
+  that the host stops with a signal at its time limit get the same treatment.
+  A blocked or stopped Muse prompt is the exception: Muse prompt context never counts as
+  delivered, so it has nothing to re-send. A pending reset is cleared once a
+  tracked response re-sent memory context under it (even a header-only block
+  when everything is already visible).
 - Accepted gap: when another plugin's hook blocks the prompt, or the host
-  times out the hook after `hm` returned, those memories wait for the next
-  reset (compaction, clear, resume). Untracked prompt recall has the same gap.
+  kills the hook outright (SIGKILL, as the Pi adapter does at its time limit),
+  those memories wait for the next reset (compaction, clear, resume).
+  Untracked prompt recall has the same gap.
 
 Subagents, nested Muse sessions (Muse keys hook state by the inherited
 launcher id, so a nested run shares its parent's key; nested Codex and Claude

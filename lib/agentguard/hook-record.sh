@@ -225,7 +225,7 @@ _hook_slow_json() {
   local -a fields=() before=() after=()
   # A child that was stopped, or was still running when the hook was, is not
   # counted, so CPU time would make a busy hook look like a waiting one.
-  if [ -z "$_HOOK_SIGNAL$_HOOK_TELEMETRY_TIMEOUTS" ] && { read -r stat </proc/$$/stat; } 2>/dev/null; then
+  if [ -z "$_HOOK_SIGNAL$_HOOK_TELEMETRY_TIMEOUTS$_HOOK_UNFINISHED" ] && { read -r stat </proc/$$/stat; } 2>/dev/null; then
     # The command name may hold spaces and parentheses, so split after the last.
     read -r -a fields <<<"${stat##*) }"
     # utime, stime, cutime, and cstime, in ticks of 10 ms on every Linux. In a
@@ -316,6 +316,12 @@ _hook_telemetry_exit() {
   [ -z "$_HOOK_SIGNAL$_HOOK_TELEMETRY_TIMEOUTS" ] || program+="$_HOOK_TELEMETRY_JQ_ENDED"
   # Event records time agent-hook-telemetry itself, which nobody tunes.
   if [ "$kind" = hook ]; then
+    if [ -n "$_HOOK_UNFINISHED" ]; then
+      # The step that was open. Read here, because the next one closes it.
+      extra_args+=(--arg unfinished "${_HOOK_PHASE_NAME:-unknown}")
+      # shellcheck disable=SC2016 # a jq variable, not a shell expansion.
+      program+=' | .unfinished_in = $unfinished'
+    fi
     if [ -n "$_HOOK_PHASES_ON" ]; then
       _hook_phases_json phases "$end_us"
       if [ "$elapsed" -ge 1000000 ] && _hook_slow_json slow; then

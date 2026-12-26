@@ -191,9 +191,10 @@ that failed too, the refusal would be lost. Its call has an `event` record only.
 | `tool_name`, `tool_use_id` | all | From the payload when present (`tool_use_id` also reads `toolUseId`, `tool_call_id`, `toolCallId`, `call_id`, and `callId`). |
 | `cwd` | all | Payload `cwd`, else the hook's working directory. |
 | `host`, `pid`, `ppid` | all | Where the hook process ran; `ppid` is the agent's process. |
-| `exit_status` | all | The status the host received. |
+| `exit_status` | all | The status the host received (but see `unfinished_in`). |
 | `outcome` | all | `ok` (0), `blocked` (2), `error` (anything else), or `killed` when a signal ended the hook (see `signal`). |
-| `signal` | hook | `TERM`, `INT`, or `HUP` when that signal ended the hook, with `exit_status` 143, 130, or 129. Recorded by post-edit, the hook whose 60 s host timeout lint can approach; Claude Code sends TERM at its hook timeout, so `killed` with `TERM` there is usually a host timeout. A signal during formatting ends the hook at once. During lint, a signal to the hook's whole process group stops lint within the 2 s grace, but one to the hook's pid alone (as Claude Code sends it) takes effect when lint ends or its budget stops it. Other hooks keep Bash's default: the exit trap runs at once on a signal but sees a stale status, so their records cannot tell a kill from a normal exit. A host that sends SIGKILL (OpenCode kills the process group) leaves no record at all. |
+| `unfinished_in` | hook | Only when prompt-submit or session-start ended before it could answer: the [phase](#phase-timings) that was open, or `unknown` where there are no phases. Usually the host stopped the hook at its time limit and dropped what it had collected; an extension that exits or crashes looks the same. `exit_status` and `outcome` are then those of the last command, so `ok` does not mean that the agent got an answer. A host that kills the hook outright leaves no record. |
+| `signal` | hook | `TERM`, `INT`, or `HUP` when that signal ended the hook, with `exit_status` 143, 130, or 129. Recorded by post-edit, the hook whose 60 s host timeout lint can approach; Claude Code sends TERM at its hook timeout, so `killed` with `TERM` there is usually a host timeout. A signal during formatting ends the hook at once. During lint, a signal to the hook's whole process group stops lint within the 2 s grace, but one to the hook's pid alone (as Claude Code sends it) takes effect when lint ends or its budget stops it. Other hooks keep Bash's default: the exit trap runs at once on a signal but sees a stale status, so their records cannot tell a kill from a normal exit; those of prompt-submit and session-start say at least that the hook did not finish (`unfinished_in`). A host that sends SIGKILL (OpenCode kills the process group) leaves no record at all. |
 | `duration_ms` | all | Hook wall time, including session resolution. |
 | `input_status` | all | `timeout` when the first byte missed the deadline, `eof` when stdin ended without a payload, `error` for other detected read errors, or `invalid_json` when the recorder could not parse the input as one JSON value. Omitted for valid input. Bash can also report `eof` for a malformed timeout setting. A missing payload can leave `outcome` at `ok` even when a guard could not inspect the call. |
 | `blocked`, `warnings`, `reminders` | hook | Messages the hook emitted, in order. |
@@ -265,16 +266,17 @@ timing to see them.
 A record of a hook that took a second or more on Linux also has `slow`:
 
 - `cpu_ms`: CPU time of the hook and the children it waited for, in steps of
-  10 ms. Omitted when a signal or a time budget (`signal`, `timeouts`) ended the
-  work, because a stopped child is not counted, and when the hook's parent has
-  exited.
+  10 ms. Omitted when a signal or a time budget (`signal`, `timeouts`,
+  `unfinished_in`) ended the work, because a stopped child is not counted, and
+  when the hook's parent has exited.
 - `host_wait_ms`: how long at least one task on the host waited for `memory`,
   `io`, and `cpu` while the hook ran, from the kernel's pressure counters
   (`/proc/pressure`). Omitted where the kernel does not provide them.
 
 A hook with a `duration_ms` far above `cpu_ms` was waiting, unless a busy child
 was stopped: by the agent at the hook's time limit, which only
-`agent-hook-post-edit` can tell, or by an extension. If `memory` is close
+`agent-hook-post-edit` (`signal`) and the hooks with `unfinished_in` can tell,
+or by an extension. If `memory` is close
 to the duration, the host was short of memory and starting any process was
 slow; look at the host, not at the phase that happened to be open.
 

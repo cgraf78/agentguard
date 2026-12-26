@@ -1066,6 +1066,68 @@ _assert_eq "signal: HUP exit status" "129" "$SIG_EXIT"
 _assert_eq "signal: HUP recorded as killed" "killed HUP" \
   "$(_records | jq -r '"\(.outcome) \(.signal)"')"
 
+# prompt-submit and session-start keep Bash's immediate exit trap, which cannot
+# see the signal, so the status in the record is that of an earlier command. The
+# record says instead that the hook did not finish, and in which step.
+# Runs hook $1 with extension text $2; with $3 the hook gets TERM once the
+# extension has written its ready file. Sets SIG_EXIT and SIG_OUT.
+_unfinished_hook() {
+  local name="$1" home pid deadline
+  home="$(_tmpdir)"
+  _install_hook_fixture "$home" "$name"
+  printf '%s\n' "$2" >"$home/bin/$name-work"
+  printf '%s' '{"session_id":"s","prompt":"hello","source":"startup"}' >"$home/in"
+  AGENTGUARD_SESSION_ID="$TEST_SID" AGENTGUARD_NAME=agent TMPDIR="$TEST_TMPDIR" \
+    "$home/bin/$name" <"$home/in" >"$home/out" 2>/dev/null &
+  pid=$!
+  if [ -n "${3:-}" ]; then
+    deadline=$((SECONDS + 20))
+    while [ ! -e "$home/bin/$name-work.ready" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+    kill -TERM "$pid" 2>/dev/null
+  fi
+  SIG_EXIT=0
+  wait "$pid" || SIG_EXIT=$?
+  SIG_OUT=$(cat "$home/out")
+}
+
+# Bash 5 names the step; older ones have no phases.
+_unfinished_step=unknown
+[ "${BASH_VERSINFO[0]}" -lt 5 ] || _unfinished_step=ext:
+for _unfinished_name in agent-hook-prompt-submit agent-hook-session-start; do
+  _unfinished_want=$_unfinished_step
+  [ "$_unfinished_want" = unknown ] || _unfinished_want="ext:$_unfinished_name-work"
+
+  _fresh_root
+  _unfinished_hook "$_unfinished_name" $'sleep 1.1\n: >"${BASH_SOURCE[0]}.ready"\nsleep 10' term
+  _assert_eq "$_unfinished_name stopped: the host sees the signal" "143" "$SIG_EXIT"
+  _assert_eq "$_unfinished_name stopped: no answer" "" "$SIG_OUT"
+  _assert_eq "$_unfinished_name stopped: the record names the step" "$_unfinished_want" \
+    "$(_records | jq -r '.unfinished_in')"
+  _assert_eq "$_unfinished_name stopped: no CPU time without the running child" "false" \
+    "$(_records | jq '(.slow // {}) | has("cpu_ms")')"
+
+  # A refusal of an extension that ends the hook by itself stays a refusal.
+  _fresh_root
+  _unfinished_hook "$_unfinished_name" $'echo no >&2\nexit 2'
+  _assert_eq "$_unfinished_name: an extension's own refusal keeps its outcome" "2 blocked 2 $_unfinished_want" \
+    "$SIG_EXIT $(_records | jq -r '"\(.outcome) \(.exit_status) \(.unfinished_in)"')"
+
+  _fresh_root
+  _unfinished_hook "$_unfinished_name" 'sleep 1.1'
+  _assert_eq "$_unfinished_name: a normal end has no such field" "0 ok false" \
+    "$SIG_EXIT $(_records | jq -r '"\(.outcome) \(has("unfinished_in"))"')"
+  # What makes the check of the stopped hook's CPU time mean something.
+  if [ "${BASH_VERSINFO[0]}" -ge 5 ] && [ -r /proc/self/stat ]; then
+    _assert_eq "$_unfinished_name: a normal slow end has its CPU time" "true" \
+      "$(_records | jq '(.slow // {}) | has("cpu_ms")')"
+  fi
+
+  _fresh_root
+  _unfinished_hook "$_unfinished_name" '_hook_finish'
+  _assert_eq "$_unfinished_name: nor has one that its extension finished" "0 ok false" \
+    "$SIG_EXIT $(_records | jq -r '"\(.outcome) \(has("unfinished_in"))"')"
+done
+
 # Without a signal nothing changes, and hooks that did not opt in record no
 # signal field.
 _fresh_root

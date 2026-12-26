@@ -141,6 +141,8 @@ _hook_hm_exchange() {
   # whole hook process getting killed later and its output discarded.
   _hook_timeout_prefix "${AGENTGUARD_HIVE_MEMORY_TIMEOUT:-2}"
 
+  # Only tracked calls have delivery arguments.
+  [ "${#_HOOK_HM_DELIVERY_ARGS[@]}" -eq 0 ] || _HOOK_HM_EXCHANGE_OPEN=1
   _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}" \
     ${_HOOK_HM_DELIVERY_ARGS[@]+"${_HOOK_HM_DELIVERY_ARGS[@]}"}
   rc=$?
@@ -164,6 +166,7 @@ _hook_hm_exchange() {
     _hook_hm_note_once "untracked" "Hive Memory predates delivery tracking; using untracked hooks"
     _HOOK_HM_DELIVERY_ARGS=()
     _HOOK_HM_TRACKED=''
+    _HOOK_HM_EXCHANGE_OPEN=''
     _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}"
     rc=$?
   fi
@@ -177,6 +180,7 @@ _hook_hm_exchange() {
   # timeout guard killing it, for example), and the output is discarded here:
   # leave a reset pending so the next prompt re-sends.
   [ "$rc" -eq 0 ] || [ -z "$_HOOK_HM_TRACKED" ] || _hook_hm_mark_dirty
+  [ "$rc" -eq 0 ] || _HOOK_HM_EXCHANGE_OPEN=''
   if [ "$rc" -ne 0 ] && [ -n "$_HOOK_HM_QUIET" ]; then
     # Hooks whose response cannot carry context (PreCompact) report on stderr
     # and telemetry only, under their own once-keys, so they never use up the
@@ -202,7 +206,10 @@ _hook_hm_exchange() {
   fi
   rm -f "$err"
 
-  _hook_hm_apply_response "$_HOOK_HM_RESPONSE"
+  rc=0
+  _hook_hm_apply_response "$_HOOK_HM_RESPONSE" || rc=$?
+  _HOOK_HM_EXCHANGE_OPEN=''
+  return "$rc"
 }
 
 # Print the beginning and the end of text $1, or nothing when it is short enough
@@ -601,8 +608,48 @@ _hook_hm_undelivered() {
   _hook_hm_mark_dirty
 }
 
+# This hook was stopped before _hook_finish, so the host dropped its answer
+# (_hook_exit). Leave a reset pending for what the agent did not get: memory
+# that `hm` gave, or may have given in a call that is still open, and startup
+# memory that is still owed. An answer without memory loses nothing.
+_hook_hm_unfinished() {
+  if [ -n "$_HOOK_HM_EXCHANGE_OPEN" ]; then
+    [ "$_HOOK_HM_LIFETIME" = turn ] || _hook_hm_mark_dirty
+  else
+    _hook_hm_undelivered
+  fi
+  # Last, because it replaces the policy that the lines above use. A memory
+  # backend's own start is not one of the session it belongs to.
+  if [ -n "$_HOOK_HM_START_OWED" ] && ! _hook_hm_backend &&
+    _hook_hm_delivery_policy session-start && _hook_hm_start_resets; then
+    _hook_hm_mark_dirty
+  fi
+}
+
+# Whether this SessionStart begins a new context epoch, so that startup memory
+# is due. Compaction, clear, and resume can remove earlier context from the
+# model's view, so they re-inject past the marker. The first SessionStart for a
+# key resets too: a reused session key must not inherit another session's
+# delivered set.
+_hook_hm_start_resets() {
+  local source=''
+  case "${_HOOK_INPUT:-}" in
+    *'"source"'*)
+      source=$(printf '%s' "$_HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null) ||
+        source=''
+      ;;
+  esac
+  # Grok sends no new SessionStart after a compaction, so this runs for its
+  # PostCompact, which names no source.
+  case "$_HOOK_INPUT_EVENT" in PostCompact | post_compact) source=compact ;; esac
+  case "$source" in
+    compact | clear | resume) return 0 ;;
+    *) [ ! -e "$_HOOK_STATE_DIR/hm-session-start-context-emitted" ] ;;
+  esac
+}
+
 _hook_hm_session_start() {
-  local marker source='' reset='' used=0
+  local marker reset='' used=0
   # Read hook stdin before checking the marker. Some runners only expose the
   # durable session id in JSON; checking the process-key marker first would miss
   # an existing session marker, and writing after _hook_hm_event could target a
@@ -615,24 +662,8 @@ _hook_hm_session_start() {
   # such as a project/store affinity switch.
   marker="$_HOOK_STATE_DIR/hm-session-start-context-emitted"
   if _hook_hm_delivery_policy session-start; then
-    case "${_HOOK_INPUT:-}" in
-      *'"source"'*)
-        source=$(printf '%s' "$_HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null) ||
-          source=''
-        ;;
-    esac
-    # Grok sends no new SessionStart after a compaction, so this runs for its
-    # PostCompact, which names no source.
-    case "$_HOOK_INPUT_EVENT" in PostCompact | post_compact) source=compact ;; esac
-    # Compaction, clear, and resume can remove earlier context from the
-    # model's view, so they start a new epoch and re-inject past the marker.
-    # The first SessionStart for a key resets too: a reused session key must
-    # not inherit another session's delivered set.
-    case "$source" in
-      compact | clear | resume) reset=1 ;;
-      *) [ -e "$marker" ] || reset=1 ;;
-    esac
-    [ -n "$reset" ] || return 0
+    _hook_hm_start_resets || return 0
+    reset=1
     # Untracked when there is too little room; the reset then stays pending.
     # Untracked output has no size bound, so when other context already took
     # the room, skip the request: it would push that context out of view too.
@@ -658,7 +689,10 @@ _hook_hm_session_start() {
     if [ "$_HOOK_HM_LAST_RC" -eq 0 ] && [ -n "$_HOOK_HM_TRACKED" ]; then
       _hook_hm_forget_tail
       if _hook_hm_emitted_context; then
-        rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" 2>/dev/null || true
+        # Only when there is one: a hook that is stopped while `rm` starts
+        # leaves a new one (_hook_hm_unfinished), which `rm` would then remove.
+        [ ! -e "$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" ] ||
+          rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_DIRTY_MARKER" 2>/dev/null || true
       else
         _hook_hm_mark_dirty
       fi

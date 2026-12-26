@@ -32,9 +32,15 @@ _HOOK_HM_RAN_RC=''
 _HOOK_HM_RESPONSE=''
 _HOOK_HM_CTX_PREFIX=''
 _HOOK_HM_CTX_BODY=''
+# Set while a tracked `hm` call runs: `hm` may have counted memory as delivered
+# that is not part of _HOOK_CTX yet.
+_HOOK_HM_EXCHANGE_OPEN=''
 _HOOK_HM_QUIET=''
 # Set by agent-hook-session-start: _hook_finish still has to request memory.
 _HOOK_HM_START_DUE=''
+# Set by the same hook from its start until that request is done, for the exit
+# trap: a hook stopped before then leaves the agent without startup memory.
+_HOOK_HM_START_OWED=''
 _HOOK_HM_POLICY_AGENT=''
 _HOOK_INPUT_STATE_REFRESHED=''
 _HOOK_INPUT_SESSION=''
@@ -81,6 +87,12 @@ _HOOK_PERMISSION_ALLOW=''
 # Set by _hook_finish once it has written the response, so the exit trap only
 # supplies one when a hook died before reaching it.
 _HOOK_EMITTED=''
+# Set by a hook that always ends with _hook_finish, and emptied there once the
+# host has its answer. Still set in the exit trap, it means that the hook was
+# stopped on the way, usually by the host at its time limit, which then drops
+# everything collected so far. The status cannot tell: after a signal the exit
+# trap sees that of the last command (see _hook_trap_signals).
+_HOOK_UNFINISHED=''
 # Set by _hook_finish for a hook after a call when its response is complete, so
 # that the time limit (guard-limit.sh) does not send a second one.
 _HOOK_ANSWERED=''
@@ -424,6 +436,19 @@ _hook_exit() {
       _HOOK_TELEMETRY_BLOCKS+="${_HOOK_TELEMETRY_BLOCKS:+$'\x1e'}AgentGuard internal error ($internal)"
       [ -n "$_HOOK_EMITTED" ] || printf '{}\n'
     fi
+  fi
+  # Before the record, because a host can kill the hook soon after its signal.
+  # Subshell and `|| :` as below. An exit this early has no such function yet.
+  if [ -n "$_HOOK_UNFINISHED" ] && declare -F _hook_hm_unfinished >/dev/null; then
+    # A start that was stopped early does not know its session yet, because it
+    # has not read the payload or not looked into it. Not in the subshell: the
+    # record needs the payload as well.
+    if [ -n "$_HOOK_HM_START_OWED" ] && { [ -n "${_HOOK_INPUT+x}" ] || [ -z "$_HOOK_INPUT_ATTEMPTED" ]; }; then
+      # A host that stops a hook has long written the payload, so do not wait the
+      # usual time for a pipe that it holds open.
+      AGENTGUARD_HOOK_STDIN_TOTAL_TIMEOUT=3 _hook_read_input >/dev/null 2>&1 || :
+    fi
+    (_hook_hm_unfinished) >/dev/null 2>&1 || :
   fi
   # `|| :` keeps a subshell's failure from ending this trap early: an
   # extension can leave `set -e` on, and errexit would then exit with the
@@ -4216,6 +4241,10 @@ _hook_hm_undelivered() {
   [ -n "$_HOOK_HM_TRACKED" ] || return 0
   _hook_lazy_call _hook_load_hive_memory _hook_hm_undelivered
 }
+_hook_hm_unfinished() {
+  [ -n "$_HOOK_HM_TRACKED$_HOOK_HM_START_OWED" ] || return 0
+  _hook_lazy_call _hook_load_hive_memory _hook_hm_unfinished
+}
 
 _hook_hm_prompt_text() {
   _hook_hm_read_input
@@ -4804,6 +4833,7 @@ _hook_finish() {
   if [ -n "$_HOOK_HM_START_DUE" ]; then
     _HOOK_HM_START_DUE=''
     _hook_hm_session_start
+    _HOOK_HM_START_OWED=''
   fi
   _hook_phase finish
   _HOOK_EMITTED=1
@@ -4853,6 +4883,8 @@ _hook_finish() {
   _hook_hm_finalize_delivery
 
   if [ -z "$_HOOK_BLOCKED" ] && _hook_defer_context; then
+    # Kept for a later answer, so nothing is lost if this hook is stopped now.
+    _HOOK_UNFINISHED=''
     printf '{}\n'
   elif [ -n "$_HOOK_CTX" ]; then
     # Strict agents get hookSpecificOutput only; others also the legacy
@@ -4886,6 +4918,7 @@ _hook_finish() {
   if [ -n "$_HOOK_BLOCKED" ] || [ "$emit_status" -ne 0 ]; then
     _hook_hm_undelivered
   fi
+  _HOOK_UNFINISHED=''
   if [ -n "${_HOOK_LIMIT_AFTER:-}" ] && [ -n "$_HOOK_LIMIT_FD" ] && [ -n "$_HOOK_ANSWERED" ]; then
     _hook_limit_tell answered
   fi
