@@ -50,6 +50,18 @@ _hook_hm_apply_response() {
   local response="$1"
   local warning action kind body
 
+  # Most answers have nothing to say, and then two `jq` would only find that out
+  # after every tool call. `hm` prints each field on a line of its own. A line
+  # break within a text is written as `\n`, and deeper fields are indented more,
+  # so these two lines are the fields themselves. A name that comes twice goes to
+  # `jq`, which takes the last one or reads a second object. So does every other
+  # format.
+  if [[ "$response" == '{'* &&
+    "$response" == *$'\n  "actions": [],\n'* && "$response" == *$'\n  "warnings": [],\n'* &&
+    "$response" != *'"actions"'*'"actions"'* && "$response" != *'"warnings"'*'"warnings"'* ]]; then
+    return 0
+  fi
+
   while IFS= read -r warning; do
     [ -n "$warning" ] || continue
     _hook_warn "Hive Memory: $warning"
