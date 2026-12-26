@@ -811,6 +811,31 @@ _block_missing=$(awk '/^[^#]*(local .*)?_sc_text[= ]/ && !/ _sc_block_start.* _s
   "$AGENTGUARD_ROOT"/lib/agentguard/*.sh)
 _assert_eq "blocks: every scanner has its own block" "" "$_block_missing"
 
+echo "=== perf-regression: long words are cut by position ==="
+
+_assert_eq "words: the same list as line by line" "0() 0() 1(a) 3(a~~) 2(a~b) 1(a)" "$(_scan_case '
+  _fragment_prime_token_cache() { _FRAGMENT_TOKENS_CACHE_LINES="$1"; }
+  for stream in x $'"'"'ax'"'"' $'"'"'a\nx'"'"' $'"'"'a\n\n\nx'"'"' $'"'"'a\nb\nx'"'"' $'"'"'a\nbx'"'"'; do
+    words=()
+    _fragment_token_words "$stream" words
+    IFS="~"
+    printf "%s(%s) " "${#words[@]}" "${words[*]}"
+    unset IFS
+  done
+' | sed 's/ $//')"
+
+# The name of an assignment is read from the start of the word, but whole.
+_assert_eq "words: a name of any length is dropped whole" "254 255 256 257 600 " "$(_scan_case '
+  source "${2%/*}/guard-credential-print.sh"
+  long=$(printf "N%.0s" {1..600})
+  for length in 254 255 256 257 600; do
+    _CREDENTIAL_DROPPED="" _CREDENTIAL_VARS="" _STAGE_OPAQUE=(0)
+    _STAGE_WORDS=("${long:0:length}=value")
+    _credential_drop_env 1
+    [ "$_CREDENTIAL_DROPPED" != $'"'"'\n'"'"'"${long:0:length}"$'"'"'\n'"'"' ] || printf "%s " "$length"
+  done
+' "$CLASSIFIER" "$CLASSIFIER")"
+
 echo "=== perf-regression: generator prefilters never hide a payload ==="
 
 # Callers skip a payload generator's process substitution when a cheap text
