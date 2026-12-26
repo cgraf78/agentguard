@@ -1439,14 +1439,18 @@ _split_command_fragments() {
 # `${2//$3/$4}` for two single characters, in the variable named by $1. In a
 # UTF-8 locale Bash counts the rest of the text again for every match, which
 # takes a minute on Android for a text of 250 KB with 1200 lines. In a block it
-# counts only the block. Splitting the text with `read` is no way around that:
+# counts only the block; each cut still counts from the start, but there are
+# only a few. Splitting the text with `read` is no way around that:
 # in a multibyte locale it can miss a separator behind an incomplete character,
 # and Android's Bash knows no other locale, whatever LC_ALL says.
 _replace_char() {
   local _rc_text="" _rc_block _rc_at _rc_length=${#2}
   for ((_rc_at = 0; _rc_at < _rc_length; _rc_at += 8192)); do
     _rc_block="${2:_rc_at:8192}"
-    _rc_text+="${_rc_block//"$3"/"$4"}"
+    # No quotes around the whole: before Bash 4.3 the inner ones would then stay
+    # in the text, and hide the command behind a line break. $4 needs its own
+    # because of `&` since Bash 5.2.
+    _rc_text+=${_rc_block//"$3"/"$4"}
   done
   printf -v "$1" '%s' "$_rc_text"
 }

@@ -786,13 +786,27 @@ _replace_wrong=$(LC_ALL=C.UTF-8 _scan_case '
       for text in "${long:0:pad}$part" "$part${long:0:pad}$part$long$part"; do
         for to in " " $'"'"'\n'"'"'; do
           _replace_char got "$text" $'"'"'\2'"'"' "$to"
-          [ "$got" = "${text//$'"'"'\2'"'"'/"$to"}" ] || printf "%s:%q " "$pad" "$part"
+          want=${text//$'"'"'\2'"'"'/"$to"}
+          [ "$got" = "$want" ] || printf "%s:%q " "$pad" "$part"
         done
       done
     done
   done
 ')
 _assert_eq "replace: the same text as Bash's own replacement" "" "$_replace_wrong"
+# The expected text above comes from the same Bash, so also compare with plain
+# text, and with the rules for quotes before Bash 4.3.
+for _replace_compat in "" 4.2; do
+  _assert_eq "replace: nothing but the character changes (compatibility '$_replace_compat')" $'a\nb&"c" d' \
+    "$(_scan_case '
+      [ -z "$1" ] || BASH_COMPAT=$1
+      _replace_char got $'"'"'a\2b&"c"\3d'"'"' $'"'"'\2'"'"' $'"'"'\n'"'"'
+      _replace_char got "$got" $'"'"'\3'"'"' " "
+      printf %s "$got"
+    ' "$_replace_compat")"
+done
+_assert_eq "replace: an ampersand is put in as it is" "a&b" \
+  "$(_scan_case '_replace_char got $'"'"'a\2b'"'"' $'"'"'\2'"'"' "&"; printf %s "$got"')"
 
 echo "=== perf-regression: long text is read in blocks ==="
 
