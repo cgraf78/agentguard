@@ -157,6 +157,19 @@ Seconds of shell-edit lint per command (default 20,
 .B 0
 for no limit), with the same stop rules as
 .BR agent-hook-post-edit (1).
+.TP
+.B AGENTGUARD_POST_HOOK_TIMEOUT
+Seconds after which this hook ends itself (default
+.BR 105 ;
+.B 0
+for no limit).
+The agent then gets what the hook has found so far and a note that it did not
+finish.
+A longer
+.B AGENTGUARD_POST_EDIT_LINT_TIMEOUT
+raises the default, and
+.B 0
+there means no limit here either.
 .SH EXIT STATUS
 .TP
 .B 0

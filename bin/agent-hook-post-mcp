@@ -48,7 +48,16 @@ source "$_HOOK_BIN_DIR/../lib/agentguard/hook-helpers.sh" || {
 }
 # END GENERATED LAUNCHER BOOTSTRAP
 
+# Agents give this hook 10 seconds. An older half of an update has no limit.
+# shellcheck source=../lib/agentguard/guard-limit.sh
+if [ -r "$_HOOK_BIN_DIR/../lib/agentguard/guard-limit.sh" ] &&
+  source "$_HOOK_BIN_DIR/../lib/agentguard/guard-limit.sh" &&
+  declare -F _hook_limit_after >/dev/null; then
+  _hook_limit_after 5
+fi
+
 _hook_parse_mcp
+! declare -F _hook_limit_note >/dev/null || _hook_limit_note
 
 # Track consecutive failures per server so the pre-mcp circuit breaker
 # can pause calls to a failing server; each failure also restarts its

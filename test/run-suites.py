@@ -122,14 +122,19 @@ def live_members(groups: set[int]) -> dict[int, list[int]]:
                             # the kernel checks real/saved UID authority, and
                             # Android allows same-domain signull even for a
                             # nondumpable child. Ordinary app descendants keep
-                            # that UID/domain, so EPERM excludes them; a
+                            # that UID/domain, so either denial excludes them:
+                            # EPERM is another UID, EACCES is this UID in
+                            # another domain. The exception is a system program
+                            # that gets a domain of its own when an app starts
+                            # it (simpleperf, bcc): no suite may leave one
+                            # running, because this check would not see it. A
                             # signalable unknown process remains unproved.
                             try:
                                 os.kill(int(entry.name), 0)
                             except ProcessLookupError:
                                 continue
                             except PermissionError as denied:
-                                if denied.errno == errno.EPERM:
+                                if denied.errno in (errno.EPERM, errno.EACCES):
                                     continue
                                 raise
                     raise PermissionError(

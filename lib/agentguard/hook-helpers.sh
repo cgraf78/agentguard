@@ -81,6 +81,9 @@ _HOOK_PERMISSION_ALLOW=''
 # Set by _hook_finish once it has written the response, so the exit trap only
 # supplies one when a hook died before reaching it.
 _HOOK_EMITTED=''
+# Set by _hook_finish for a hook after a call when its response is complete, so
+# that the time limit (guard-limit.sh) does not send a second one.
+_HOOK_ANSWERED=''
 # Fail-closed state for guard hooks; see _hook_exit.
 _HOOK_FAIL_CLOSED=''
 _HOOK_STDERR_FILE=''
@@ -4764,6 +4767,31 @@ _hook_defer_context() {
   fi
 }
 
+# Print the response that carries _HOOK_CTX, for event $1 in shape $2 (`strict`,
+# `quiet`, or `legacy`; see _hook_finish).
+_hook_context_answer() {
+  # `--rawfile`, not -R: see _hook_telemetry_exit.
+  printf '%s' "$_HOOK_CTX" | jq -nc --rawfile ctx /dev/stdin --arg hook_event_name "$1" --arg shape "$2" '
+    {hookSpecificOutput: {hookEventName: $hook_event_name, additionalContext: $ctx}}
+    | if $shape == "quiet" then {suppressOutput: true} + .
+      elif $shape == "legacy" then {context: $ctx} + . else . end'
+}
+
+# The same for a hook after a call. Its time limit can end it at any moment, and
+# then the host has to get all or nothing. Returns what `jq` returned.
+_hook_answer_whole() {
+  local answer status=0
+  answer=$(_hook_context_answer "$1" "$2") || status=$?
+  [ -n "$answer" ] || return "$status"
+  _HOOK_ANSWERED=1
+  # A host that has closed the pipe must not end this shell, as it did not when
+  # `jq` wrote there.
+  trap '' PIPE
+  printf '%s\n' "$answer" 2>/dev/null || status=141
+  trap - PIPE
+  return "$status"
+}
+
 # Emits one JSON response and exits. Must be the last call in every hook.
 # Emits legacy "context" for Claude plus the additionalContext that other hosts
 # and the OpenCode adapter read.
@@ -4840,18 +4868,26 @@ _hook_finish() {
         shape=quiet
       fi
     fi
-    # `--rawfile`, not -R: see _hook_telemetry_exit.
-    printf '%s' "$_HOOK_CTX" | jq -nc --rawfile ctx /dev/stdin --arg hook_event_name "$hook_event_name" --arg shape "$shape" '
-      {hookSpecificOutput: {hookEventName: $hook_event_name, additionalContext: $ctx}}
-      | if $shape == "quiet" then {suppressOutput: true} + .
-        elif $shape == "legacy" then {context: $ctx} + . else . end'
+    if [ -n "${_HOOK_LIMIT_AFTER:-}" ]; then
+      _hook_answer_whole "$hook_event_name" "$shape"
+    else
+      _hook_context_answer "$hook_event_name" "$shape"
+    fi
+  elif [ -n "${_HOOK_LIMIT_AFTER:-}" ]; then
+    _HOOK_ANSWERED=1
+    printf '{}\n'
   else
+    # Nothing in front of this one: when the host has closed the pipe, it ends a
+    # guard, and the exit trap refuses because of the status before it.
     printf '{}\n'
   fi
   # Status of the branch's last command: the jq (or printf) that wrote stdout.
   local emit_status=$?
   if [ -n "$_HOOK_BLOCKED" ] || [ "$emit_status" -ne 0 ]; then
     _hook_hm_undelivered
+  fi
+  if [ -n "${_HOOK_LIMIT_AFTER:-}" ] && [ -n "$_HOOK_LIMIT_FD" ] && [ -n "$_HOOK_ANSWERED" ]; then
+    _hook_limit_tell answered
   fi
   [ -n "$_HOOK_BLOCKED" ] && exit 2
   exit 0

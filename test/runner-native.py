@@ -324,14 +324,19 @@ class NativeRunnerTest(unittest.TestCase):
             {42: [42]},
         )
 
-    def test_android_hidden_owner_eacces_stays_fail_closed(self) -> None:
-        with self.assertRaises(PermissionError):
+    def test_android_hidden_owner_in_another_domain_is_foreign(self) -> None:
+        # A process with the app's UID but another SELinux domain passes the
+        # UID check and is refused by the policy. An ordinary descendant keeps
+        # the domain and stays signalable.
+        self.assertEqual(
             self.restricted_snapshot(
                 android=True,
                 owner=None,
                 groups={42},
                 signal_error=PermissionError(13, "security policy denied signal probe"),
-            )
+            ),
+            {42: [42]},
+        )
 
     def test_android_hidden_owner_probe_error_stays_fail_closed(self) -> None:
         with self.assertRaises(OSError):

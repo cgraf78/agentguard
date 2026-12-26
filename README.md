@@ -229,6 +229,16 @@ if you use it.
   this limit. It needs Bash 4.1, and an extension must not use the signal `USR2`.
   A process of its own keeps the time and ends just after its guard. In a
   container, run an init process (`docker run --init`), which collects it.
+- The hooks after a call have a limit of their own, since not every agent ends
+  one that is stuck: `agent-hook-post-bash` 105 seconds, `agent-hook-post-edit`
+  55, and `agent-hook-post-mcp` 5. The call is done by then, so the agent goes on.
+  It gets what the hook has found so far, and a note that it did not finish. If
+  the hook does not react any more it is killed, and the next one in that session
+  says so, if it had read its session by then. Programs that the hook has started end with it, unless they have
+  another parent by then. An extension must not use `USR2` here either.
+  `AGENTGUARD_POST_HOOK_TIMEOUT` (whole seconds up to 99999, `0` for no limit)
+  replaces these numbers; the agent's own limit still applies. When `AGENTGUARD_POST_EDIT_LINT_TIMEOUT` leaves less than 15 of these
+  seconds, the first two get more, and no limit when it is `0`.
 - `agent-hook-pre-bash` can guard a broad bare-Git work tree when an integration
   sets `AGENTGUARD_PROTECTED_BARE_GIT_DIR`. Optional companion settings are
   `AGENTGUARD_PROTECTED_BARE_GIT_WORK_TREE` (defaults to `$HOME`),
