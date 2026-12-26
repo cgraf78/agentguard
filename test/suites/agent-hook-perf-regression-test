@@ -737,6 +737,32 @@ _assert_eq "skip: a substitution opened at a line end is counted" 'echo $(a~b $(
 _assert_eq "skip: a quote opened at a line end hides the next close" "echo \$(a~b '~c)~d')|e|" \
   "$(_line_ends $'echo $(a\nb \'\nc)\nd\')\ne')"
 
+# Lines that an open quote or arithmetic joins, and what starts after them.
+_assert_eq "lines: arithmetic opened at a line end is counted" 'echo $((~1))|d|' \
+  "$(_line_ends $'echo $((\n1))\nd')"
+_assert_eq "lines: arithmetic opened inside a quote is counted" 'echo "$((~1))"|d|' \
+  "$(_line_ends $'echo "$((\n1))"\nd')"
+_assert_eq "lines: a continued line is scanned with the next one" 'echo "a b"|d|' \
+  "$(_line_ends $'echo "a\\\nb"\nd')"
+_assert_eq "lines: each of several commands starts with nothing left over" 'echo "a"|b|echo "c~d"|e|' \
+  "$(_line_ends $'echo "a"\nb\necho "c\nd"\ne')"
+_assert_eq "lines: an escaped quote does not close a quote on the next line" 'echo "a\"b~c"|d|e|' \
+  "$(_line_ends $'echo "a\\"b\nc"\nd\ne')"
+_assert_eq "lines: empty lines in a quote are kept" "echo 'a~~~b'|d|" \
+  "$(_line_ends $'echo \'a\n\n\nb\'\nd')"
+
+# Before Bash 4.3 the quotes in "${text//x/"$to"}" stay in the text. A quote on
+# each side of a line break would hide the command behind it from the guards, so
+# also try the old rules for quotes. They must hold while Bash reads the code.
+for _break_compat in "" 4.2; do
+  _assert_eq "line breaks: only the mark changes (compatibility '$_break_compat')" $'a\nb&"c"|a b&"c"' \
+    "$(BASH_COMPAT=$_break_compat _scan_case '
+      _payload_lines $'"'"'a\2b&"c"'"'"' lines
+      _fragment_line $'"'"'a\2b&"c"'"'"' line
+      printf "%s|%s" "$lines" "$line"
+    ')"
+done
+
 echo "=== perf-regression: long text is read in blocks ==="
 
 # Read 2000 times the text $1 with `_scan_char_at`, stepping by $2, with a second
