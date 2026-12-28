@@ -44,7 +44,8 @@ _clean_env_names=(
   AGENTGUARD_TEST_UPGRADES PI_TEST_CLI TEST_STYLE
 )
 
-# Collects `NAME=value` arguments for `env -i` in _clean_env.
+# Collects the arguments of `env -i` in _clean_env: `NAME=value`, then what the
+# test starts through.
 _clean_env_collect() {
   local exported name preload
 
@@ -69,6 +70,13 @@ _clean_env_collect() {
         ;;
     esac
   done
+  # A test cannot become root. Where sudo asks for no password, a stand-in for it
+  # that a test forgot, or that a program does not use, would otherwise change the
+  # machine of whoever runs the tests. Linux only, by setpriv. Try it first: a
+  # refusal must not keep a test from starting. For root, nothing changes.
+  if ((EUID != 0)) && setpriv --no-new-privs env >/dev/null 2>&1; then
+    _clean_env+=(setpriv --no-new-privs)
+  fi
 }
 
 if [[ "${TEST_ENV_CLEAN_PID:-}" != "$$" ]]; then

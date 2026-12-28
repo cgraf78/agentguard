@@ -14,6 +14,7 @@ AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &
 . "$AGENTGUARD_TEST_HELPERS" || exit 1
 
 _hidden_dir=$(_tmpdir)
+_hidden_bin=$(_refused_sudo_bin) || exit 1
 
 _pre_bash_text() {
   _run_hook "$PRE_BASH" "$(jq -cn --arg c "$1" '{tool_input: {command: $c}}')"
@@ -24,7 +25,7 @@ _pre_bash_text() {
 # follows the text.
 _assert_not_hidden() {
   local name="$1" text="$2" joiner="${3:-$'\n'}" ran
-  ran=$(cd "$_hidden_dir" && x=value bash --norc -c "exec 9>&1 >/dev/null 2>&1
+  ran=$(cd "$_hidden_dir" && x=value PATH="$_hidden_bin:$PATH" bash --norc -c "exec 9>&1 >/dev/null 2>&1
 $text${joiner}echo RAN >&9" 2>/dev/null </dev/null)
   _assert_eq "$name: Bash runs the next command" "RAN" "$ran"
   _pre_bash_text "$text${joiner}git reset --hard"
@@ -46,6 +47,10 @@ _assert_not_hidden "in backticks" 'echo `# don'"'"'t` a' '; '
 _assert_not_hidden "in an array" $'a=(x # it\'s\n y)'
 _assert_not_hidden "in a subshell" $'( # it\'s\necho a)'
 _assert_not_hidden "in a case arm" $'case a in\na) # it\'s\necho a ;;\nesac'
+
+# By a variable, because the guard refuses sudo itself.
+_assert_not_hidden "after sudo" "as=sudo; \$as true # don't"
+_assert_file_exists "a case that names sudo reaches the stand-in" "$_hidden_bin/asked"
 
 echo "=== hidden lines: number signs that are not comments ==="
 _assert_not_hidden "inside a word" "echo a#b" '; '

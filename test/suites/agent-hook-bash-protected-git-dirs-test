@@ -17,7 +17,7 @@ _mock_protected_bare_git_home
 # The sandbox launcher; the one on PATH may map this machine's own home.
 _real_git="$HOME/.local/bin/git"
 _outside=$(_tmpdir)
-_stub_dir=$(_tmpdir)
+_stub_dir=$(_refused_sudo_bin) || exit 1
 _ran_in="$_stub_dir/ran-in"
 mkdir -p "$HOME/repo/sub" "$HOME/repo2" "$HOME/plain" "$_outside/sub"
 for _repo in "$HOME/repo" "$HOME/repo2" "$_outside"; do
@@ -55,6 +55,10 @@ _verdict() {
   _run_hook "$PRE_BASH" "$(jq -cn --arg c "$2" '{tool_input: {command: $c}}')"
   case "$HOOK_EXIT" in 0) echo allowed ;; 2) echo blocked ;; *) echo "exit $HOOK_EXIT" ;; esac
 }
+
+# By a variable, because the guard refuses sudo itself.
+_assert_dirs allowed "$HOME/repo" 'as=sudo; $as true; git add -A'
+_assert_file_exists "a case that names sudo reaches the stand-in" "$_stub_dir/asked"
 
 ln -s "$_outside" "$HOME/outlink"
 echo 'cd ..' >"$HOME/go-up.sh"
