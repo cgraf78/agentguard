@@ -2535,6 +2535,134 @@ _fragment_tokens_scan() {
   printf -v "$2" '%s' "$_fts_out"
 }
 
+# Find the end of the unquoted substitution whose `(` is character $2 of text
+# $1, and store the index of its `)` in _SUBSTITUTION_END. Its spaces do not end
+# a word: in `git -C $(dirname x) push` the subcommand is `push`. Fails when the
+# text ends first, as in a fragment that was cut at a `|` within it.
+_SUBSTITUTION_END=''
+_substitution_end() {
+  local ch next next2 quote='' depth=0 i
+  local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len _sc_run
+  _sc_len=${#_sc_text}
+  for ((i = $2; i < _sc_len; i++)); do
+    _scan_char_at "$i"
+    if [ "$ch" = "\\" ] && [ "$quote" != "'" ]; then
+      ((i++))
+      continue
+    fi
+    if [ -n "$quote" ]; then
+      _scan_skip_quoted_inert && continue
+      case "$quote" in
+        ansi) [ "$ch" != "'" ] || quote='' ;;
+        *) [ "$ch" != "$quote" ] || quote='' ;;
+      esac
+      continue
+    fi
+    case "$ch" in
+      "$")
+        if [ "$next" = "'" ]; then
+          quote=ansi
+          ((i++))
+        fi
+        ;;
+      "'" | '"') quote="$ch" ;;
+      "(") ((++depth)) ;;
+      ")")
+        if ((--depth == 0)); then
+          _SUBSTITUTION_END="$i"
+          return 0
+        fi
+        ;;
+      *) _scan_skip_inert "\\\$'\"()" || : ;;
+    esac
+  done
+  return 1
+}
+
+# Store in the variable named by $2 how fragment $1 reads when its words end
+# where the shell ends them, and fail when that is no different. The tokenizer
+# above knows only spaces, so it takes `~>/dev/null` for one word and
+# `$(dirname x)` for two. Here a redirection right behind a word is left out,
+# and a substitution with spaces is `$()`.
+#
+# `<` and `>` compare in `((top<n))`. The parts of a `for ((` are fragments of
+# their own, so the first word of a fragment stays whole as well.
+#
+# Guards judge both readings: this one finds the command and its options, and
+# the other one still sees the words within a substitution.
+_fragment_joined() {
+  local ch next next2 quote="" escaped=0 cut="" unclosed="" changed=1 out="" word="" run
+  local first=1 arithmetic=""
+  # What can stand in front of `<` and `>` and belong to them: the number or
+  # {name} of a descriptor, and their own first characters.
+  local own='^([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})[<>]*$'
+  local i
+  local _sc_text="$1" _sc_start=-256 _sc_chunk="" _sc_block_start=-8192 _sc_block="" _sc_len _sc_run
+  _sc_len=${#_sc_text}
+  for ((i = 0; i < _sc_len; i++)); do
+    _scan_char_at "$i"
+    run="$ch"
+    if [ "$escaped" -eq 1 ]; then
+      escaped=0
+    elif [ "$ch" = "\\" ] && [ "$quote" != "'" ]; then
+      escaped=1
+    elif [ -n "$quote" ]; then
+      if _scan_skip_quoted_inert; then
+        run="$_sc_run"
+      elif { [ "$quote" = ansi ] && [ "$ch" = "'" ]; } || [ "$ch" = "$quote" ]; then
+        quote=""
+      fi
+    else
+      case "$ch" in
+        "$")
+          if [ "$next" = "'" ]; then
+            quote=ansi
+            run="$ch$next"
+            ((i++))
+          elif [ "$next" != "(" ] || [ -n "$unclosed" ]; then
+            :
+          elif _substitution_end "$_sc_text" "$((i + 1))"; then
+            run="${_sc_text:i:_SUBSTITUTION_END-i+1}"
+            i="$_SUBSTITUTION_END"
+            if [[ "$run" == *[[:space:]]* ]]; then
+              # shellcheck disable=SC2016 # Text of the command.
+              run='$()'
+              changed=0
+            fi
+          else
+            # It holds all that follow, so there is no need to look again.
+            unclosed=1
+          fi
+          ;;
+        "'" | '"') quote="$ch" ;;
+        "(") [ "$next" != "(" ] || arithmetic=1 ;;
+        [[:space:]])
+          [ -z "$word" ] || first=""
+          cut=""
+          word=""
+          out+="$ch"
+          continue
+          ;;
+        "<" | ">")
+          # `<(` and `>(` stand for a file name and can be part of a word. By
+          # length first: a match for each of many `>` would take minutes.
+          if [ -z "$cut$first$arithmetic" ] && [ "$next" != "(" ] && { [ "${#word}" -gt 64 ] || [[ ! "$word" =~ $own ]]; }; then
+            cut=1
+            changed=0
+          fi
+          ;;
+        *) ! _scan_skip_inert "\\\$'\"<>([:space:]" || run="$_sc_run" ;;
+      esac
+    fi
+    if [ -z "$cut" ]; then
+      word+="$run"
+      out+="$run"
+    fi
+  done
+  printf -v "$2" '%s' "$out"
+  return "$changed"
+}
+
 # Fill the protected bare-Git settings from a file when the environment has
 # none. An agent started by a service or a scheduler never loads the user's
 # shell setup, while the shell it runs commands in may, so without this the
@@ -4968,9 +5096,12 @@ _strip_unbalanced_trailing_groupers() {
 
 _rm_target_is_dangerous() {
   local target="$1" home_var="\$HOME" home_brace="\${HOME}" tilde expanded norm home_parent
+  local home_or_else='^\$\{HOME:?[-?=][^}]*\}(.*)$'
   tilde=$(printf '\176')
   _shell_word_token "$target" target
   target="$(_strip_unbalanced_trailing_groupers "$target")"
+  # `${HOME:?}` is the home directory too; ShellCheck recommends that form for rm.
+  if [[ "$target" =~ $home_or_else ]]; then target="$home_var${BASH_REMATCH[1]}"; fi
 
   # Literal catastrophic forms, including globs that wipe a whole tree (these
   # don't normalize to a bare dir, so keep matching them directly).

@@ -103,6 +103,65 @@ for _git_option in '-C /tmp' '-c a.b=c' '--git-dir /tmp/x' '--work-tree /tmp' '-
   _run_hook "$PRE_BASH" "$(jq -nc --arg c "git $_git_option log reset --hard" '{tool_input: {command: $c}}')"
   _assert_eq "git $_git_option log: allowed" "0" "$HOOK_EXIT"
 done
+# The option counts wherever it stands, with others in one word, behind a
+# wrapper's own options, and with a redirection right behind it.
+for _wrapped in 'git reset HEAD~1 --hard' 'git reset -q HEAD~1 --hard' 'git push -uf origin x' 'git push origin main --force' 'git push origin x -f' \
+  'timeout -k 5 10 git reset --hard' 'timeout --kill-after 5 -s KILL 10 git reset --hard' 'xargs -n 1 git reset --hard' 'nohup sudo ls' 'env sudo ls' \
+  'git reset --hard>/dev/null' 'git reset --hard>&2' 'git reset --hard</dev/null' 'git push --force>/dev/null 2>&1' 'git push --mirror>log' \
+  'git push --prune>>log' 'git clean --force>log' 'kill -9 -1>/dev/null' 'timeout 5 git reset --hard>log' "bash -c 'git reset --hard>log'"; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+done
+# An unquoted substitution with spaces is part of one word, so the command comes
+# after it. The words within still count as well, as in the `rm` below.
+# shellcheck disable=SC2016 # Text for the hook.
+for _wrapped in 'git -C $(git rev-parse --show-toplevel) reset --hard' 'git -C $(dirname $(realpath x)) push --force' 'git -C $(dirname $(realpath x) y) push -f' 'X=$(cat f) git push -f' \
+  'X=$(echo ")" a) git push -f' "X=\$(echo ')' a) git push -f" 'X=$(echo \) a) git push -f' "X=\$(echo \$'\\'' a) git push -f" 'X=$((5 > 3)) git push -f' \
+  'X=$((5>3)) git push -f' 'X=$(cat<f) git push -f' 'X=${y/>/z} git push -f' 'X=a>log git push -f' 'git -C /x>log push -f' \
+  'env A=$(a b) B=$(c d) git push -f' 'timeout $(echo 5) git push -f' 'X=$(cat f) rm -rf ~' 'X=$(a b) sudo ls' 'rm -rf $(ls -d ~ x)' \
+  'bash -c "git -C $(a b) reset --hard"' 'x=$(a; git push -f' '$(a $(b $(c; git push -f' 'git log $(a b) | git push -f'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+done
+# shellcheck disable=SC2016 # As above.
+for _wrapped in 'git -C $(a b) status' 'git -C $(a b) log reset --hard' 'X=$(git log --format=reset) git log --hard' 'echo $(a b) git reset --hard' \
+  'X=$(a b) printf git push -f' 'grep x $(a -r b)' 'X=$(cat f) rm -rf ./x' 'kill $(cat f; echo 5)'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: allowed" "0" "$HOOK_EXIT"
+done
+# Neither is a redirection: quoted text, and a process substitution in a word.
+for _wrapped in 'echo "git push --force>x"' "git commit -m 'a --hard>b'" 'git log --grep="--hard>x"' 'git reset --"hard>x"' \
+  'cat <(git log)>log' 'diff <(ls a) <(ls b)' 'echo a=>b' 'kill -9 1234>log' 'kill 5>log' 'git push origin feat>/dev/null' \
+  'git push --force-with-lease>log' 'echo --force<(git push)' '[[ a>b ]] && ls'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: allowed" "0" "$HOOK_EXIT"
+done
+# Text stays text in the second reading: a line of a message, a here-document, or
+# a comment is no command, whatever `)` or `;` stands in it, and the lines of a
+# nested script are not one. `<` and `>` compare in arithmetic.
+_message=$'"$(cat <<\'EOF\'\nInstall it; sudo is not needed.\ncd x && find . -name y\nmore\nEOF\n)"'
+# shellcheck disable=SC2016 # As above.
+for _wrapped in 'gh pr create --head $(git branch --show-current) --body '"$_message" "git commit -m $_message -- \$(git diff --name-only HEAD)" \
+  "gh pr create --body $_message>/tmp/url" $'X=$(cat f) bash -c \'server & pid=$!\nkill $pid\nsleep 0.1\'' \
+  $'D=$(mktemp -d) bash -c \'rm -rf ./build\ncd ~\nls\'' $'D=$(mktemp -d) bash -c \'git clean -n\nrm -f x\'' \
+  $'timeout $(echo 5) bash -c \'git push\nrm -f x\'' $'bash -c \'git push\nrm -f x\'>log' 'while ((top<bottom)); do x=1; done' \
+  'for ((top=0;top<n;top++)); do :; done' 'if ((find>0)); then :; fi' 'if ((a && find>0)); then :; fi' \
+  $'BODY=$(cat <<\'EOF\'\n1) git push --force is refused\n2) rm -rf ~ too\nEOF\n)\ngh pr create --body "$BODY"' \
+  $'X=$(cat <<\'EOF\'\nsmile :) sudo is a word\nEOF\n)' $'X=$(cat <<EOF\n1) git push -f\nEOF\n)>log' \
+  $'X=$(ssh host bash -s <<\'EOF\'\ncase "$1" in\n  a) sudo x ;;\nesac\nEOF\n)' $'X=$(\n  # 1) git push -f is refused\n  cat f\n)' \
+  $'X=$(cat f) bash -c \'# ; sudo x\nls\'' 'x=$(a b) # c) git push -f' \
+  $'D=${1:-"out"}  # default; X=$(cat f) find . -type f was slower\nls "$D"' $'X=$(cat <<\'EOF\'\r\n1) sudo x\r\nEOF\r\n)\r' \
+  $'N="${1:-"x"}"\nX=$(cat <<\'EOF\'\n1) git reset --hard is refused\nEOF\n)\ngh release create v1 --title "$N" --notes "$X"' \
+  $'D=${1:-{}}\nX=$(cat <<\'EOF\'\n1) git push -f\nEOF\n)' $'X=$(cat f) bash -c \'# note; sudo x\necho ${y:-"x"}\''; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: allowed" "0" "$HOOK_EXIT"
+done
+# shellcheck disable=SC2016 # As above.
+for _wrapped in $'bash -c \'cd x\ngit reset --hard\'>log' $'bash -c "bash -c \'true\ngit reset --hard>log\'">log' \
+  $'X=$(cat <<\'EOF\'\nx :)\nEOF\n) git push -f' 'while ((a<b)); do git reset --hard>log; done' '((a>b)) || git reset --hard>log'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_wrapped" '{tool_input: {command: $c}}')"
+  _assert_eq "$_wrapped: blocked" "2" "$HOOK_EXIT"
+done
 # These look a command up, redirect, or run something else.
 for _wrapped in 'command -v git reset --hard' 'command -V git' 'command -v vim' 'command -pv vim' \
   'command git status' 'command -p git status' 'time -p git status' 'exec -a git printf reset --hard' 'exec 3>&1' 'exec -a x git status' \
