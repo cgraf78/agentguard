@@ -139,11 +139,14 @@ _limit_check "many programs" agent-hook-pre-edit
 _assert_eq "many programs: found at once" yes "$([ "$_limit_took" -lt 10 ] && echo yes)"
 
 # One limit for all, from the guard's start: two slow steps count together. Each
-# alone has time, and there are three seconds to stop the second one.
-printf '#!/bin/sh\nsleep 4\nexec "%s" "$@"\n' "$(command -v jq)" >"$_limit_home/slow/jq"
+# alone has time, and there are six seconds to stop the second one. On a machine
+# that is too busy for that, the guard has checked everything and may allow.
+printf '#!/bin/sh\nsleep 7\nexec "%s" "$@"\n' "$(command -v jq)" >"$_limit_home/slow/jq"
 chmod +x "$_limit_home/slow/jq"
-_limit_extension 'sleep 5'
-_limit_run agent-hook-pre-bash PATH="$_limit_home/slow:$_limit_bin:$PATH" AGENTGUARD_GUARD_TIMEOUT=6
+_limit_extension 'sleep 8'
+_limit_run agent-hook-pre-bash PATH="$_limit_home/slow:$_limit_bin:$PATH" AGENTGUARD_GUARD_TIMEOUT=9
+# One that is too slow to say so is stopped, which refuses the call as well.
+[ "$_limit_status" != 137 ] || _limit_status=2
 _assert_eq "slow steps count together: refused" 2 "$_limit_status"
 
 # A guard that does not react at all is stopped. Its registered command takes

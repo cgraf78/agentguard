@@ -142,6 +142,18 @@ _assert_eq "classification deadline: blocked" "2" "$HOOK_EXIT"
 _assert_contains "classification deadline: reason" "did not finish within 1s" "$HOOK_STDERR"
 _bounds_assert_within "classification deadline" 15
 
+# The time can also run out after the command has been taken apart. The checks
+# that follow stop early then, so what they did not find must not count. In this
+# copy of the hook the clock jumps ahead at that point, whatever the machine.
+_bounds_late="$TEST_TMPDIR/bounds-late"
+_install_hook_fixture "$_bounds_late" agent-hook-pre-bash
+printf '%s\n' '_pre_bash_check_fragment_limits() { SECONDS=$((SECONDS + 1000)); }' \
+  >>"$_bounds_late/lib/agentguard/hook-command-classifier.sh"
+printf 'git reset --hard; true' >"$_bounds_command"
+PRE_BASH="$_bounds_late/bin/agent-hook-pre-bash" _bounds_run 60
+_assert_eq "time runs out in a later check: blocked" "2" "$HOOK_EXIT"
+_assert_contains "time runs out in a later check: reason" "did not finish within 30s" "$HOOK_STDERR"
+
 {
   for ((_i = 0; _i < 30000; _i++)); do printf 'echo hello world; '; done
 } >"$_bounds_command"
@@ -273,6 +285,17 @@ _bounds_helper "40000 brackets inside a word" _clean_command_word \
 _bounds_helper "50000 blanks inside a fragment" _trim_hook_fragment \
   " a${_bounds_blanks}b " "a${_bounds_blanks}b"
 _bounds_helper "50000 blanks after a fragment" _trim_hook_fragment "a$_bounds_blanks" a
+
+# The second reading of a fragment looks for the end of a substitution once, not
+# for each `$(` that has none, and does not match a long word at each `>`.
+_bounds_joined() {
+  local joined
+  _fragment_joined "$1" joined
+  printf '%s' "${#joined}"
+}
+_bounds_unclosed=$(for ((_i = 0; _i < 1000; _i++)); do printf '$(a '; done)
+_bounds_helper "1000 unclosed substitutions" _bounds_joined "git $_bounds_unclosed." 4005
+_bounds_helper "40000 redirections in one word" _bounds_joined "git $(_bounds_run_of '>' 40000)" 69
 
 # Runs longer than the helpers' 256-character window still come off whole.
 {

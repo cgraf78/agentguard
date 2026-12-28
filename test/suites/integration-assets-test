@@ -280,6 +280,28 @@ for runtime, path in paths.items():
                 f"{runtime} {event} differs: expected {expected_groups!r}, got {actual_groups!r}"
             )
 
+# Most agents run the call when its guard takes longer than they wait. So a guard
+# gives up earlier, with two seconds to stop what it has started.
+for kind in ("bash", "edit", "mcp", "search"):
+    source = (root / "lib/agentguard" / f"guard-{kind}.sh").read_text()
+    # The largest number of each call, which can also be an expression.
+    calls = re.findall(r"^\s*_hook_limit_time (.+)$", source, re.M)
+    limits = [max(map(int, re.findall(r"\d+", call))) for call in calls]
+    waits = {
+        (runtime, seconds)
+        for runtime, events in expected.items()
+        for groups in events.values()
+        for _, command, seconds in groups
+        if command == f"agent-hook-pre-{kind}"
+    }
+    if not limits or not waits:
+        raise AssertionError(f"found no time limit for the {kind} guard: {limits}, {waits}")
+    for runtime, seconds in sorted(waits):
+        if max(limits) + 2 > seconds:
+            raise AssertionError(
+                f"the {kind} guard may take {max(limits)} s, and {runtime} waits only {seconds} s"
+            )
+
 # Matchers must select the tools they guard under each runtime's own grammar,
 # not just compare equal to a literal: Claude, Codex, and Muse treat a matcher
 # made only of letters, digits, `_`, and `|` as exact tool names (Claude also
@@ -441,7 +463,7 @@ if [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] || [ -x /usr/local/bin/jq ]
 fi
 
 reconcile_dir=$(mktemp -d 2>/dev/null || mktemp -d -t agentguard-reconcile-test) || exit 1
-trap 'rm -rf "$reconcile_dir"' EXIT
+CLEANUP_DIRS+=("$reconcile_dir")
 cat >"$reconcile_dir/live.json" <<'JSON'
 {
   "features": {"hooks": false, "other": true},

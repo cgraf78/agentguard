@@ -123,6 +123,8 @@ _assert_answer "knob=1, malformed payload" '{}' 1 '{"permission_mode":"bypassPer
 _assert_answer "knob=1, trailing garbage" '{}' 1 "$BYPASS_BASH }}garbage"
 _assert_answer "knob=1, a second payload after a declined one" '{}' 1 \
   "$(_payload default Bash) $BYPASS_BASH"
+_assert_answer "knob=1, a second payload after an approved one" '{}' 1 \
+  "$BYPASS_BASH $(_payload default Bash)"
 _assert_answer "knob=1, top-level array" '{}' 1 "[$BYPASS_BASH]"
 _assert_answer "knob=1, empty payload" '{}' 1 ''
 

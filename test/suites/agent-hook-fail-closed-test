@@ -123,6 +123,42 @@ _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'ls -la; true')"
 _assert_eq "missing external tool in extension: not escalated" "0" "$HOOK_EXIT"
 
 echo ""
+echo "=== guard hooks: a rule file that was not applied blocks ==="
+
+# Each way in which Bash reports that a file does not parse, for both rule files
+# of every guard: its rules were not applied, whatever they say.
+_fc_payload_of() { # GUARD
+  case "$1" in
+    *bash) _fc_bash_payload 'echo hi' ;;
+    *edit) printf '%s' "$_fc_edit_payload" ;;
+    *mcp) printf '%s' "$_fc_mcp_payload" ;;
+    *) printf '%s' "$_fc_search_payload" ;;
+  esac
+}
+_fc_install
+for _fc_hook in agent-hook-pre-bash agent-hook-pre-edit agent-hook-pre-mcp agent-hook-pre-search; do
+  _fc_run "$_fc_hook" claude "$(_fc_payload_of "$_fc_hook")"
+  _assert_eq "$_fc_hook without a rule file: allowed" "0" "$HOOK_EXIT"
+  for _fc_kind in claude work; do
+    for _fc_text in 'if true; then )' 'if true; then' "echo 'never closed"; do
+      printf '%s\n' "$_fc_text" >"$_fc_root/bin/$_fc_hook-$_fc_kind"
+      _fc_run "$_fc_hook" claude "$(_fc_payload_of "$_fc_hook")"
+      _fc_assert_internal_block "$_fc_hook-$_fc_kind is only: $_fc_text"
+    done
+    rm -f "$_fc_root/bin/$_fc_hook-$_fc_kind"
+  done
+  # How the first file ends says nothing about the second.
+  for _fc_text in false 'return 3'; do
+    printf '%s\n' "$_fc_text" >"$_fc_root/bin/$_fc_hook-claude"
+    printf '%s\n' "_hook_block 'work rule applied'" >"$_fc_root/bin/$_fc_hook-work"
+    _fc_run "$_fc_hook" claude "$(_fc_payload_of "$_fc_hook")"
+    _assert_eq "$_fc_hook: work rules after an agent file that ends with '$_fc_text'" "2" "$HOOK_EXIT"
+    _assert_contains "$_fc_hook: its reason after '$_fc_text'" "work rule applied" "$HOOK_STDERR"
+  done
+  rm -f "$_fc_root/bin/$_fc_hook-claude" "$_fc_root/bin/$_fc_hook-work"
+done
+
+echo ""
 echo "=== guard hooks: missing libraries block ==="
 
 _fc_install

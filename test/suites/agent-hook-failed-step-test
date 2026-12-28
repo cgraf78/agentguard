@@ -65,6 +65,10 @@ for ending in 'exit 126' 'exit 127' 'kill -9 $$' 'sleep 1.1; kill -9 $$' 'kill -
   _run_without 'gh auth token | cut -c1-3 | head -1' cut "$ending"
   _assert_eq "nobody knows what cut would leave: $ending" "2" "$HOOK_EXIT"
   _assert_contains "says why, cut: $ending" "$_UNKNOWN" "$HOOK_STDERR"
+  # sed says which variables hold a credential. Unchecked, a value counts as one.
+  SAMPLE_VALUE="ghp_$(printf 'q%.0s' {1..36})" _run_without 'env | cat' sed "$ending"
+  _assert_eq "nobody knows what the environment holds, sed: $ending" "2" "$HOOK_EXIT"
+  _assert_contains "says why, sed: $ending" "SAMPLE_VALUE" "$HOOK_STDERR"
 done
 _run_without "bash -c 'gh auth token | head -1'" head 'exit 126'
 _assert_contains "in the script of a shell" "$_UNKNOWN" "$HOOK_STDERR"
