@@ -139,6 +139,15 @@ POST_EDIT="$BIN_DIR/agent-hook-post-edit"
 PRE_SEARCH="$BIN_DIR/agent-hook-pre-search"
 SESSION_START="$BIN_DIR/agent-hook-session-start"
 
+# Prints a directory for the front of PATH where Bash itself runs the text of
+# guard cases: a case that names sudo reaches this stand-in, never the real one.
+_refused_sudo_bin() {
+  local dir
+  dir=$(_tmpdir) || return
+  printf '#!/bin/sh\n: >"%s"\nexit 1\n' "$dir/asked" >"$dir/sudo" && chmod +x "$dir/sudo" || return
+  printf '%s\n' "$dir"
+}
+
 _install_hook_fixture() {
   local install_dir="$1" hook
   shift
