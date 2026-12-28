@@ -134,6 +134,26 @@ _run_hook "$PRE_BASH" '{"tool_input":{"command":"exec rm -rf /tmp/somewhere"}}'
 _assert_eq "exec rm -rf /tmp/somewhere: exit 0" "0" "$HOOK_EXIT"
 _assert_contains "exec rm -rf /tmp/somewhere: warns" "WARNING" "$HOOK_STDERR"
 
+# Every spelling of the options and of the target counts. Each line is the only
+# test for one step of the check; the commands are only judged, never run.
+# shellcheck disable=SC2016,SC2088 # Text for the hook, which expands it.
+for _rm_command in \
+  'rm -Rf ~' 'rm -fR ~' 'rm -r --force ~' 'rm --recursive -f ~' 'rm ~ -rf' 'rm -r ~ -f' 'rm -rf -- ~' 'rm -rf -- ./x ~' \
+  'rm -rf ~ ./x' 'rm -rf ./x ~ ./y' 'rm -rf ./x; rm -rf ~' 'rm -rf ./x && rm -rf ~; rm -rf ./y' \
+  'rm -rf ~/x/..' 'rm -rf $HOME/x/..' 'rm -rf ~/x/../*' 'rm -rf ~/..' 'rm -rf ~/../*' 'rm -rf "$HOME"/../*' \
+  'rm -rf "${HOME:?}"' 'rm -rf "${HOME:?}"/*' 'rm -rf "${HOME:?not set}/"' 'rm -rf ${HOME:-/x}' 'rm -rf ${HOME?}/x/..' \
+  'rm -rf ~>/dev/null' 'rm -rf ~/>/dev/null 2>&1' 'rm -rf "$HOME">>log' 'rm --recursive --force>log ~' 'rm -rf>log ~' 'rm -rf / </dev/null'; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_rm_command" '{tool_input: {command: $c}}')"
+  _assert_eq "$_rm_command: exit 2" "2" "$HOOK_EXIT"
+  _assert_contains "$_rm_command: says why" "is never allowed" "$HOOK_STDERR"
+done
+# shellcheck disable=SC2016 # As above.
+for _rm_command in 'rm -rf ./x>/dev/null' 'rm -rf "${HOME:?}/x/y"' 'rm -rf "${HOMEDIR:?}"' 'rm -rf "${X:?}"/*' 'rm -rf ${HOME:+x}' \
+  'rm -rf "~>x"' 'rm -rf ~\>x' 'rm ~/x' 'rm -f ~/x' "echo 'rm -rf ~>x'"; do
+  _run_hook "$PRE_BASH" "$(jq -nc --arg c "$_rm_command" '{tool_input: {command: $c}}')"
+  _assert_eq "$_rm_command: exit 0" "0" "$HOOK_EXIT"
+done
+
 # Execution wrappers (nohup, nice, timeout) must not hide dangerous payloads.
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"nohup rm -rf /"}}'
 _assert_eq "nohup rm -rf /: exit 2" "2" "$HOOK_EXIT"

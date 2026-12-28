@@ -663,6 +663,38 @@ _hook_load_grep_mask() {
 }
 _grep_mask_clears() { _hook_lazy_call _hook_load_grep_mask _grep_mask_clears "$@"; }
 
+# Whether text $1 holds the name of a command whose use can be refused for the
+# harm it does, in any place.
+_pre_bash_names_guarded() {
+  case "$1" in
+    *git* | *rm* | *sudo* | *doas* | *kill* | *find* | *grep* | *chmod*) return 0 ;;
+  esac
+  return 1
+}
+
+# Set _PRE_BASH_JOINED to the fragments that read differently when their words end
+# where the shell ends them (see _fragment_joined), each behind a line break. The
+# guards judge them besides the others, so they can only add to what is found.
+#
+# Not for a command that holds `#` or `<<`: with a comment or a here-document its
+# fragments can hold lines of that text, and a `)` in one would make a command of
+# what follows. The guards judge these as they stand: line breaks within quotes are
+# spaces by now, so splitting again would find commands in plain text.
+_PRE_BASH_JOINED=''
+_pre_bash_join_fragments() {
+  local fragment joined glued='[^[:space:]<>&0-9][0-9]*[<>]|\$\('
+  _PRE_BASH_JOINED=''
+  case "$AGENTGUARD_CMD_TRIMMED" in *'#'* | *'<<'*) return 0 ;; esac
+  while IFS= read -r fragment; do
+    _agentguard_deadline_ok || break
+    # The second look at the names: one within a substitution was judged before.
+    if [[ "$fragment" =~ $glued ]] && _pre_bash_names_guarded "$fragment" &&
+      _fragment_joined "$fragment" joined && _pre_bash_names_guarded "$joined"; then
+      _PRE_BASH_JOINED+=$'\n'"$joined"
+    fi
+  done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+}
+
 _hook_run_guards() {
   _GUARD_GREP_RECURSIVE=0
   _GUARD_FIND_BLOCK=0
@@ -683,8 +715,11 @@ _hook_run_guards() {
 
   [ -n "${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}" ] || return 0
 
-  local frag cw word i grep_recursive
+  local frag cw word i grep_recursive fragments="$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
   local -a words=()
+
+  _pre_bash_join_fragments
+  fragments+="$_PRE_BASH_JOINED"
 
   while IFS= read -r frag; do
     [ -n "$frag" ] || continue
@@ -1011,7 +1046,7 @@ _hook_run_guards() {
           _GUARD_LONG_SLEEP=1
         ;;
     esac
-  done <<<"$_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE"
+  done <<<"$fragments"
 
   if _command_text_has_shell_expansion "$AGENTGUARD_CMD_TRIMMED" &&
     _may_author_commits "$AGENTGUARD_CMD_TRIMMED" &&
