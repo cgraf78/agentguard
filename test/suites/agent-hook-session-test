@@ -2505,7 +2505,7 @@ _session_end_titles() {
 # Claude keeps writing records after a /rename or auto-title, so at
 # SessionEnd the title is normally not the last line. Under jq 1.6 a per-line
 # `jq -e` check missed it and overwrote the existing title.
-SESSION_END_TITLE_NOT_LAST="$MOCK_END_DIR/title-not-last.jsonl"
+SESSION_END_TITLE_NOT_LAST="$MOCK_END_DIR/title not last.jsonl"
 cat >"$SESSION_END_TITLE_NOT_LAST" <<'JSONL'
 {"type":"user","message":{"content":"Existing title should be preserved."}}
 {"type":"custom-title","customTitle":"existing-title","sessionId":"sess-detect"}
@@ -2597,6 +2597,112 @@ _assert_file_exists "session-end: malformed lines without a title still name" \
   "$SESSION_END_NAME_MARKER"
 _assert_eq "session-end: malformed lines without a title get one title" \
   "1" "$(_session_end_title_count "$SESSION_END_MIXED_UNTITLED")"
+
+# A NUL byte, as a crash can leave in a file, makes grep call it binary.
+SESSION_END_NUL="$MOCK_END_DIR/nul.jsonl"
+printf '\0\0\n%s\n%s\n' \
+  '{"type":"custom-title","customTitle":"existing-title","sessionId":"sess-detect"}' \
+  '{"type":"user","message":{"content":"Later turn."}}' >"$SESSION_END_NUL"
+SESSION_END_NAME_MARKER="$MOCK_END_DIR/nul-named.log"
+_run_session_end_naming "$SESSION_END_NUL" "$SESSION_END_NAME_MARKER"
+_assert_file_missing "session-end: title in a file with NUL bytes skips naming" \
+  "$SESSION_END_NAME_MARKER"
+
+# Transcripts reach gigabytes, and jq needs more than the time of this hook for
+# such a file. It may get only the lines that can be a title, in the first check
+# and in the one before the name is written.
+SESSION_END_COUNT_DIR=$(_tmpdir)
+_install_hook_fixture "$SESSION_END_COUNT_DIR" agent-hook-session-end \
+  agent-hook-session-end-claude
+cp "$MOCK_END_DIR/bin/claude-session-name" "$SESSION_END_COUNT_DIR/bin/"
+SESSION_END_JQ_LINES="$SESSION_END_COUNT_DIR/jq-lines.log"
+cat >"$SESSION_END_COUNT_DIR/bin/jq" <<MOCK
+#!/usr/bin/env bash
+case " \$* " in
+  *inputs*custom-title*)
+    # A file named as an argument is one that jq reads as a whole.
+    for arg in "\$@"; do [ ! -f "\$arg" ] || echo "whole file" >>$(printf '%q' "$SESSION_END_JQ_LINES"); done
+    cat >$(printf '%q' "$SESSION_END_JQ_LINES.in")
+    grep -c "" $(printf '%q' "$SESSION_END_JQ_LINES.in") >>$(printf '%q' "$SESSION_END_JQ_LINES")
+    exec $(printf '%q' "$(command -v jq)") "\$@" <$(printf '%q' "$SESSION_END_JQ_LINES.in")
+    ;;
+esac
+exec $(printf '%q' "$(command -v jq)") "\$@"
+MOCK
+chmod +x "$SESSION_END_COUNT_DIR/bin/jq"
+SESSION_END_LONG="$SESSION_END_COUNT_DIR/long.jsonl"
+{
+  for i in {1..200}; do printf '{"type":"user","message":{"content":"Turn %s."}}\n' "$i"; done
+  printf '%s\n' '{"type":"user","message":{"content":"What is a custom-title?"}}'
+} >"$SESSION_END_LONG"
+SESSION_END_NAME_MARKER="$SESSION_END_COUNT_DIR/long-named.log"
+_run_session_end_naming "$SESSION_END_LONG" "$SESSION_END_NAME_MARKER" "$SESSION_END_COUNT_DIR"
+_assert_eq "session-end: a message with the word does not count as a title" \
+  "structured-title" "$(_session_end_titles "$SESSION_END_LONG")"
+_assert_eq "session-end: both checks give jq only lines with the word" "1 1 1 1" \
+  "$(paste -sd' ' "$SESSION_END_JQ_LINES")"
+
+# In a file of more than a megabyte the end is read first, and is enough when
+# the title is there. A title that stands only before it still counts.
+SESSION_END_BIG="$SESSION_END_COUNT_DIR/big.jsonl"
+awk 'BEGIN { for (i = 0; i < 1200; i++) printf "{\"type\":\"user\",\"message\":{\"content\":\"%01000d\"}}\n", i }' \
+  >"$SESSION_END_BIG.turns"
+SESSION_END_TITLE='{"type":"custom-title","customTitle":"existing-title","sessionId":"sess-detect"}'
+for place in first last; do
+  : >"$SESSION_END_JQ_LINES"
+  if [ "$place" = first ]; then
+    { printf '%s\n' "$SESSION_END_TITLE" && cat "$SESSION_END_BIG.turns"; } >"$SESSION_END_BIG"
+  else
+    { cat "$SESSION_END_BIG.turns" && printf '%s\n' "$SESSION_END_TITLE"; } >"$SESSION_END_BIG"
+  fi
+  SESSION_END_NAME_MARKER="$SESSION_END_COUNT_DIR/big-$place-named.log"
+  _run_session_end_naming "$SESSION_END_BIG" "$SESSION_END_NAME_MARKER" "$SESSION_END_COUNT_DIR"
+  _assert_file_missing "session-end: title $place in a large transcript skips naming" \
+    "$SESSION_END_NAME_MARKER"
+  case "$place" in first) lines='0 1' ;; *) lines=1 ;; esac
+  _assert_eq "session-end: title $place in a large transcript: lines read by jq" "$lines" \
+    "$(paste -sd' ' "$SESSION_END_JQ_LINES")"
+done
+
+# The end of the file begins inside a line. What is left of a broken one can
+# look like a title.
+{
+  printf 'broken %s\n' "$SESSION_END_TITLE"
+  head -c $((1000000 - ${#SESSION_END_TITLE} - 1)) "$SESSION_END_BIG.turns"
+} >"$SESSION_END_BIG"
+SESSION_END_NAME_MARKER="$SESSION_END_COUNT_DIR/cut-named.log"
+_run_session_end_naming "$SESSION_END_BIG" "$SESSION_END_NAME_MARKER" "$SESSION_END_COUNT_DIR"
+_assert_file_exists "session-end: the rest of a cut line does not count as a title" \
+  "$SESSION_END_NAME_MARKER"
+
+# Settings and functions of the user's own shell must not change the lines.
+SESSION_END_NAME_MARKER="$MOCK_END_DIR/grep-options-named.log"
+(
+  export GREP_OPTIONS='--color=always -n'
+  # shellcheck disable=SC2329 # The hook would call it.
+  grep() { command grep -n "$@"; }
+  export -f grep
+  _run_session_end_naming "$SESSION_END_TITLE_NOT_LAST" "$SESSION_END_NAME_MARKER"
+)
+_assert_file_missing "session-end: grep settings do not hide a title" \
+  "$SESSION_END_NAME_MARKER"
+
+# A failed look at the transcript is no proof that it has no title.
+SESSION_END_NO_GREP_DIR=$(_tmpdir)
+_install_hook_fixture "$SESSION_END_NO_GREP_DIR" agent-hook-session-end \
+  agent-hook-session-end-claude
+cp "$MOCK_END_DIR/bin/claude-session-name" "$SESSION_END_NO_GREP_DIR/bin/"
+cat >"$SESSION_END_NO_GREP_DIR/bin/grep" <<MOCK
+#!/usr/bin/env bash
+case " \$* " in *custom-title*) exit 2 ;; esac
+exec $(printf '%q' "$(command -v grep)") "\$@"
+MOCK
+chmod +x "$SESSION_END_NO_GREP_DIR/bin/grep"
+SESSION_END_NAME_MARKER="$SESSION_END_NO_GREP_DIR/no-grep-named.log"
+_run_session_end_naming "$SESSION_END_TITLE_NOT_LAST" "$SESSION_END_NAME_MARKER" \
+  "$SESSION_END_NO_GREP_DIR"
+_assert_file_missing "session-end: no name when the transcript cannot be searched" \
+  "$SESSION_END_NAME_MARKER"
 
 # An empty transcript is not titled, so it reaches the real namer, which
 # finds no user messages: no model call and nothing appended. A wrapper
