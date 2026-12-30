@@ -88,7 +88,9 @@ _hook_status_tool() {
 # `; exit ${PIPESTATUS[0]}`, and a pipe after an earlier `set -o pipefail` or
 # `setopt pipefail`. A lone `&` is the business of the detach advice, and a
 # closing keyword (`done`, `fi`, `}`) or `then` ends the judgment.
-_HOOK_STATUS_PIPEFAIL_RE='^(set[[:space:]]+-[A-Za-z]*o[[:space:]]+pipefail|setopt[[:space:]]+pipefail)([[:space:]]|$)'
+# Other options may stand before it in the same `set`, each on its own
+# (`set -e -o pipefail`) or in one word (`set -euo pipefail`).
+_HOOK_STATUS_PIPEFAIL_RE='^(set([[:space:]]+([-+][A-Za-z]*o[[:space:]]+[a-z]+|[-+][A-Za-z]+))*[[:space:]]+-[A-Za-z]*o[[:space:]]+pipefail|setopt[[:space:]]+pipefail)([[:space:]]|$)'
 # shellcheck disable=SC2016 # Literal `$?` and `${PIPESTATUS[0]}` patterns.
 _HOOK_STATUS_EXIT_RE='^exit([[:blank:]]+"?\$(\?|\{\?\}|\{PIPESTATUS\[0\]\})"?)?[[:blank:]]*([;&|)#'$'\n'']|$)'
 
