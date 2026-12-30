@@ -237,6 +237,87 @@ for cmd in 'grep -rn X a.py' 'grep -rn X a.py b.py' 'grep -n X -r file.py' 'grep
   _grep_blocked "$cmd" "grep -r over files"
 done
 
+# Three forms in which the scan of the words takes a `-r` for grep's. Each list
+# of forms that pass is followed by their recursive neighbours.
+_grep_allowed() {
+  _grep_case "$1"
+  _assert_eq "$2: not blocked: $1" "0" "$GREP_EXIT"
+}
+
+# git's own grep, in an assignment. It is a word of `f=$(git ...`, not a command.
+for cmd in 'f=$(git grep -r foo)' 'f=$(git grep -r foo -- src | head -3)' 'f=`git grep -r foo`' \
+  'f=$(git grep -r foo; echo done)' 'if f=$(git grep -r foo | head); then echo "$f"; fi' \
+  'for d in a b; do f=$(git grep -r foo "$d" | head -1); done' 'f=$(sl grep -r tip "a b\|c" src | head)' \
+  'f=$(hg grep -r tip foo)' $'cd src\nf=$(git grep -r foo | head -1)\necho "$f"' "f=\$(git grep -r 'foo\$')"; do
+  _grep_allowed "$cmd" "git grep in an assignment"
+done
+for cmd in 'f=$(grep -r foo .)' 'f=$(command grep -r foo .)' 'f=$(X=1 grep -r foo .)' 'f=$( grep -r foo .)' \
+  'f=$(nice -n 5 grep -r foo .)' 'f=`command grep -r foo .`' 'f=$(git log | xargs grep -r foo)' \
+  'f=$(git grep foo; grep -r foo .)' $'f=$(true\ngrep -r foo .)' 'f=$(git) grep -r foo .' \
+  'f=`git` grep -r foo .' "f='\$(git' grep -r foo ." 'f="\$(git" grep -r foo .' 'f=\$\(git grep -r foo .' \
+  'f=$(git grep foo) grep -r x .' 'f=`git grep foo` grep -r x .' 'f=$(git grep foo $(command grep -r x .))' \
+  $': # note\ngrep -r foo . f=$(git grep x)' 'f=$(busybox grep -r foo .)' 'f=$(- grep -r foo .)' 'f=$(git/run grep -r foo .)' \
+  "bash -c 'f=\$(git grep foo) grep -r x .'" $': # note\nf=$(git grep foo) grep -r x .'; do
+  _grep_blocked "$cmd" "grep -r in or beside an assignment"
+done
+# Past two nesting levels nothing shows a second command, so the block stays.
+for cmd in $'a=$(b=$(c=$(git\ngrep -r foo .)))' $'git grep -r foo .; a=$(b=$(c=$(git\ngrep -r foo .)))' \
+  $'bash -c \'bash -c "f=\\$(git grep -r foo\ngrep -r x .)"\'' \
+  "bash -c 'f=\$(git grep -r foo -- \$(find src) README)'" \
+  $'bash -c \'f=$(git grep -r foo\nfind src)\'' "bash -c \$'f=\$(git grep -r foo\\nfind src)'" \
+  "bash -c f\$'=\$(git grep -r foo\\ngrep -r x .)'" "bash -c :\$';f=\$(git grep -r foo\\nfind /tmp/x)'" \
+  "env -S 'bash -c \"f=\\\$(git grep -r foo\\ngrep -r x .)\"'" 'f=$(git grep -r foo ${ find /tmp/x; })' \
+  $'echo $(bash -c \'f=\'"\\$(git grep -r foo\ngrep -r x .)")'; do
+  _grep_case "$cmd"
+  _assert_eq "a second command behind git grep: blocked: $cmd" "2" "$GREP_EXIT"
+done
+
+# An option of xargs. grep's own still count.
+for cmd in 'ls | xargs -r grep -l foo' 'ls | xargs -0r command grep foo' 'ls | xargs -r -n1 /bin/grep foo' \
+  'ls | xargs -0 -r -n 1 grep foo' 'ls | xargs --no-run-if-empty -r -P 4 grep foo' \
+  'f=$(ls | xargs -r grep -l foo | head -1)' 'ls | xargs -r grep "\-r"'; do
+  _grep_allowed "$cmd" "-r of xargs"
+done
+for cmd in 'ls | xargs grep -r foo' 'ls | xargs -r grep -r foo' 'ls | xargs -r grep foo -r' \
+  'ls | xargs -r command grep -nR foo' 'ls | xargs -r grep --recursive foo' \
+  'ls | xargs --eof grep -r grep .' 'ls | xargs -r --max-lines grep -r grep .' \
+  'echo n | xargs -r -I e grep -er foo .' 'ls | xargs -r -n grep -r grep .' 'ls | xargs -r nice grep -nR foo' \
+  'ls | xargs -r grep -d recurse foo'; do
+  _grep_blocked "$cmd" "grep -r behind xargs"
+done
+
+# A pattern: within double quotes the shell keeps the backslash of `\-`.
+for cmd in 'grep -a -i "\-c \|error\|word" f' 'grep "\-r" f' 'grep -n "\-\-recursive" f' \
+  'grep -E "\->|error" f' 'grep -e "x" -e "\-r" f' 'head f | grep -v "\-R"' 'grep "\-r \"x\" \$HOME \\" f' \
+  'n=$(head f | grep -c "\-r")' "grep \"\\-r\" f | grep -v 'x\$'" 'grep "\-r ${x}" "$f" 2>/dev/null'; do
+  _grep_allowed "$cmd" "pattern with a kept backslash"
+done
+for cmd in 'grep \-r foo .' 'grep ""\-r foo .' "grep ''\\-r foo ." 'grep "\-x" \-r .' 'grep "\-x" -r .' \
+  'grep "a\"" \-r .' "grep \$'a\\'' \\-r ." "grep \$'\"' \\-r . \$'\"'\\'" "grep \$'a\\'' \"\\-x\" \\-r . \$'\\''" \
+  'grep "\\" \-r .' 'grep "-r" foo .' 'grep "\-x" -"r" .' 'grep "\-x" --recursive .' \
+  'grep "\-x" -{i,r} .' 'grep "\-x" -e -{i,r} foo .' 'grep "\-x" --regexp -e -r .' 'grep "\-x" > -e -r foo .' \
+  $'grep "\\-x" -e\r -r foo .' $'grep "\\-x"\t-r .' $'grep "\\-x" "-n\\\nr" .' "grep \"\\-x\" \$'-\\x6er' ." \
+  'grep "$(echo ")")" "\-x" \-r .' 'grep "$(echo " ")" "\-x" \-r .' 'grep "\-x" "$(echo "a")" -r .' 'grep "${x:-" "\-r "}" -r .' \
+  'grep ""\-r "\-x" .' 'grep "\-x" f) -r .' 'grep -e "-r" "\-x" f' "grep \"\\-x \$(echo '\"')\" -r . \"\$(echo '\"')\"" \
+  "grep \"\\-x \${x:-'\"'}\" -r . \"\${x:-'\"'}\"" $'grep "\\\n"\\-r "\\-r" .' \
+  $'grep "\\-r" f # it\'s\ngrep -r foo .' \
+  $'grep "$x\\\n"\\-r "\\-r" .' $'grep "${x}\\\n"\\-r "\\-r" .' 'grep "\-r" -d recurse .' \
+  'grep "\-r" "-id" recurse .' 'grep "\-r" --directories=recurse .' 'grep "\-r" --dereference-recursive .' \
+  'grep "\-r" {-r,x} .' "grep \"\\-r\" \$'\\x2dr' ."; do
+  _grep_blocked "$cmd" "option beside a kept backslash"
+done
+# The same text elsewhere in the command proves nothing about the hidden one.
+for cmd in $': "c=$(git grep -r foo .)"; a=$(b=$(c=$(git\ngrep -r foo .)))' \
+  $': \'f=$(git grep -r foonfind src)\'; bash -c $\'f=$(git grep -r foo\\nfind src)\'' \
+  $': \'f=$(git grep -r foo grep -r x .)\'; bash -c \'bash -c "f=\\$(git grep -r foo\ngrep -r x .)"\'' \
+  $'grep " "\\-r "\\-r" .; grep "\\\n"\\-r "\\-r" .'; do
+  _grep_case "$cmd"
+  _assert_eq "hidden command with a look-alike: blocked: $cmd" "2" "$GREP_EXIT"
+done
+# A long command keeps its block: the forms are matched in one step.
+_grep_blocked "grep \"\\-r\" $(printf 'f%.0s' $(seq 4200))" "long fragment"
+_grep_blocked "f=\$(git grep -r foo); : $(printf 'f%.0s' $(seq 66000))" "long command"
+
 # The substitution scanner must agree with the payload extractor on where
 # substitutions are: each masked span is a payload the guards classify. (The
 # extractor also reads `<(` inside double quotes as a substitution; the mask

@@ -56,9 +56,10 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   `hook-helpers.sh` are stubs that load the module and call again. Bash parses
   a whole file on every source, so code most hook calls never run stays out
   of `hook-helpers.sh`. `hook-grep-mask.sh` (the `grep -r` guard's
-  substitution mask) is likewise loaded by `agent-hook-pre-bash` only when a
-  grep with a substitution already looks recursive; a module that fails to
-  load blocks the call as an internal error. The same holds for
+  second look, which can only lift a stop) is likewise loaded by
+  `agent-hook-pre-bash` only when a grep already looks recursive and has a form
+  that the plain scan can misread; a module that fails to load blocks the call
+  as an internal error. The same holds for
   `guard-credential-print.sh`, which refuses commands that would print a
   credential; it loads for a command that names a place holding some, and
   reads its pipelines with `shell-pipelines.awk`. Extensions may call the stubbed
