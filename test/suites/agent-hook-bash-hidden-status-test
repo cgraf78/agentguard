@@ -220,9 +220,18 @@ _ask claude "git pr-land 12 | tail; echo '${_pad// /x}${_pad:0:100}'"
 _assert_eq "over 8 KiB: no advice" '0 none' "$ANSWER"
 _ask claude "git pr-land 12 | tail; echo '${_pad:0:4100}'"
 _assert_eq "4100 characters: judged" '0 note git pr-land' "$ANSWER"
-_wide="${_pad:0:4100}"
-_ask claude "git pr-land 12 | tail; echo '${_wide// /é}'"
-_assert_eq "4100 characters of two bytes: no advice" '0 none' "$ANSWER"
+# The C locale of Android counts characters, so the limit is wider there.
+if [ "$(
+  LC_ALL=C
+  _wide=é
+  printf '%s' "${#_wide}"
+)" = 2 ]; then
+  _wide="${_pad:0:4100}"
+  _ask claude "git pr-land 12 | tail; echo '${_wide// /é}'"
+  _assert_eq "4100 characters of two bytes: no advice" '0 none' "$ANSWER"
+else
+  echo "  SKIP: a limit in bytes (the C locale counts characters here)"
+fi
 
 echo ""
 echo "=== pre-bash: the advice never refuses a call by itself ==="
