@@ -2112,6 +2112,70 @@ _hook_load_code_fragments() {
   _HOOK_CODE_FRAGMENTS_TEXT="$text"
 }
 
+# _hook_fragment_place ARRAY INDEX
+#   Find where the hook's command text holds fragment INDEX of the array named
+#   ARRAY, a list of its executable fragments in order. Store the text before
+#   it (from the previous match of the same text on, so read only its end) in
+#   _HOOK_FRAGMENT_BEFORE and the text after it, leading blanks and line
+#   continuations skipped, in _HOOK_FRAGMENT_AFTER; return 1 when there is none
+#   or _AGENTGUARD_DEADLINE has passed.
+#
+#   A plain text check; quoting tricks can fool it, which only matters for
+#   contrived commands. The classifier lists a command substitution's commands
+#   both among the outer command's pieces and again on their own, so
+#   `f=$(a | grep x | head)` lists `grep x` twice for its one occurrence; a
+#   listing past the last occurrence on the line is judged by that last
+#   occurrence. Text that runs on into another word is a longer command sharing
+#   this prefix (`grep x file` for `grep x`, or `echo "grep x"`), not an
+#   occurrence. Only when none is left does one that ends a quote count, for a
+#   pipeline in `bash -c "cat f | grep x"`.
+_hook_fragment_place() {
+  # Prefixed locals: ARRAY names a variable in the caller's scope.
+  local _hfp_item="$1[$2]" _hfp_index="$2" _hfp_fragment _hfp_rest _hfp_gap _hfp_after _hfp_k
+  local _hfp_before='' _hfp_found='' _hfp_quoted='' _hfp_quoted_after='' _hfp_occurrence=0
+  _hfp_fragment=${!_hfp_item}
+  for ((_hfp_k = 0; _hfp_k < _hfp_index; _hfp_k++)); do
+    _hfp_item="$1[$_hfp_k]"
+    [ "${!_hfp_item}" = "$_hfp_fragment" ] && _hfp_occurrence=$((_hfp_occurrence + 1))
+  done
+  _hfp_rest=$AGENTGUARD_CMD_TRIMMED
+  _hfp_k=-1
+  while [ "$_hfp_k" -lt "$_hfp_occurrence" ] && [[ "$_hfp_rest" == *"$_hfp_fragment"* ]]; do
+    _hfp_gap=${_hfp_rest%%"$_hfp_fragment"*}
+    # By length: `${rest#*"$fragment"}` takes time by the square of the text, in
+    # one step that the time limit cannot interrupt.
+    _hfp_rest=${_hfp_rest:${#_hfp_gap}+${#_hfp_fragment}}
+    _hfp_after=$_hfp_rest
+    while :; do
+      _agentguard_deadline_ok || return 1
+      _hfp_after=${_hfp_after#"${_hfp_after%%[![:blank:]]*}"}
+      [[ "$_hfp_after" == $'\\\n'* ]] || break
+      _hfp_after=${_hfp_after:2}
+    done
+    # A line continuation is a blank; `#` starts a comment only after one.
+    case "$_hfp_after" in
+      '#'*) [ "$_hfp_after" != "$_hfp_rest" ] || continue ;;
+      '' | [\|\&\;\)\`]* | $'\n'*) ;;
+      [\"\']*)
+        _hfp_quoted=$_hfp_gap
+        _hfp_quoted_after=$_hfp_after
+        continue
+        ;;
+      *) continue ;;
+    esac
+    _hfp_before=$_hfp_gap
+    _hfp_found=$_hfp_after
+    _hfp_k=$((_hfp_k + 1))
+  done
+  if [ "$_hfp_k" -lt 0 ]; then
+    [ -n "$_hfp_quoted" ] || return 1
+    _hfp_before=$_hfp_quoted
+    _hfp_found=$_hfp_quoted_after
+  fi
+  _HOOK_FRAGMENT_BEFORE=$_hfp_before
+  _HOOK_FRAGMENT_AFTER=$_hfp_found
+}
+
 _agentguard_command_fact_is_executable() {
   local command="$1"
 

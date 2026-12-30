@@ -215,6 +215,18 @@ turn ends; a subagent's own Stop enforces nothing.
   Code under `AGENTGUARD_WATCH_BLOCK=1` and a warning elsewhere: in the
   foreground the watcher dies at the tool timeout, and in the background
   post-bash sees the call before the push or the new pull request exists.
+- **pre-bash, hidden exit status**: a pipe, `;`, `||`, or a later line after
+  `git pr-watch --wait`, `git pr-land`, or `git pr-land-stack` (also their
+  dashed forms) hands the call another command's exit status, so `| tail` or
+  `; echo $?` can make a red check or a failed merge read as success. Such a
+  watcher, and such a merge that runs in the background, gets a warning that
+  says how to launch it next time. A background watcher on Claude Code is
+  blocked instead under `AGENTGUARD_WATCH_BLOCK=1`, since nothing has run yet.
+  A merge in the foreground has its output in front of the agent: only a pipe
+  gets a note, once per prompt. No advice when the status still arrives:
+  `&&`, a redirection, `|| exit`, `; exit $?`, `; rc=$?; ...; exit $rc`, an
+  earlier `set -o pipefail`, or `; exit ${PIPESTATUS[0]}`. A command over
+  8 KiB is not judged.
 - Everything fails open: unreadable or untrusted state, or an unwritable
   session dir, means less enforcement, never a stuck turn.
 
@@ -238,7 +250,7 @@ Read from the hook environment, which an agent's tool shell cannot change:
 | Variable | Effect |
 | --- | --- |
 | `AGENTGUARD_WATCH=0` | turns recording, re-arming, forgetting, Stop checks, and launch advice off |
-| `AGENTGUARD_WATCH_BLOCK=1` | Stop blocks once per record, re-arm, or non-stall watcher exit (Claude Code), and launch advice blocks |
+| `AGENTGUARD_WATCH_BLOCK=1` | Stop blocks once per record, re-arm, or non-stall watcher exit (Claude Code), and launch advice blocks (for a hidden exit status, only for a background watcher on Claude Code) |
 | `AGENTGUARD_PR_WATCH_HINT` | replaces the pull-request watching advice in the post-bash reminder and the Stop message |
 
 ## Pull-request recognition (post-bash)
@@ -400,6 +412,7 @@ clean; all but the classifier-based ones (marked Bash 4) run under Bash 3.2.
 | `_hook_watch_collect` | fills `_HOOK_WATCH_UNMET` with `<tool-id> <key>` entries |
 | `_hook_watch_claim_block <tool-dir> <key>` | claims the one Stop block per record or re-arm |
 | `_hook_watch_launch <option>[\|<option>...] <command> [<subcommand>]` | pre-bash only (needs the command classifier): whether the command runs a watcher with one of the options; sets `_HOOK_WATCH_DETACHED` |
+| `_hook_status_advice <resolver> <key>` | pre-bash only (needs the command classifier; load it with `_hook_load_hidden_status`): the hidden exit status advice above for an extension's own tools and wrappers, see below |
 | `_hook_gh_pr_key_scope <url>` | prints `<key> <scope>` for a pull-request URL and sets `_HOOK_GH_PR_KEY`, `_HOOK_GH_PR_SCOPE`, `_HOOK_GH_PR_NUMBER` |
 | `_hook_gh_watch_pass <command-text> <output> <status\|-> <background\|-> [<watch-command>]` | Bash 4. The post-bash watch pass, the same code post-bash runs on the agent's own command: judges `<command-text>` (lines of shell) and, for a successful command, records created pull requests from the bare URL lines in `<output>`, re-arms after `gh pr ready\|reopen\|update-branch` and pushes (a push is also parsed with the hook payload's stderr), forgets after `gh pr merge\|close` under the conditions above (`AGENTGUARD_CMD_TRIMMED` must pass the same command-text check as `<command-text>`), and reminds as described above. `<status>` and `<background>` (`1` or `0`) may be `-` to read them from the hook payload. A `<status>` the caller passes counts as known, so a `0` lets a merge or close forget: pass `-` unless you know the unwrapped command's own exit status. `<watch-command>` (default `git pr-watch --wait`) is what the reminders and the stored hint recommend; recording still needs `git-pr-watch` on `PATH`. Fails, doing nothing, when the text runs no command that starts checks and none that ends a pull request it names (see Forget); such a merge or close alone gives no checks-started reminder, but unknown or unproven status may produce the one-shot reconciliation advice described above. Skips the general reminder when `_HOOK_GH_WATCH_REMINDED` is already set. Sets `_HOOK_GH_WATCH_LABELS` (labels recorded or re-armed), `_HOOK_GH_WATCH_PASS_REMINDED` (this call reminded; reset at entry), and `_HOOK_GH_WATCH_REMINDED` after any reminder and when it decided none is due (checks started only by re-arms a proven merge or close in the same command then ended) |
 | `_hook_gh_watch_chain <variable>` | pre-bash only (needs the command classifier): stores in the named variable the first command in the hook's command that records or re-arms a pull request (`git push`, `git pr-open\|pr-submit\|pr-restack\|pr-sync-stack`, `gh pr create\|new\|ready\|reopen\|update-branch`) and succeeds; fails when there is none. Lets an extension advise against chaining a watcher behind such a command |
@@ -451,6 +464,52 @@ One that wraps a push re-arms with the output of `_hook_gh_push_scopes`
 passed to `_hook_watch_rearm "$_HOOK_GH_PR_TOOL_DIR"`. An overlay-defined
 kind uses its own tool dir, keys (`EXAMPLE-12`, say), scope or `-`, and
 watcher basename.
+
+### Hidden exit status: other tools and wrappers
+
+pre-bash itself speaks only for the `git pr-*` tools in command position. An
+extension adds its own tools with their traits, gives the simple commands of
+the call, and says with a resolver which of them run a tool of the list:
+
+```bash
+_example_tool() {
+  local text="${_HOOK_STATUS_FRAGMENTS[$1]}"
+  case "$text" in
+    example-wait*) _hook_status_tool "$text" ;;
+    'via '*)
+      _hook_status_tool "${text#via }" || return 1
+      _HOOK_STATUS_NAME="via $_HOOK_STATUS_NAME"
+      ;;
+    *) return 1 ;;
+  esac
+}
+_hook_load_command_classifier && _hook_load_hidden_status || return 0
+_hook_status_add_tool example-wait wait,poll
+_HOOK_STATUS_FRAGMENTS=()
+while IFS= read -r fragment; do
+  [ -z "$fragment" ] || _HOOK_STATUS_FRAGMENTS+=("$fragment")
+done < <(_hook_executable_fragments "$AGENTGUARD_CMD_TRIMMED")
+_hook_status_advice _example_tool example-note
+```
+
+- `_hook_status_tool <command>` succeeds when the simple command runs a tool of
+  the list in a form that is judged, and sets `_HOOK_STATUS_WORD` (its name in
+  the list) and `_HOOK_STATUS_NAME` (the name in the advice), which the resolver
+  may change. A resolver must refuse a `git pr-*` tool without a wrapper, or the
+  call gets two messages.
+- The traits are explained in `hidden-status.sh`: `wait` (a watcher, judged with
+  `--wait` or `-w`), `poll` (without it too), `block` (a background launch on
+  Claude Code is blocked even without `AGENTGUARD_WATCH_BLOCK=1`), `act` (never
+  told to run again), and `result` (an `act` tool that ends with a `result:`
+  line).
+- `<key>` limits the note about a pipe to one per prompt. Nothing is said when a
+  guard already blocked the call, when this advice warned about it already (an
+  extension speaks before pre-bash itself), or under `AGENTGUARD_WATCH=0`. The
+  limits of 8 KiB and two seconds hold for pre-bash itself; an extension sets
+  its own.
+- `_hook_fragment_place <array> <index>` finds a simple command in the text of
+  the call and stores what stands before and after it in `_HOOK_FRAGMENT_BEFORE`
+  and `_HOOK_FRAGMENT_AFTER`.
 
 ## Documented gaps
 

@@ -36,6 +36,7 @@ program	lib/agentguard/guard-edit.sh
 program	lib/agentguard/guard-limit.sh
 program	lib/agentguard/guard-mcp.sh
 program	lib/agentguard/guard-search.sh
+program	lib/agentguard/hidden-status.sh
 program	lib/agentguard/hook-command-classifier.sh
 program	lib/agentguard/hook-edit-lint.sh
 program	lib/agentguard/hook-helpers.sh
@@ -74,6 +75,7 @@ program	test/suites/agent-hook-bash-find-grep-test
 program	test/suites/agent-hook-bash-gate-test
 program	test/suites/agent-hook-bash-guards-test
 program	test/suites/agent-hook-bash-hidden-lines-test
+program	test/suites/agent-hook-bash-hidden-status-test
 program	test/suites/agent-hook-bash-hostile-input-test
 program	test/suites/agent-hook-bash-nested-scripts-test
 program	test/suites/agent-hook-bash-output-scan-test

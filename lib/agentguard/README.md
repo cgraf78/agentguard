@@ -94,6 +94,10 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
 - `runners.sh` (`_agentguard_is_runner`, which reads the user's list of
   commands that run other commands) is internal to
   `hook-command-classifier.sh` and `guard-bash.sh`.
+- `hidden-status.sh` (advice about a pipe or a later command that hides the exit
+  status of a watcher or a merge) is loaded lazily through
+  `_hook_load_hidden_status`. Extensions add their own tools and wrappers to it;
+  see `docs/watch-protocol.md`.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,

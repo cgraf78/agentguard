@@ -1175,6 +1175,7 @@ esac
 # (tool_input.run_in_background), so the foreground warning is Claude's;
 # Codex keeps long processes as polled sessions. A detached run is wrong
 # everywhere. Advice by default; AGENTGUARD_WATCH_BLOCK=1 blocks instead.
+_PRE_BASH_WATCH_ADVISED=''
 _pre_bash_watch_advice() {
   local agent how message='' chain='' block=1
   _hook_flag_disabled "${AGENTGUARD_WATCH:-}" && return 0
@@ -1216,6 +1217,7 @@ _pre_bash_watch_advice() {
     fi
   fi
   [ -n "$message" ] || return 0
+  _PRE_BASH_WATCH_ADVISED=1
   if [ "$block" = 1 ] && _hook_flag_enabled "${AGENTGUARD_WATCH_BLOCK:-}"; then
     _hook_block "$message"
   else
@@ -1234,7 +1236,42 @@ esac
 _pre_bash_check_deadline
 unset _AGENTGUARD_DEADLINE
 
+# --- Exit status hidden from the agent ---
+# A pipe, `;`, `|| true`, or a later line after a watcher or a merge gives the
+# agent another command's exit status (lib/agentguard/hidden-status.sh). Judged
+# here, but said after the extensions, so that nothing they say about the call
+# is lost: this advice is silent once the call is blocked. It is silent as well
+# when the launch advice above already told the agent to run the watcher alone.
+#
+# It is advice and must never be the reason that a call takes too long. So it
+# comes after the last look at the deadline, and gives up after two seconds of
+# its own. A command over 8 KiB gets none: some of the text searches take time by
+# the square of the length, in steps that no deadline can interrupt.
+_pre_bash_judge_hidden_status() {
+  local fragment _AGENTGUARD_DEADLINE=$((SECONDS + 2))
+  # The size check above counted the bytes.
+  [ "$_PRE_BASH_BYTES" -le 8192 ] && _hook_load_hidden_status || return 0
+  _HOOK_STATUS_FRAGMENTS=()
+  while IFS= read -r fragment; do
+    [ -z "$fragment" ] || _HOOK_STATUS_FRAGMENTS+=("$fragment")
+  done <<<"${_HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE:-}"
+  # An extension that judges its own tools replaces what is found here.
+  _hook_status_judge _hook_status_direct && _PRE_BASH_HIDDEN_STATUS=("${_HOOK_STATUS_FOUND[@]}")
+}
+# Builtin matches keep every command without a tool name and an operator free
+# of it.
+_PRE_BASH_HIDDEN_STATUS=()
+case "$AGENTGUARD_CMD_TRIMMED" in
+  *pr-watch*-w* | *pr-land*)
+    case "$AGENTGUARD_CMD_TRIMMED" in
+      *'|'* | *';'* | *$'\n'*) [ -n "$_PRE_BASH_WATCH_ADVISED" ] || _pre_bash_judge_hidden_status ;;
+    esac
+    ;;
+esac
+
 # Agents give this guard 600 seconds.
 _hook_limit_time 540
 _hook_source_extensions
+[ "${#_PRE_BASH_HIDDEN_STATUS[@]}" -eq 0 ] ||
+  _hook_status_say hidden-status-note "${_PRE_BASH_HIDDEN_STATUS[@]}"
 _hook_finish
