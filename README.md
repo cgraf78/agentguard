@@ -822,7 +822,12 @@ To add a new managed agent runtime:
   them with `bash -c`. It warns when `git pr-watch --wait` is launched
   detached (`&`, nohup, setsid, disown), and on Claude Code when it runs in
   the foreground without `run_in_background`, because either way nobody
-  receives the watcher's result; `AGENTGUARD_WATCH_BLOCK=1` blocks instead
+  receives the watcher's result; `AGENTGUARD_WATCH_BLOCK=1` blocks instead.
+  It also warns when a pipe or a later command hides the exit status of
+  `git pr-watch --wait`, as in `git pr-watch --wait 12; echo done`, or that of a
+  `git pr-land` or `git pr-land-stack` in the background; in the foreground,
+  where their output is seen, only a pipe such as `git pr-land 12 | tail`
+  gets a note
   (see [watch obligations](docs/watch-protocol.md)).
 
 - <a id="printed-credentials"></a>`agent-hook-pre-bash` also refuses a command that would print a credential,

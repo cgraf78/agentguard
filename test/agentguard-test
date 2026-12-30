@@ -170,6 +170,7 @@ runtime_shell_files=(
   "$root/lib/agentguard/guard-limit.sh"
   "$root/lib/agentguard/guard-mcp.sh"
   "$root/lib/agentguard/guard-search.sh"
+  "$root/lib/agentguard/hidden-status.sh"
   "$root/lib/agentguard/hook-command-classifier.sh"
   "$root/lib/agentguard/hook-edit-lint.sh"
   "$root/lib/agentguard/hook-helpers.sh"

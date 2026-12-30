@@ -1,0 +1,408 @@
+#!/usr/bin/env bash
+# agent-hook-bash-hidden-status-test — pre-bash advice about a pipe or a later
+# command that hides the exit status of a watcher or a merge
+# (lib/agentguard/hidden-status.sh), and its use by a hook extension.
+
+# shellcheck disable=SC1090,SC1091,SC2016,SC2034 # dynamic sources, literal text of commands, dynamic-scope arrays
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+unset AGENTGUARD_WATCH AGENTGUARD_WATCH_BLOCK
+_mock_home
+export AGENTGUARD_TELEMETRY=0
+
+HOOK="$BIN_DIR/agent-hook-pre-bash"
+STATUS_ENV=()
+_seq=0
+
+# Asks HOOK for agent $1 about command $2, run in the background when $3 is
+# true, in a session of its own unless SAME_PROMPT is set. Stores
+# "<exit> <kind>[ <tool>]" in ANSWER: `block` and `warn` for a hidden status,
+# `note` for a pipe that may cut the output, else `none`. Commands are text only.
+_ask() {
+  local agent="$1" command="$2" background="${3:-false}" kind=none tool
+  [ -n "${SAME_PROMPT:-}" ] || _seq=$((_seq + 1))
+  local _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID="$TEST_SID-status-$_seq"
+    TMPDIR="$TEST_TMPDIR"
+    AGENTGUARD_NAME="$agent"
+    CODEX_THREAD_ID=
+    ${STATUS_ENV[@]+"${STATUS_ENV[@]}"}
+  )
+  _run_hook_env "$HOOK" "$(jq -nc --arg c "$command" --argjson bg "$background" \
+    '{tool_input:{command:$c,run_in_background:$bg}}')"
+  case "$HOOK_STDERR" in
+    *'internal error'* | *'command not found'* | *'unbound variable'*) kind=internal-error ;;
+    *'` alone: it '*) kind=block ;;
+    *'This run continues'*) kind=warn ;;
+    *'the pipe may cut its'*) kind=note ;;
+  esac
+  tool=$(printf '%s\n' "$HOOK_STDERR" |
+    sed -nE 's/^(BLOCKED: run|WARNING:) `([^`]*)` (alone: it|is piped|is followed) .*/ \2/p')
+  ANSWER="$HOOK_EXIT $kind$tool"
+}
+
+# _expect WANT AGENT COMMAND [BACKGROUND]
+_expect() {
+  local want="$1"
+  shift
+  _ask "$@"
+  _assert_eq "$1 bg=${3:-false}: $2" "$want" "$ANSWER"
+}
+
+echo ""
+echo "=== pre-bash: a hidden exit status is named ==="
+
+WATCH='0 warn git pr-watch --wait'
+for _command in \
+  'git pr-watch --wait 12 | tail -5' \
+  'git pr-watch -w 12 2>&1 | tail -5' \
+  'git-pr-watch --wait 12 |& tail' \
+  '/opt/tools/git-pr-watch --wait 12 | tail' \
+  'git -C /tmp/repo pr-watch --wait 12 | tail' \
+  'timeout 600 git pr-watch --wait 12 | tee /tmp/log' \
+  'env A=1 git pr-watch --wait 12 | tail' \
+  'git pr-watch --wait 12; echo $?' \
+  'git pr-watch --wait 12; rc=$?; echo "rc=$rc"' \
+  'git pr-watch --wait 12 || true' \
+  'git pr-watch --wait 12 &>/tmp/log; cat /tmp/log' \
+  $'git pr-watch --wait 12\necho done' \
+  $'git pr-watch --wait 12 # a | b\necho done' \
+  $'git pr-watch --wait 12 \\\n | tail' \
+  'git pr-watch --wait 12 && echo ok || echo failed' \
+  'git pr-watch --wait 12 && echo ok; echo x' \
+  'git pr-watch --wait 12 && echo ok | tail || echo failed' \
+  'cd /tmp && git pr-watch --wait 12 2>&1 | tail -5' \
+  '(cd /tmp && git pr-watch --wait 12) | tail' \
+  '( git pr-watch --wait 12 ) | tail' \
+  'git pr-watch --wait 12 | tail; set -o pipefail' \
+  'git pr-land 11 || exit; git pr-watch --wait 12 | tail' \
+  'git pr-watch --wait 12 | tail; git pr-land 11 | tail' \
+  "bash -c 'git pr-watch --wait 12 | tail'" \
+  "bash -c 'git pr-watch --wait 12' | tail" \
+  "git pr-watch --wait 12 | jq '.x & .y'" \
+  'git pr-watch --wait 11 && git pr-watch --wait 12 | tail; echo x' \
+  'git pr-watch --wait 12 | tail -5; exit $?'; do
+  _expect "$WATCH" claude "$_command" true
+done
+
+echo ""
+echo "=== pre-bash: a visible exit status gets no advice ==="
+
+for _command in \
+  'git pr-watch --wait 12' \
+  'cd /tmp; git pr-watch --wait 12' \
+  'cat list | sort; git pr-watch --wait 12' \
+  'git pr-watch --wait 12 >/tmp/log 2>&1' \
+  'git pr-watch --wait 12 2>&1 >/dev/null;' \
+  $'git pr-watch --wait 12\n# done | tail' \
+  'git pr-watch --wait 12 # a | b' \
+  'git pr-watch --wait 12 && echo ok && echo done; exit $?' \
+  'git pr-watch --wait 12 && echo ok | tail' \
+  'git pr-watch --wait 12 || exit' \
+  'git pr-watch --wait 12 || exit $?' \
+  'git pr-watch --wait 12; exit $?' \
+  'git pr-watch --wait 12; rc=$?; echo "rc=$rc"; exit "$rc"' \
+  'git pr-watch --wait 12 | tail -5; exit ${PIPESTATUS[0]}' \
+  'git pr-watch --wait 12 | tail -5; exit "${PIPESTATUS[0]}"' \
+  'set -o pipefail; git pr-watch --wait 12 | tail -5' \
+  $'set -euo pipefail\ngit pr-watch --wait 12 | tail -5' \
+  'setopt pipefail; git pr-watch --wait 12 |& tail -5' \
+  'for n in 11 12; do git pr-watch --wait $n; done' \
+  'if true; then git pr-watch --wait 12; fi' \
+  'git pr-watch --wait --help | head' \
+  'git pr-watch --wait -h; echo x' \
+  'git pr-watch 12 | tail' \
+  'echo git pr-watch --wait 12 | tail' \
+  'echo "git pr-watch --wait 12 | tail"; true' \
+  'cat git-pr-watch.log -w | tail' \
+  $'cat <<\'E\' >/tmp/note; true\ngit pr-watch --wait 12 | tail\nE' \
+  'other-wrapper -- git pr-watch --wait 12 | tail'; do
+  _expect '0 none' claude "$_command" true
+done
+
+# Text about a tool is no launch, also next to a real one.
+for _command in \
+  'git commit -m "no git pr-watch --wait 12 | tail"; git pr-watch --wait 12' \
+  $'cat >/tmp/note <<\'E\'\ngit pr-watch --wait 12 | tail\nE\ngit pr-watch --wait 12' \
+  "echo 'git pr-land 12; echo x' >/tmp/note; git pr-land 12"; do
+  _expect '0 none' claude "$_command" true
+done
+_expect "$WATCH" claude 'git pr-watch --wait 1 | tail; git pr-watch --wait 12' true
+
+echo ""
+echo "=== pre-bash: what the advice says ==="
+
+_ask claude 'git pr-watch --wait 12 | tail -3; echo rc=$?' true
+_assert_contains "a pipe: the pipe's status, unless pipefail is set" \
+  'is piped (`|`), so the call'"'"'s exit status is the pipe'"'"'s last command'"'"'s unless pipefail is set' "$HOOK_STDERR"
+_assert_contains "a \$? after the pipe is the pipe's as well" 'A `$?` after the pipe prints that last command' "$HOOK_STDERR"
+_assert_contains "a watcher: no second one" 'read its final `result:` line, launch the tool alone next time, and do not start a second watcher' "$HOOK_STDERR"
+_ask claude 'git pr-watch --wait 12 | tail -3' true
+_assert_not_contains "no \$?: no word about it" 'A `$?` after' "$HOOK_STDERR"
+_ask claude 'git pr-watch --wait 12 |& tail -3' true
+_assert_contains "the operator |& is named" 'is piped (`|&`)' "$HOOK_STDERR"
+_ask claude 'git pr-watch --wait 12 || true' true
+_assert_contains "the operator || is named" 'is followed by `||`' "$HOOK_STDERR"
+_ask claude 'git pr-watch --wait 12; true' true
+_assert_contains "the operator ; is named" 'is followed by `;`' "$HOOK_STDERR"
+_ask claude $'git pr-watch --wait 12\ntrue' true
+_assert_contains "a later line is named" 'is followed by another command on a later line' "$HOOK_STDERR"
+
+echo ""
+echo "=== pre-bash: only a background watcher in Claude Code is blocked ==="
+
+STATUS_ENV=(AGENTGUARD_WATCH_BLOCK=1)
+for _command in 'git pr-watch --wait 12 | tail' 'git pr-watch -w 12; echo $?' 'git pr-watch --wait 12 || true'; do
+  _expect '2 block git pr-watch --wait' claude "$_command" true
+done
+_assert_contains "the block says how to run it" 'Rerun the tool alone with run_in_background: true' "$HOOK_STDERR"
+_assert_contains "the block says that tail and echo are not needed" 'Neither `tail` nor `echo $?` is needed' "$HOOK_STDERR"
+_expect '0 none' claude 'git pr-watch --wait 12' true
+for _agent in codex grok muse opencode pi; do
+  _expect "$WATCH" "$_agent" 'git pr-watch --wait 12 | tail'
+  _expect "$WATCH" "$_agent" 'git pr-watch --wait 12 | tail' true
+  _expect '0 warn git pr-land' "$_agent" 'git pr-land 12; echo $?' true
+done
+_expect '0 warn git pr-land' claude 'git pr-land 12 | tail' true
+# The launch advice spoke already: one message is enough.
+_expect '2 none' claude 'git pr-watch --wait 12 | tail' false
+_expect '2 none' claude 'git pr-watch --wait 12 | tee /tmp/log &' true
+# An extension or guard that refuses the call says why; no advice on top.
+_expect '2 none' claude 'sudo true; git pr-watch --wait 12 | tail' true
+STATUS_ENV=()
+_expect '0 none' claude 'git pr-watch --wait 12 | tail' false
+_assert_contains "a warning of the launch advice is enough, too" 'with run_in_background: true' "$HOOK_STDERR"
+STATUS_ENV=(AGENTGUARD_WATCH=0 AGENTGUARD_WATCH_BLOCK=1)
+_expect '0 none' claude 'git pr-watch --wait 12 | tail' true
+_expect '0 none' claude 'git pr-land 12 | tail'
+STATUS_ENV=()
+
+echo ""
+echo "=== pre-bash: merges ==="
+
+for _command in 'git pr-land 12 | tail' 'git-pr-land 12 2>&1 | tail -4' 'cd /tmp && git pr-land 12 |& tail' \
+  'timeout 60 git pr-land 12 | tail; echo x'; do
+  _expect '0 note git pr-land' claude "$_command"
+done
+_assert_contains "the note names the output" 'the pipe may cut its output, and the call'"'"'s exit status is the pipe'"'"'s' "$HOOK_STDERR"
+_expect '0 note git pr-land-stack' claude 'git pr-land-stack 12 | tail'
+_expect '0 note git pr-land' codex 'git pr-land 12 | tail'
+# In the foreground its output is in front of the agent.
+for _command in 'git pr-land 12; echo done' 'git pr-land 12 || true' $'git pr-land 11\ngit pr-land 12' \
+  'git pr-land 12 && echo ok' 'git pr-land --help | head' 'echo git pr-land 12 | tail' 'cat git-pr-land.log | tail'; do
+  _expect '0 none' claude "$_command"
+done
+_expect '0 warn git pr-land-stack' claude 'git pr-land-stack 12 || true' true
+_assert_contains "a merge is not run again" 'read its output to see whether it merged, launch the tool alone next time, and do not rerun it' "$HOOK_STDERR"
+_ask claude 'git pr-land 12 | tail'
+SAME_PROMPT=1 _expect '0 none' claude 'git pr-land 13 | tail'
+_ask claude 'git pr-watch --wait 12 | tail' true
+SAME_PROMPT=1 _expect "$WATCH" claude 'git pr-watch --wait 12 | tail' true
+
+echo ""
+echo "=== pre-bash: a command of many parts ==="
+
+_many=''
+for ((_i = 0; _i < 30; _i++)); do _many+="git pr-land $_i && "; done
+_ask claude "${_many}true"
+_assert_eq "30 merges behind each other, no pipe" '0 none' "$ANSWER"
+_ask claude "${_many}git pr-land 30 | tail"
+_assert_eq "30 merges behind each other, the last one piped" '0 note git pr-land' "$ANSWER"
+
+# Over 8 KiB: not judged, however little of it is code.
+printf -v _pad '%*s' 8100 ''
+_ask claude "git pr-land 12 | tail; echo '${_pad// /x}'"
+_assert_eq "just under 8 KiB: judged" '0 note git pr-land' "$ANSWER"
+_ask claude "git pr-land 12 | tail; echo '${_pad// /x}${_pad:0:100}'"
+_assert_eq "over 8 KiB: no advice" '0 none' "$ANSWER"
+_ask claude "git pr-land 12 | tail; echo '${_pad:0:4100}'"
+_assert_eq "4100 characters: judged" '0 note git pr-land' "$ANSWER"
+_wide="${_pad:0:4100}"
+_ask claude "git pr-land 12 | tail; echo '${_wide// /é}'"
+_assert_eq "4100 characters of two bytes: no advice" '0 none' "$ANSWER"
+
+echo ""
+echo "=== pre-bash: the advice never refuses a call by itself ==="
+
+_broken="$TEST_TMPDIR/broken"
+mkdir -p "$_broken"
+cp -R "$AGENTGUARD_ROOT/bin" "$AGENTGUARD_ROOT/lib" "$AGENTGUARD_ROOT/share" "$AGENTGUARD_ROOT/support" "$_broken/"
+HOOK="$_broken/bin/agent-hook-pre-bash"
+_module="$_broken/lib/agentguard/hidden-status.sh"
+_expect '0 note git pr-land' claude 'git pr-land 12 | tail'
+# A limit that has passed at once stands for a command that takes too long.
+_guard="$_broken/lib/agentguard/guard-bash.sh"
+sed 's/_AGENTGUARD_DEADLINE=$((SECONDS + 2))/_AGENTGUARD_DEADLINE=0/' "$BIN_DIR/../lib/agentguard/guard-bash.sh" >"$_guard"
+_assert_eq "the time limit of the advice was found" 1 "$(grep -c '_AGENTGUARD_DEADLINE=0$' "$_guard")"
+_expect '0 none' claude 'git pr-land 12 | tail'
+# Time spent on it does not count against the deadline of the guards.
+sed 's/^_pre_bash_judge_hidden_status() {$/&\n  SECONDS=1000/' "$BIN_DIR/../lib/agentguard/guard-bash.sh" >"$_guard"
+_assert_eq "the function was found" 1 "$(grep -c '^  SECONDS=1000$' "$_guard")"
+_expect '0 note git pr-land' claude 'git pr-land 12 | tail'
+cp "$BIN_DIR/../lib/agentguard/guard-bash.sh" "$_guard"
+head -n 150 "$AGENTGUARD_ROOT/lib/agentguard/hidden-status.sh" >"$_module"
+_expect '0 none' claude 'git pr-land 12 | tail'
+_expect '0 none' codex 'git pr-watch --wait 12 | tail'
+rm "$_module"
+_expect '0 none' claude 'git pr-land 12 | tail'
+_expect '0 none' codex 'git pr-watch --wait 12 | tail'
+HOOK="$BIN_DIR/agent-hook-pre-bash"
+
+echo ""
+echo "=== hook extension: its own tools and wrappers ==="
+
+_ext="$TEST_TMPDIR/extended"
+mkdir -p "$_ext"
+ln -s "$HOOK" "$_ext/agent-hook-pre-bash"
+cat >"$_ext/agent-hook-pre-bash-work" <<'EOS'
+_example_tool() {
+  local text="${_HOOK_STATUS_FRAGMENTS[$1]}"
+  case "$text" in
+    example-* | */example-*) _hook_status_tool "$text" ;;
+    'via '*)
+      _hook_status_tool "${text#via }" || return 1
+      _HOOK_STATUS_NAME="via $_HOOK_STATUS_NAME"
+      ;;
+    *) return 1 ;;
+  esac
+}
+_example_advice() {
+  local fragment
+  _hook_load_hidden_status || return 0
+  _hook_load_command_classifier
+  _hook_status_add_tool example-wait wait,poll,block
+  _hook_status_add_tool example-run act,result
+  _HOOK_STATUS_FRAGMENTS=()
+  while IFS= read -r fragment; do
+    [ -z "$fragment" ] || _HOOK_STATUS_FRAGMENTS+=("$fragment")
+  done < <(_hook_executable_fragments "$AGENTGUARD_CMD_TRIMMED")
+  _hook_status_advice _example_tool example-note
+  # As a look through a wrapper leaves the cache: with the inner command.
+  _hook_cache_executable_fragments "${AGENTGUARD_CMD_TRIMMED//via /}"
+}
+_example_advice
+[ -z "${_AGENTGUARD_DEADLINE+x}" ] || _hook_warn "an extension runs under a deadline"
+EOS
+HOOK="$_ext/agent-hook-pre-bash"
+
+_expect '2 block example-wait --wait' claude 'example-wait --wait 1 | tail' true
+_expect '0 warn example-wait --wait' claude 'example-wait --wait 1 | tail'
+_expect '0 warn example-wait --wait' codex 'example-wait -w 1; true'
+_expect '0 note example-wait' claude 'example-wait 1 | tail' true
+_assert_contains "a one-shot look: the note names the result line" 'the pipe may cut its final `result:` line' "$HOOK_STDERR"
+_expect '0 none' claude 'example-wait 1; example-wait 2' true
+_expect '0 none' claude 'example-wait --wait 1' true
+_expect '0 none' claude 'example-wait --wait --help | head' true
+_expect '0 warn example-run' claude '/opt/bin/example-run 1 | tail' true
+_assert_contains "a tool with a result line: read that" 'read its final `result:` line, launch the tool alone next time, and do not rerun it' "$HOOK_STDERR"
+_expect '0 note example-run' claude 'example-run 1 | tail'
+_assert_contains "and the note names it" 'the pipe may cut its final `result:` line' "$HOOK_STDERR"
+_expect '0 none' claude 'example-list 1 | tail' true
+_expect '0 none' claude 'date' true
+# Behind the wrapper only the extension sees the tool; without it, only the
+# hook itself speaks, once.
+_expect '0 warn via git pr-watch --wait' claude 'via git pr-watch --wait 12 | tail' true
+_assert_not_contains "and the hook itself is silent" '`git pr-watch --wait`' "$HOOK_STDERR"
+_expect '0 note via git pr-land' claude 'via git pr-land 12 | tail'
+_expect '0 none' claude 'via git pr-watch 12 | tail' true
+_expect '0 note git pr-land' claude 'git pr-land 12 | tail'
+_assert_not_contains "the deadline of the advice ends before the extension runs" 'runs under a deadline' "$HOOK_STDERR"
+_assert_eq "a direct launch has one message" 1 "$(printf '%s\n' "$HOOK_STDERR" | grep -c 'is piped')"
+# The hook speaks after its extension and hides nothing of it; each has its own
+# note in a prompt.
+STATUS_ENV=(AGENTGUARD_WATCH_BLOCK=1)
+_expect '2 block example-wait --wait' claude 'git pr-watch --wait 12 | tail; example-wait --wait 1 | tail' true
+STATUS_ENV=()
+_ask codex 'git pr-watch --wait 12 | tail; example-wait --wait 1 | tail'
+_assert_eq "both hide their status: only the extension speaks" '0 warn example-wait --wait' "$ANSWER"
+STATUS_ENV=(AGENTGUARD_WATCH_BLOCK=1)
+# A block after "this run continues" would contradict it.
+_expect '0 warn example-run' claude 'example-run 1 | tail; git pr-watch --wait 12 | tail' true
+# A mere note does not say that.
+_ask claude 'example-wait 1 | tail; git pr-watch --wait 12 | tail' true
+_assert_eq "a note by the extension, then a block" 2 "$HOOK_EXIT"
+_assert_contains "the block names the watcher" 'BLOCKED: run `git pr-watch --wait` alone' "$HOOK_STDERR"
+STATUS_ENV=()
+_ask claude 'example-wait 1; git pr-land 12 | tail'
+_assert_eq "one tool of each, only the hook's is piped" '0 note git pr-land' "$ANSWER"
+_ask claude 'git pr-land 12 | tail'
+SAME_PROMPT=1 _expect '0 note example-run' claude 'example-run 1 | tail'
+SAME_PROMPT=1 _expect '0 none' claude 'example-wait 1 | tail'
+
+echo ""
+echo "=== where a fragment stands in the command ==="
+
+# _place COMMAND INDEX FRAGMENT...: "<before>^<after>" or "nowhere"
+_place() {
+  "$BASH" -c '
+    set -u
+    . "$1/hook-command-classifier.sh" || exit 9
+    AGENTGUARD_CMD_TRIMMED="$2" index="$3"
+    shift 3
+    pieces=("$@")
+    _hook_fragment_place pieces "$index" || { echo nowhere; exit; }
+    printf "%s^%s\n" "$_HOOK_FRAGMENT_BEFORE" "$_HOOK_FRAGMENT_AFTER"
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard" "$@"
+}
+_assert_eq "the first" "^| b; a" "$(_place 'a | b; a' 0 a b a)"
+_assert_eq "the same text again: the second" " | b; ^" "$(_place 'a | b; a' 2 a b a)"
+_assert_eq "listed twice, there once" "f=\$(a | ^| c)" "$(_place 'f=$(a | b x | c)' 3 'f=$(a' 'b x' c 'b x')"
+_assert_eq "the start of a longer command is not it" " x; ^" "$(_place 'ls x; ls' 0 ls)"
+_assert_eq "quoted text only when nothing else is left" 'sh -c "x | ^"' "$(_place 'sh -c "x | y"' 2 'sh -c "x | y"' x y)"
+_assert_eq "not the quoted text before the command itself" '"; ^| c' "$(_place 'echo "a b"; b | c' 1 'echo "a b"' b c)"
+_assert_eq "a line continuation is a blank" "^| b" "$(_place $'a \\\n | b' 0 a b)"
+_assert_eq "a comment after a blank ends it" "^# c" "$(_place 'a # c' 0 a)"
+_assert_eq "a # within a word does not" "nowhere" "$(_place 'a#c' 0 a)"
+_assert_eq "text that is not there" "nowhere" "$(_place 'a | b' 0 z)"
+
+echo ""
+echo "=== every loop looks at the deadline ==="
+
+# _looks COMMAND FRAGMENT...: how often judging COMMAND looks at the deadline.
+_looks() {
+  "$BASH" -c '
+    set -u
+    _AGENTGUARD_LIB_DIR="$1"
+    . "$1/hook-command-classifier.sh" && . "$1/hidden-status.sh" || exit 9
+    _hook_flag_disabled() { return 1; }
+    looks=0
+    _agentguard_deadline_ok() { looks=$((looks + 1)); }
+    resolver="$2" AGENTGUARD_CMD_TRIMMED="$3"
+    shift 3
+    _HOOK_STATUS_FRAGMENTS=("$@")
+    plain() { _hook_status_tool "${_HOOK_STATUS_FRAGMENTS[$1]}"; }
+    _hook_status_judge "$resolver"
+    echo "$looks"
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard" "${RESOLVER:-_hook_status_direct}" "$@"
+}
+# _assert_looks NAME COMMAND FRAGMENT...: at least 40 for 40 rounds of a loop.
+_assert_looks() {
+  local name="$1" looks
+  shift
+  looks=$(_looks "$@")
+  _assert_eq "$name: looked at the deadline in each round (${looks:-nothing})" 1 "$((${looks:-0} >= 40))"
+}
+# _times TEXT: TEXT 40 times.
+_times() {
+  local pad
+  printf -v pad '%40s' ''
+  printf '%s' "${pad// /$1}"
+}
+_few=$(_looks 'git pr-land 1 | tail' 'git pr-land 1' tail)
+_assert_eq "a short command: a few looks ($_few)" 1 "$((_few < 10))"
+_assert_looks "line continuations" "git pr-land 1 $(_times $'\\\n')| tail" 'git pr-land 1' tail
+_assert_looks "redirections" "git pr-land 1 $(_times '&>a ')| tail" 'git pr-land 1' tail
+_assert_looks "the same text in quotes" "echo '$(_times 'git pr-land 1 ')'; git pr-land 1 | tail" 'git pr-land 1' tail
+RESOLVER=plain _assert_looks "earlier matches of the text" "echo '$(_times 'git pr-land 1 ')'; git pr-land 1 | tail" 'git pr-land 1' tail
+_and=()
+for ((_i = 0; _i < 40; _i++)); do _and+=(true); done
+_assert_looks "a chain of &&" "git pr-land 1 $(_times '&& true '); date" 'git pr-land 1' "${_and[@]}" date
+_assert_looks "many commands" "$(_times 'true; ')" "${_and[@]}"
+_other=()
+for ((_i = 0; _i < 40; _i++)); do _other+=('git pr-land 1'); done
+_assert_looks "the same command again and again" "$(_times 'git pr-land 1 && ')true" "${_other[@]}" true
+
+_test_summary

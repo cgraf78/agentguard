@@ -4095,6 +4095,19 @@ _hook_load_gh_helpers() {
   source "$_AGENTGUARD_LIB_DIR/watch-github.sh"
 }
 
+# The advice about a call that hides a tool's exit status (hidden-status.sh),
+# for pre-bash and its extensions after a match on the command text. It is only
+# advice: a file that is missing or damaged must not refuse the call, which an
+# error message of Bash in a guard would do. Its last function shows that all of
+# it was read.
+_hook_load_hidden_status() {
+  declare -F _hook_status_advice >/dev/null && return 0
+  # shellcheck source=hidden-status.sh
+  # shellcheck disable=SC1091 # sibling module resolved from this file's dir.
+  source "$_AGENTGUARD_LIB_DIR/hidden-status.sh" 2>/dev/null
+  declare -F _hook_status_advice >/dev/null
+}
+
 # Pull-request checks prefilters, shared by post-bash and the watch pass in
 # watch-github.sh (_hook_gh_watch_pass). They live here, outside the lazily
 # loaded library, so a command that matches none of them never loads it:
