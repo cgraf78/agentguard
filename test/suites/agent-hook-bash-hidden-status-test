@@ -387,9 +387,9 @@ _assert_looks() {
 }
 # _times TEXT: TEXT 40 times.
 _times() {
-  local pad
-  printf -v pad '%40s' ''
-  printf '%s' "${pad// /$1}"
+  # Not `${pad// /$1}`: from Bash 5.2 on, `&` stands for the match there.
+  local i
+  for ((i = 0; i < 40; i++)); do printf '%s' "$1"; done
 }
 _few=$(_looks 'git pr-land 1 | tail' 'git pr-land 1' tail)
 _assert_eq "a short command: a few looks ($_few)" 1 "$((_few < 10))"
