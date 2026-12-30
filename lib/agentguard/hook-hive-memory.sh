@@ -632,17 +632,8 @@ _hook_hm_unfinished() {
 # key resets too: a reused session key must not inherit another session's
 # delivered set.
 _hook_hm_start_resets() {
-  local source=''
-  case "${_HOOK_INPUT:-}" in
-    *'"source"'*)
-      source=$(printf '%s' "$_HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null) ||
-        source=''
-      ;;
-  esac
-  # Grok sends no new SessionStart after a compaction, so this runs for its
-  # PostCompact, which names no source.
-  case "$_HOOK_INPUT_EVENT" in PostCompact | post_compact) source=compact ;; esac
-  case "$source" in
+  _hook_start_source
+  case "$_HOOK_START_SOURCE" in
     compact | clear | resume) return 0 ;;
     *) [ ! -e "$_HOOK_STATE_DIR/hm-session-start-context-emitted" ] ;;
   esac

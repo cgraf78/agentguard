@@ -112,6 +112,9 @@ _scratch_tmpdir() {
 # home. Never run a hook that writes state with the ambient HOME and no XDG root.
 export XDG_RUNTIME_DIR="$TEST_TMPDIR"
 export XDG_CACHE_HOME="$TEST_TMPDIR"
+# A session start prunes every place that can hold state, the ambient HOME's too.
+# The tests of the pruning set their own days, and a HOME of their own.
+export AGENTGUARD_STATE_PRUNE_DAYS=0
 
 # Neither busy marks nor bells may reach the user's pane, through inherited
 # mux identity or the controlling terminal. Suites that assert delivery use a

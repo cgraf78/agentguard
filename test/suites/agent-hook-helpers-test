@@ -931,15 +931,15 @@ _sr_resolve() {
     XDG_RUNTIME_DIR="$1"
     XDG_STATE_HOME="$2"
     source "$HELPERS"
-    printf '%s|%s\n' "$_HOOK_STATE_DIR" "${_HOOK_STATE_DURABLE:-}"
+    printf '%s\n' "$_HOOK_STATE_DIR"
   )
 }
 if [ "$(id -u)" -ne 0 ]; then
   sr_base="$TEST_TMPDIR/state-root"
 
   mkdir -p "$sr_base/ok-run" "$sr_base/ok-state"
-  _assert_eq "state_root: writable runtime tier wins, not durable" \
-    "$sr_base/ok-run/agentguard/hook-state/sr-session|" \
+  _assert_eq "state_root: writable runtime tier wins" \
+    "$sr_base/ok-run/agentguard/hook-state/sr-session" \
     "$(_sr_resolve "$sr_base/ok-run" "$sr_base/ok-state")"
   _assert_eq "state_root: missing runtime root is created privately" \
     "700" "$(stat -c '%a' "$sr_base/ok-run/agentguard/hook-state" 2>/dev/null ||
@@ -948,8 +948,8 @@ if [ "$(id -u)" -ne 0 ]; then
   # The runtime root exists but denies writes: the sandbox case.
   mkdir -p "$sr_base/ro-run/agentguard/hook-state" "$sr_base/ro-state"
   chmod 500 "$sr_base/ro-run/agentguard/hook-state"
-  _assert_eq "state_root: unwritable runtime root falls to state home, durable" \
-    "$sr_base/ro-state/agentguard/hook-state/sr-session|1" \
+  _assert_eq "state_root: unwritable runtime root falls to state home" \
+    "$sr_base/ro-state/agentguard/hook-state/sr-session" \
     "$(_sr_resolve "$sr_base/ro-run" "$sr_base/ro-state")"
   chmod 700 "$sr_base/ro-run/agentguard/hook-state"
 
@@ -958,7 +958,7 @@ if [ "$(id -u)" -ne 0 ]; then
   mkdir -p "$sr_base/rodir-run/agentguard/hook-state/sr-session" "$sr_base/rodir-state"
   chmod 500 "$sr_base/rodir-run/agentguard/hook-state/sr-session"
   _assert_eq "state_root: unwritable session dir falls to state home" \
-    "$sr_base/rodir-state/agentguard/hook-state/sr-session|1" \
+    "$sr_base/rodir-state/agentguard/hook-state/sr-session" \
     "$(_sr_resolve "$sr_base/rodir-run" "$sr_base/rodir-state")"
   chmod 700 "$sr_base/rodir-run/agentguard/hook-state/sr-session"
 
@@ -966,7 +966,7 @@ if [ "$(id -u)" -ne 0 ]; then
   mkdir -p "$sr_base/nocreate-run" "$sr_base/nocreate-state"
   chmod 500 "$sr_base/nocreate-run"
   _assert_eq "state_root: uncreatable runtime root falls to state home" \
-    "$sr_base/nocreate-state/agentguard/hook-state/sr-session|1" \
+    "$sr_base/nocreate-state/agentguard/hook-state/sr-session" \
     "$(_sr_resolve "$sr_base/nocreate-run" "$sr_base/nocreate-state")"
   chmod 700 "$sr_base/nocreate-run"
 
@@ -974,7 +974,7 @@ if [ "$(id -u)" -ne 0 ]; then
   # a stale dir under the same key (pid-derived keys repeat after reboot).
   mkdir -p "$sr_base/stale-run" "$sr_base/stale-state/agentguard/hook-state/sr-session"
   _assert_eq "state_root: stale same-key durable dir is not adopted" \
-    "$sr_base/stale-run/agentguard/hook-state/sr-session|" \
+    "$sr_base/stale-run/agentguard/hook-state/sr-session" \
     "$(_sr_resolve "$sr_base/stale-run" "$sr_base/stale-state")"
 
   # Resolution creates no session dir; writers create it when they write, so
@@ -983,12 +983,11 @@ if [ "$(id -u)" -ne 0 ]; then
     "$([ -d "$sr_base/nocreate-state/agentguard/hook-state/sr-session" ] &&
       echo present || echo absent)"
 
-  # Every probed tier denied: the tmp fallback is used but never marked
-  # durable, so prune never runs rm -rf in a tree another user may own.
+  # Every probed tier denied: the tmp fallback is used.
   mkdir -p "$sr_base/deny-run" "$sr_base/deny-state"
   chmod 500 "$sr_base/deny-run" "$sr_base/deny-state"
-  _assert_eq "state_root: tmp fallback is never durable" \
-    "$sr_base/tmp/agentguard-hook-state-$(id -u)/sr-session|" \
+  _assert_eq "state_root: the tmp fallback comes last" \
+    "$sr_base/tmp/agentguard-hook-state-$(id -u)/sr-session" \
     "$(HOME='' TMPDIR="$sr_base/tmp" _sr_resolve "$sr_base/deny-run" "$sr_base/deny-state")"
   chmod 700 "$sr_base/deny-run" "$sr_base/deny-state"
 fi

@@ -185,7 +185,7 @@ _assert_eq "grok context: the session's end removes it" "" "$(ls -A "$grok_pendi
 
 touch -t 202001010000 "$grok_pending/killed.prompt"
 touch "$grok_pending/live.prompt"
-_grok_ctx_hook agent-hook-session-start s1 SessionStart >/dev/null
+_grok_ctx_hook agent-hook-session-start s1 SessionStart AGENTGUARD_STATE_PRUNE_DAYS=30 >/dev/null
 _assert_eq "grok context: a later start removes a killed session's" "live.prompt s1.start" \
   "$(cd "$grok_pending" && echo *)"
 

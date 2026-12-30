@@ -728,11 +728,12 @@ deny writes to a tier that exists and passes `test -w` (Grok's Landlock
 each hook probes with a real zero-byte append and takes the first tier that
 accepts it, in the fixed order above. The sandbox is fixed for a session's
 lifetime, so all of a session's hooks agree on the tier, and an unsandboxed
-session keeps the runtime tier as before. The `$XDG_STATE_HOME` and `~/.local/state` tiers survive logout,
-so SessionStart prunes their session directories with nothing written for
-`AGENTGUARD_STATE_PRUNE_DAYS` (default 30; `0` disables pruning). SessionEnd
-removes nothing, because resumed sessions reuse their key and expect their
-markers. The tmp fallback is never pruned.
+session keeps the runtime tier as before. SessionStart prunes the session
+directories with nothing written for `AGENTGUARD_STATE_PRUNE_DAYS` (default 30;
+`0` disables pruning), up to 100 per start and in every tier, because the
+runtime directory of an account that lingers is never cleared. A tier that is a
+link or belongs to another user is left alone. SessionEnd removes nothing,
+because resumed sessions reuse their key and expect their markers.
 
 An agent's tool shell cannot always tell its own session from the ids it
 inherited. So the hook that runs before a command leaves a note with its session
@@ -981,7 +982,11 @@ To add a new managed agent runtime:
   watcher exit instead, a stall exit never re-arming it; a session that
   recorded nothing pays only a directory test), and plays a terminal
   notification for the first Stop after a
-  valid prompt that ends the foreground turn. A Stop an extension blocks to
+  valid prompt that ends the foreground turn. When an ended session is resumed,
+  Stop still asks for what it pushed within the last day; older pushes without a
+  result are named once at the start instead. Two windows on one session count
+  as a resume, too: once the second is open, the first is not asked for those
+  older pushes either. A Stop an extension blocks to
   keep the agent working stays silent, so the Stop that later ends the turn
   rings although the host flags it as a continuation; other re-entrant and
   repeated callbacks stay silent until another valid prompt re-arms the shared
