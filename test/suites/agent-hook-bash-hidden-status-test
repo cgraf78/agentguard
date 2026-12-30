@@ -78,6 +78,14 @@ for _command in \
   '(cd /tmp && git pr-watch --wait 12) | tail' \
   '( git pr-watch --wait 12 ) | tail' \
   'git pr-watch --wait 12 | tail; set -o pipefail' \
+  'git pr-watch --wait 12 | tail; set -e -o pipefail' \
+  'set -e; git pr-watch --wait 12 | tail' \
+  'set -e +o pipefail; git pr-watch --wait 12 | tail' \
+  'set -e -o nounset; git pr-watch --wait 12 | tail' \
+  'set -e -o pipefailure; git pr-watch --wait 12 | tail' \
+  'set -- -o pipefail; git pr-watch --wait 12 | tail' \
+  'set -e word -o pipefail; git pr-watch --wait 12 | tail' \
+  'echo set -e -o pipefail; git pr-watch --wait 12 | tail' \
   'git pr-land 11 || exit; git pr-watch --wait 12 | tail' \
   'git pr-watch --wait 12 | tail; git pr-land 11 | tail' \
   "bash -c 'git pr-watch --wait 12 | tail'" \
@@ -109,6 +117,13 @@ for _command in \
   'git pr-watch --wait 12 | tail -5; exit "${PIPESTATUS[0]}"' \
   'set -o pipefail; git pr-watch --wait 12 | tail -5' \
   $'set -euo pipefail\ngit pr-watch --wait 12 | tail -5' \
+  'set -e -o pipefail; git pr-watch --wait 12 | tail -5' \
+  'set -e -u -o pipefail; git pr-watch --wait 12 | tail -5' \
+  'set -eo pipefail; git pr-watch --wait 12 | tail -5' \
+  'set -eu -o pipefail && git pr-watch --wait 12 | tail -5' \
+  'set -o errexit -o pipefail; git pr-watch --wait 12 | tail -5' \
+  'set +x -o pipefail; git pr-watch --wait 12 | tail -5' \
+  'set -o pipefail -e; git pr-watch --wait 12 | tail -5' \
   'setopt pipefail; git pr-watch --wait 12 |& tail -5' \
   'for n in 11 12; do git pr-watch --wait $n; done' \
   'if true; then git pr-watch --wait 12; fi' \
