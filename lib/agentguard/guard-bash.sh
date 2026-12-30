@@ -652,8 +652,8 @@ _command_text_has_shell_expansion() {
 # in mind and run the broad pre-bash guard suites; otherwise it is easy to
 # regain latency or leave the fast dispatcher out of sync with the helpers.
 
-# The grep guard's substitution mask (hook-grep-mask.sh) is sourced only
-# when a grep with a substitution already looks recursive. A module that
+# The grep guard's second look (hook-grep-mask.sh) is sourced only when a grep
+# already looks recursive and has a form that the scan can get wrong. A module that
 # fails to load or define the function makes _hook_lazy_call report an
 # internal error and fail: the block stays and the hook fails closed.
 _HOOK_GREP_MASK_LOADED=''
@@ -662,6 +662,7 @@ _hook_load_grep_mask() {
   _hook_load_module _HOOK_GREP_MASK_LOADED hook-grep-mask.sh _HOOK_GREP_MASK_MODULE_READY
 }
 _grep_mask_clears() { _hook_lazy_call _hook_load_grep_mask _grep_mask_clears "$@"; }
+_grep_stop_is_wrong() { _hook_lazy_call _hook_load_grep_mask _grep_stop_is_wrong "$@"; }
 
 # Whether text $1 holds the name of a command whose use can be refused for the
 # harm it does, in any place.
@@ -786,6 +787,16 @@ _hook_run_guards() {
             case "$frag" in
               *'$('* | *'<('* | *'>('* | *'`'*)
                 _grep_mask_clears "$frag" && grep_recursive=0
+                ;;
+            esac
+          fi
+          # Three more forms that the scan misreads; see _grep_stop_is_wrong,
+          # which can only clear a block, too.
+          # shellcheck disable=SC2016 # Literal substitution openers.
+          if [ "$grep_recursive" -eq 1 ]; then
+            case "$frag" in
+              *' "\-'* | 'xargs -'* | *'=$('*' grep '* | *'=`'*' grep '*)
+                _grep_stop_is_wrong "$frag" && grep_recursive=0
                 ;;
             esac
           fi

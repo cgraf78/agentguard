@@ -1,10 +1,11 @@
 # shellcheck shell=bash
-# hook-grep-mask.sh — the `grep -r` guard's substitution mask.
+# hook-grep-mask.sh — the `grep -r` guard's second look at a stop.
 #
 # agent-hook-pre-bash sources this file through _hook_load_grep_mask only when
-# a grep fragment that holds a substitution already looks recursive (its stub
-# _grep_mask_clears loads it and calls again). Bash parses a whole file on
-# every source, and nearly every hook call never needs the mask.
+# a grep fragment already looks recursive and has a form that the plain scan of
+# its words can misread (the stubs _grep_mask_clears and _grep_stop_is_wrong
+# load it and call again). Bash parses a whole file on every source, and nearly
+# every hook call never needs this one.
 # Requires hook-command-classifier.sh. Sourcing defines functions and
 # constants only.
 
@@ -253,6 +254,61 @@ _grep_mask_clears() {
   [ $((${#plain} - ${#rest})) -eq "$before" ] || return 1
   _fragment_token_words "$masked" words
   ! _grep_words_recursive 1 "${words[@]}"
+}
+
+# Succeed when grep fragment $1, whose plain scan flagged recursion, has one of
+# three exact forms in which the `-r` is not grep's:
+#
+#   v=$(git grep -r x | head)   git's own grep, in an assignment
+#   xargs -r grep x             an option of xargs
+#   grep "\-c x\|error" f       a pattern: within double quotes the shell keeps
+#                               a backslash in front of a dash
+#
+# This is no shell parser. It knows these forms and nothing near them, and
+# every doubt keeps the block: a form that is missing here costs an agent one
+# more try, while a reading that is wrong lets a recursive grep through.
+_grep_stop_is_wrong() {
+  local text="$1"
+  local keywords='((if|elif|then|else|while|until|do|!|\{) +)*'
+  local assigned="^$keywords"'[A-Za-z_][A-Za-z0-9_]*=(\$\(|`)(git|sl|hg) grep ([^()`]*)$'
+  local xargs='^xargs( +(-r|-0|-0r|-r0|--no-run-if-empty|-[nPL] ?[0-9]+))+ +((command +)?([A-Za-z0-9_./-]*/)?grep .*)$'
+  # A line break in the first command of a substitution, also one that `$'...'`
+  # or `env -S` makes of an escape. In a nested shell's text a backslash can
+  # stand in front of either opener.
+  local broken=$'=\\\\*(\\$\\(|`)[^)`]*(\n|\\\\[nxcuU0-7])'
+  # `${x:-"..."}`, and `${ command; }`, which has no parenthesis.
+  local expansion='\$\{[A-Za-z0-9_]*[^A-Za-z0-9_}]'
+  # Where a quote may not be what it looks like, within a substitution or a
+  # comment; `-d`, whose value can be `recurse`; and what can spell an option.
+  local unclear='[(`#]|[ ]["'\'']?-(-d|[A-Za-z0-9]*d)|(^|[^$])\{|[ -]\$'\'
+  local -a words=()
+
+  # A long text takes long to match, and no time limit can interrupt that.
+  [[ "${#text}" -le 4096 && "${#AGENTGUARD_CMD_TRIMMED}" -le 65536 ]] || return 1
+  # Pieces that a nested shell puts together, or a line break that became a
+  # blank, make a text that the command does not hold. The checks of the whole
+  # command below are for one that holds it in another place as well.
+  [[ "$AGENTGUARD_CMD_TRIMMED" == *"$text"* && ! "$text" =~ $expansion ]] || return 1
+  # What closes the substitution around a pipeline.
+  text="${text%"${text##*[!\)\`[:blank:]]}"}"
+
+  # Nothing but git's arguments may follow: no second command that no other
+  # fragment shows, neither behind a closing parenthesis nor within another
+  # substitution, nor on a line of its own, since a fragment has no lines.
+  if [[ "$text" =~ $assigned ]]; then
+    [[ ! "$AGENTGUARD_CMD_TRIMMED" =~ $broken ]]
+    return
+  fi
+
+  [[ ! "$text" =~ $unclear && "$AGENTGUARD_CMD_TRIMMED" != *$'\\\n"'* ]] || return 1
+  [[ ! "$text" =~ $xargs ]] || text="${BASH_REMATCH[3]}"
+  # After what was refused above, a blank, a double quote, a backslash and a dash
+  # begin no option. The quote opens a word, which then starts with the
+  # backslash; or it closes one, which then holds the blank. Put an `x` for the
+  # backslash, which the tokenizer would drop, and scan the words again.
+  text="${text// \"\\-/ \"x-}"
+  _fragment_token_words "$text" words
+  ! _grep_words_recursive 0 "${words[@]}"
 }
 
 # Last line: the whole file was read (see _hook_load_module).
