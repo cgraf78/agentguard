@@ -128,6 +128,8 @@ watch/<tool-id>/          tool-id = tool dir with "/" replaced by "+"
   forgotten/<key>         a forgotten key's record, as in keys/
 ```
 
+Beside the tool directories, `quiet-before` holds the time of the last resume.
+
 A key in both `keys/` and `forgotten/` (a re-arm racing a forget) counts as
 recorded.
 
@@ -154,6 +156,20 @@ turn ends; a subagent's own Stop enforces nothing.
   epoch, so earlier producer records do not satisfy it. AgentGuard never
   writes producer state to the same end: forgetting is the session's
   bookkeeping, not a result.
+- **Resume** (`_hook_watch_resume`): when an ended session starts again
+  (SessionStart with source `resume`, or without a source), `watch/quiet-before`
+  gets the time, and Stop and collect skip every key that was a day old by then.
+  What an ended session pushed long ago has mostly finished since, by hand or on
+  another machine, and nothing here can tell. Those without a result are named
+  once in the start's context. Newer keys are asked for as before; if the work
+  finished meanwhile, one watcher run settles them. The records stay. A skipped
+  key counts again when a watcher of it ends later (`exited/<key>` is newer than
+  `quiet-before`; then only a result whose check started after the resume
+  satisfies it, and the next resume takes this one as its date), and when it is
+  recorded again or re-armed by key. A scope or `ALL` re-arm leaves skipped keys
+  alone, and the reminder for the push only mentions them. A compaction, a new
+  session, and a subagent's start change nothing, and neither does a
+  `quiet-before` that lies ahead. Two windows on one session share it.
 - **Satisfied**: a live watcher, a matching live pending file (an unscoped
   one matches every key; a scoped one matches keys recorded with exactly that
   scope, so never a key recorded with scope `-`), a `done/` record (green,
@@ -377,7 +393,7 @@ clean; all but the classifier-based ones (marked Bash 4) run under Bash 3.2.
 | Function | Purpose |
 | --- | --- |
 | `_hook_watch_record <tool-dir> <key> <scope\|-> <argv-basename> <label> <hint>` | record new work; `<hint>` is free text telling the agent how to start a watcher, with an optional `<labels>` token |
-| `_hook_watch_rearm <tool-dir> <scope>... \| ALL` | re-arm by scope; prints the labels it re-armed |
+| `_hook_watch_rearm <tool-dir> <scope>... \| ALL` | re-arm by scope; prints the labels it re-armed, and with a leading `?` those from before a resume that it left alone |
 | `_hook_watch_rearm_key <tool-dir> <key>` | re-arm one key, reviving a terminal or forgotten one; prints its label |
 | `_hook_watch_forget <tool-dir> <key>` | forget a recorded key whose item ended unwatched; succeeds when it did, with its label in `_HOOK_WATCH_KEY_LABEL` (meaningful only then); a key not recorded, or a failed move, stays as it was |
 | `_hook_watch_list <tool-dir> [forgotten]` | prints `<key> <scope> <terminal\|open>` per recorded key; with `forgotten`, also `<key> <scope> forgotten` per forgotten key not recorded again |

@@ -1396,6 +1396,8 @@ if [ "$(id -u)" -ne 0 ]; then
     CODEX_THREAD_ID=
     XDG_RUNTIME_DIR="$sr_run"
     XDG_STATE_HOME="$sr_state"
+    HOME="$sr_state/home"
+    AGENTGUARD_STATE_PRUNE_DAYS=30
   )
   for _sr_i in 1 2 3; do
     _run_hook_env "$POST_EDIT" '{"tool_input":{"file_path":"/a/sr.py"}}'
@@ -1412,7 +1414,7 @@ if [ "$(id -u)" -ne 0 ]; then
   _assert_eq "session end: durable session state kept for resume" "3" \
     "$(_churn_recorded "$(printf '%s\n' "$sr_root"/sr-edit/edit-churn/*)")"
 
-  # Session start prunes durable-tier dirs nothing has written to for
+  # Session start prunes dirs nothing has written to for
   # AGENTGUARD_STATE_PRUNE_DAYS. A dir whose own mtime is old but whose
   # counters are recent is still live: counter rewrites leave the dir alone.
   # The starting session's own dir is never pruned, however old.
@@ -1439,6 +1441,116 @@ if [ "$(id -u)" -ne 0 ]; then
     "absent" "$(_sr_presence "$sr_root/sr-edit/edit-churn")"
   unset _RUN_HOOK_ENV
   chmod 700 "$sr_run/agentguard/hook-state"
+
+  # Every tier is pruned, whichever the session uses, and only real dirs of
+  # this user.
+  pr="$TEST_TMPDIR/prune"
+  pr_tmp="$pr/tmp/agentguard-hook-state-$(id -u)"
+  mkdir -p "$pr/home" "$pr/elsewhere/pr-old"
+  # Makes the state dir $1, whose files are old.
+  _pr_old() {
+    mkdir -p "$1/edit-churn"
+    printf '1\n' >"$1/edit-churn/x"
+    touch -t 202001010000 "$1/edit-churn/x" "$1/edit-churn" "$1"
+  }
+  # Runs a session start for session $1, with more env(1) operands.
+  _pr_start() {
+    local sid="$1"
+    shift
+    local _RUN_HOOK_ENV=(
+      AGENTGUARD_SESSION_ID="$sid" AGENTGUARD_NAME=agent CODEX_THREAD_ID=
+      HOME="$pr/home" TMPDIR="$pr/tmp" XDG_RUNTIME_DIR="$pr/run" XDG_STATE_HOME="$pr/state"
+      AGENTGUARD_STATE_PRUNE_DAYS=30 "$@"
+    )
+    _run_hook_env "$SESSION_START" "{\"session_id\":\"$sid\"}"
+  }
+  pr_run="$pr/run/agentguard/hook-state"
+  pr_state="$pr/state/agentguard/hook-state"
+  pr_home="$pr/home/.local/state/agentguard/hook-state"
+  for _pr_root in "$pr_run" "$pr_state" "$pr_home" "$pr_tmp"; do
+    _pr_old "$_pr_root/pr-old"
+    _pr_old "$_pr_root/pr-own"
+    mkdir -p "$_pr_root/pr-new" "$_pr_root-stderr"
+    : >"$_pr_root-stderr/1.2"
+    : >"$_pr_root-stderr/3.4"
+    touch -t 202001010000 "$_pr_root-stderr/1.2"
+  done
+  _pr_start pr-own AGENTGUARD_STATE_PRUNE_DAYS=0
+  _assert_eq "prune: 0 days turn it off" "present" "$(_sr_presence "$pr_run/pr-old")"
+  _pr_start pr-own
+  for _pr_root in "$pr_run" "$pr_state" "$pr_home" "$pr_tmp"; do
+    _assert_eq "prune: ${_pr_root#"$pr/"}: only the old session goes" "absent present present 3.4" \
+      "$(_sr_presence "$_pr_root/pr-old") $(_sr_presence "$_pr_root/pr-new") $(_sr_presence "$_pr_root/pr-own") $(ls "$_pr_root-stderr")"
+  done
+
+  # A root that is a link, as anybody could plant in a shared /tmp.
+  rm -rf -- "$pr_tmp"
+  _pr_old "$pr/elsewhere/pr-old"
+  ln -s "$pr/elsewhere" "$pr_tmp"
+  _pr_start pr-own
+  _assert_eq "prune: a root behind a link stays as it is" "present" \
+    "$(_sr_presence "$pr/elsewhere/pr-old")"
+  rm -- "$pr_tmp"
+
+  # A session dir that is a link is no session dir.
+  _pr_old "$pr/elsewhere/pr-old"
+  ln -s "$pr/elsewhere/pr-old" "$pr_run/pr-link"
+  _pr_start pr-own
+  _assert_eq "prune: a link among the sessions is not followed" "present" \
+    "$(_sr_presence "$pr/elsewhere/pr-old/edit-churn")"
+
+  # Many at once: a start removes 100, and the next one goes on.
+  for ((_pr_i = 0; _pr_i < 130; _pr_i++)); do mkdir "$pr_run/pr-many-$_pr_i"; done
+  touch -t 202001010000 "$pr_run"/pr-many-*
+  _pr_start pr-own
+  _assert_eq "prune: a start removes 100 at most" "30" \
+    "$(find "$pr_run" -name 'pr-many-*' | wc -l | tr -d ' ')"
+  _pr_start pr-own
+  _assert_eq "prune: the next start goes on" "0" \
+    "$(find "$pr_run" -name 'pr-many-*' | wc -l | tr -d ' ')"
+
+  # The state of the session that this one runs in, a neighbour whose name begins
+  # alike and that is in use, and a place of another user (here root's).
+  _pr_old "$pr_run/pr-parent"
+  _pr_old "$pr_run/pr-a"
+  _pr_old "$pr_run/pr-ab"
+  : >"$pr_run/pr-ab/edit-churn/x"
+  touch -t 202001010000 "$pr_run/pr-ab/edit-churn" "$pr_run/pr-ab"
+  _assert_eq "prune: spares the parent and a neighbour in use" "present absent present" "$(
+    source "$HELPERS"
+    _HOOK_SESSION_KEY=pr-own _HOOK_PARENT_SESSION_KEY=pr-parent
+    _hook_state_prune_root "$pr_run" 30
+    echo "$(_sr_presence "$pr_run/pr-parent") $(_sr_presence "$pr_run/pr-a") $(_sr_presence "$pr_run/pr-ab")"
+  )"
+  _assert_eq "prune: another user's place is not ours" "1" "$(
+    source "$HELPERS"
+    _hook_state_own_dir /
+    echo $?
+  )"
+
+  # The payload alone names the session: no second dir for the hook's process,
+  # which the time limit of the repository's status would write to.
+  rm -rf -- "$pr_run"
+  git init -q "$pr/repo"
+  _RUN_HOOK_ENV=(
+    AGENTGUARD_SESSION_ID= AGENTGUARD_NAME=agent CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID=
+    CLAUDE_CODE_CURRENT_SESSION_ID= HOME="$pr/home" TMPDIR="$pr/tmp" XDG_RUNTIME_DIR="$pr/run" XDG_STATE_HOME="$pr/state"
+  )
+  (cd "$pr/repo" && _run_hook_env "$SESSION_START" '{"session_id":"pr-payload"}')
+  unset _RUN_HOOK_ENV
+  _assert_eq "session start: keeps state under the payload's session alone" "$pr_run/pr-payload" \
+    "$(find "$pr_run" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)"
+  mkdir -p "$pr_run"
+
+  # Where a sandbox denies the removal, nothing breaks.
+  _pr_old "$pr_run/pr-denied"
+  : >"$pr_run/.writable"
+  chmod 400 "$pr_run/.writable"
+  chmod 500 "$pr_run"
+  _pr_start pr-own
+  _assert_eq "prune: a denied root is left alone, without an error" "0 present " \
+    "$HOOK_EXIT $(_sr_presence "$pr_run/pr-denied") $HOOK_STDERR"
+  chmod 700 "$pr_run"
 fi
 
 _test_summary

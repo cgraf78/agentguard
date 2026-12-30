@@ -418,13 +418,18 @@ _hook_watch_forget() {
 # what their watchers follow. Keys whose producer recorded them merged or
 # closed are skipped: only _hook_watch_rearm_key revives those. Prints the
 # label of each key it re-armed, one per line.
+# Keys that were already a day old when the session was resumed stay as they
+# are (_hook_watch_resume): the push need not be for them, and it would bring
+# back all that ended long ago. Their labels are printed with a leading `?`. One
+# that was watched again since is in use and re-arms like any other.
 _hook_watch_rearm() {
-  local tool_dir="$1" id base file key scope now all=0 match
+  local tool_dir="$1" id base file key scope now all=0 match quiet
   shift
   _hook_watch_tool_id "$tool_dir" id || return 1
   _hook_watch_session_dir base || return 1
   base="$base/$id"
   [ -d "$base/keys" ] || return 0
+  _hook_watch_quiet quiet "${base%/*}"
   for scope in "$@"; do
     [ "$scope" != ALL ] || all=1
   done
@@ -444,6 +449,11 @@ _hook_watch_rearm() {
       [ "$match" = 1 ] || continue
     fi
     _hook_watch_terminal "$key" && continue
+    if [ $((_HOOK_WATCH_KEY_EPOCH + _HOOK_WATCH_RECENT)) -le "$quiet" ] &&
+      ! _hook_watch_exited_since "$key" "${base%/*}/quiet-before"; then
+      printf '?%s\n' "$_HOOK_WATCH_KEY_LABEL"
+      continue
+    fi
     _hook_watch_write_key "$base" "$key" "$now" "$_HOOK_WATCH_KEY_SCOPE" \
       "$_HOOK_WATCH_KEY_LABEL" &&
       printf '%s\n' "$_HOOK_WATCH_KEY_LABEL"
@@ -532,16 +542,56 @@ _hook_watch_satisfied() {
   _hook_watch_watched "$key" "$scope" "$argv"
 }
 
+# How long before a resume work still counts as recent, in seconds: checks end
+# within hours, and a push from last night still wants its result in the morning.
+_HOOK_WATCH_RECENT=86400
+
+# Set the variable named by $1 to the time at which this session was last
+# resumed (_hook_watch_resume), or to 0. $2 is its watch directory. A time that
+# lies ahead (the clock was set back) counts for nothing: it would silence new
+# work.
+_hook_watch_quiet() {
+  local _qu_value='' _qu_now
+  printf -v "$1" 0
+  [ -f "$2/quiet-before" ] || return 0
+  read -r _qu_value 2>/dev/null <"$2/quiet-before" || [ -n "$_qu_value" ] || return 0
+  _hook_watch_epoch _qu_value "$_qu_value"
+  _hook_now _qu_now && [ "$_qu_value" -le "$_qu_now" ] || return 0
+  printf -v "$1" '%s' "$_qu_value"
+}
+
+# Whether a watcher run for key $1 ended after file $2 was written.
+_hook_watch_exited_since() {
+  local dir
+  for dir in ${_HOOK_WATCH_DIRS[@]+"${_HOOK_WATCH_DIRS[@]}"}; do
+    [ "$dir/exited/$1" -nt "$2" ] && _hook_watch_file_ok "$dir/exited/$1" && return 0
+  done
+  return 1
+}
+
+# Store in the variable named by $1 the first ten of the space-led labels $2,
+# and how many more there are.
+_hook_watch_some() {
+  local _so_text="$2"
+  local -a _so_labels=()
+  read -r -a _so_labels <<<"$2"
+  [ "${#_so_labels[@]}" -le 10 ] ||
+    _so_text=" ${_so_labels[*]:0:10} and $((${#_so_labels[@]} - 10)) more"
+  printf -v "$1" '%s' "$_so_text"
+}
+
 # _hook_watch_collect
 #
 # Fill _HOOK_WATCH_UNMET with "<tool-id> <key>" for every key this session
 # recorded that is not satisfied (see _hook_watch_satisfied). A tool
 # whose producer state cannot be trusted (or whose session metadata is
-# unreadable) contributes nothing. File tests and reads only: no network.
+# unreadable) contributes nothing. Neither does a key that was a day old when the
+# session was resumed (_hook_watch_resume), unless its watcher ended since. File tests and reads only: no network.
 _hook_watch_collect() {
-  local base tool_base id file key
+  local base tool_base id file key quiet
   _HOOK_WATCH_UNMET=()
   _hook_watch_session_dir base || return 0
+  _hook_watch_quiet quiet "$base"
   for tool_base in "$base"/*; do
     [ -d "$tool_base/keys" ] || continue
     id="${tool_base##*/}"
@@ -551,12 +601,75 @@ _hook_watch_collect() {
       key="${file##*/}"
       _hook_watch_name_ok "$key" || continue
       _hook_watch_read_key "$file" || continue
+      if [ $((_HOOK_WATCH_KEY_EPOCH + _HOOK_WATCH_RECENT)) -le "$quiet" ]; then
+        _hook_watch_exited_since "$key" "$base/quiet-before" || continue
+        # Only what was checked since then answers for it: a green result from
+        # before must not hide that this watcher failed.
+        _HOOK_WATCH_KEY_EPOCH="$quiet"
+      fi
       _hook_watch_satisfied "$key" "$_HOOK_WATCH_KEY_SCOPE" \
         "$_HOOK_WATCH_KEY_EPOCH" "$_HOOK_WATCH_TOOL_ARGV" && continue
       _HOOK_WATCH_UNMET[${#_HOOK_WATCH_UNMET[@]}]="$id $key"
     done
   done
   return 0
+}
+
+# Date what was old at the last resume, $2, but was watched again since by that
+# resume: it is in use, whatever the watcher found, and must not count as old at
+# the next one. $1 is the session's watch directory. The files keep their own
+# times, as a newer one would arm another Stop block.
+_hook_watch_redate() {
+  local base="$1" quiet="$2" tool_base file key times="$1/quiet-times"
+  [ "$quiet" -gt 0 ] || return 0
+  for tool_base in "$base"/*; do
+    [ -d "$tool_base/keys" ] || continue
+    _hook_watch_read_tool "$tool_base/tool" || continue
+    _hook_watch_roots "$_HOOK_WATCH_TOOL_DIR" || continue
+    for file in "$tool_base/keys"/*; do
+      key="${file##*/}"
+      _hook_watch_name_ok "$key" || continue
+      _hook_watch_read_key "$file" || continue
+      [ $((_HOOK_WATCH_KEY_EPOCH + _HOOK_WATCH_RECENT)) -le "$quiet" ] || continue
+      _hook_watch_exited_since "$key" "$base/quiet-before" || continue
+      touch -r "$file" "$times" 2>/dev/null || continue
+      # Another window can have pushed since the first look.
+      _hook_watch_read_key "$file" || continue
+      [ $((_HOOK_WATCH_KEY_EPOCH + _HOOK_WATCH_RECENT)) -le "$quiet" ] || continue
+      _hook_watch_write_key "$tool_base" "$key" "$quiet" "$_HOOK_WATCH_KEY_SCOPE" \
+        "$_HOOK_WATCH_KEY_LABEL" || true
+      touch -r "$times" "$file" 2>/dev/null || true
+    done
+  done
+  [ ! -e "$times" ] || rm -f -- "$times"
+}
+
+# _hook_watch_resume
+#
+# Stop asking for a watcher of what this session started more than a day before
+# it was resumed: nothing here knows whether that finished meanwhile, by hand or
+# on another machine, and most of it did. What has no result is named once in the
+# hook context instead. Newer work is asked for as ever: if it finished, one
+# watcher run says so. The time of the resume does it, so the records stay. A
+# watcher that still runs and ends later counts, and so does a new record or a
+# re-arm by key, but no push that need not be for it (_hook_watch_rearm).
+# A session that goes on in a second window while the first still runs shares
+# that time, so the first is not asked for its old work either.
+_hook_watch_resume() {
+  local base entry now quiet labels=''
+  _hook_watch_session_dir base || return 0
+  _hook_now now || return 0
+  _hook_watch_quiet quiet "$base"
+  _hook_watch_redate "$base" "$quiet"
+  _hook_watch_collect
+  for entry in ${_HOOK_WATCH_UNMET[@]+"${_HOOK_WATCH_UNMET[@]}"}; do
+    _hook_watch_read_key "$base/${entry%% *}/keys/${entry#* }" || continue
+    [ $((_HOOK_WATCH_KEY_EPOCH + _HOOK_WATCH_RECENT)) -gt "$now" ] || labels="$labels $_HOOK_WATCH_KEY_LABEL"
+  done
+  _hook_write_atomic "$base/quiet-before" "$now" || return 0
+  _hook_watch_some labels "$labels"
+  [ -z "$labels" ] ||
+    _hook_context "More than a day before this session was resumed, it started work whose result is not on record here:$labels. It may have finished meanwhile. Look at its state once before you rely on it or report it."
 }
 
 # _hook_watch_claim_block <tool-dir> <key>

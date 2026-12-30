@@ -848,10 +848,21 @@ _hook_gh_reconcile_label() {
 
 # Append the labels a record or re-arm printed (one per line) to
 # _HOOK_GH_W_LABELS, each once.
+# A label that _hook_watch_rearm left alone (`?`) goes to _HOOK_GH_W_OLDER.
 _hook_gh_add_labels() {
   local label
   while IFS= read -r label; do
     [ -n "$label" ] || continue
+    case "$label" in
+      '?'*)
+        label="${label#?}"
+        case " $_HOOK_GH_W_OLDER " in
+          *" $label "*) ;;
+          *) _HOOK_GH_W_OLDER="$_HOOK_GH_W_OLDER $label" ;;
+        esac
+        continue
+        ;;
+    esac
     case " $_HOOK_GH_W_LABELS " in
       *" $label "*) ;;
       *) _HOOK_GH_W_LABELS="$_HOOK_GH_W_LABELS $label" ;;
@@ -1099,6 +1110,16 @@ _hook_gh_fill_hint() {
   printf -v "$1" '%s' "$_fh_out$_fh_in"
 }
 
+# Store in the variable named by $1 a sentence on the pull requests from before
+# the session was resumed that a push can have gone to, or nothing.
+_hook_gh_older_note() {
+  local _on_labels=''
+  printf -v "$1" '%s' ''
+  [ -n "${_HOOK_GH_W_OLDER:-}" ] || return 0
+  _hook_watch_some _on_labels "$_HOOK_GH_W_OLDER"
+  printf -v "$1" '%s' " This session worked on$_on_labels before it was resumed; if this went to one of them, watch that one."
+}
+
 # _hook_gh_checks_reminder [<watch-command>]
 #
 # Emit the general pull-request checks reminder, for output or commands that
@@ -1109,8 +1130,9 @@ _hook_gh_fill_hint() {
 # --watch`. A `<labels>` token in the hint becomes `<pr>`: no pull request
 # is known here. Sets _HOOK_GH_WATCH_REMINDED. Callers de-duplicate.
 _hook_gh_checks_reminder() {
-  local watch="${1:-}" agent advice completion lead hint
-  lead='PR checks gate: if this pushed or opened a GitHub pull request, it is not done or green until its checks pass on the pushed commit.'
+  local watch="${1:-}" agent advice completion lead hint older
+  _hook_gh_older_note older
+  lead="PR checks gate: if this pushed or opened a GitHub pull request, it is not done or green until its checks pass on the pushed commit.$older"
   _HOOK_GH_WATCH_REMINDED=1
   if [ -n "${AGENTGUARD_PR_WATCH_HINT:-}" ]; then
     _hook_gh_fill_hint hint "$AGENTGUARD_PR_WATCH_HINT" '<pr>'
@@ -1179,8 +1201,9 @@ _hook_gh_checks_reminder() {
 _hook_gh_watch_pass() {
   local text="$1" output="$2" status="$3" background="$4" watch="${5:-}"
   local hint command advice completion key known lead reconcile=0 forget=0
-  local agent foreground='' how='in the background'
+  local agent foreground='' how='in the background' older=''
   _HOOK_GH_W_LABELS=''
+  _HOOK_GH_W_OLDER=''
   _HOOK_GH_W_RECONCILE_LABELS=''
   _HOOK_GH_WATCH_LABELS=''
   _HOOK_GH_WATCH_PASS_REMINDED=''
@@ -1301,6 +1324,8 @@ _hook_gh_watch_pass() {
     if [ -z "$known" ]; then
       lead="PR checks gate: this command may have started checks on $_HOOK_GH_WATCH_LABELS; the runtime did not report an exit status. Keep watching until the current head is confirmed green or the pull request is merged or closed."
     fi
+    _hook_gh_older_note older
+    lead="$lead$older"
     if [ -n "${AGENTGUARD_PR_WATCH_HINT:-}" ]; then
       _hook_gh_fill_hint hint "$AGENTGUARD_PR_WATCH_HINT" "$_HOOK_GH_WATCH_LABELS"
       _hook_remind "$lead $hint"
@@ -1315,10 +1340,11 @@ _hook_gh_watch_pass() {
     return 0
   fi
   # Otherwise once per prompt for the same command text: re-running it while
-  # monitoring must not repeat the reminder.
+  # monitoring must not repeat the reminder. A push that may be for a pull request
+  # from before a resume always reminds, as Stop will not ask for that one.
   [ -z "${_HOOK_GH_WATCH_REMINDED:-}" ] || return 0
   key="pr-checks-$(printf '%s' "command:$text" | cksum | tr -d ' ')"
-  if _hook_once_per_prompt "$key"; then
+  if [ -n "$_HOOK_GH_W_OLDER" ] || _hook_once_per_prompt "$key"; then
     _hook_gh_checks_reminder "$watch"
     _HOOK_GH_WATCH_PASS_REMINDED=1
   else

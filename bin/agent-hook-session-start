@@ -74,6 +74,10 @@ _session_status() {
   exec 8>&- 9<&-
 }
 
+# First of all, because the payload can name the session, and with it the state
+# dir: the time limit below caches its tool there. Extensions read both, too.
+_hook_hm_read_input
+
 # Detect repo type and check for uncommitted changes.
 # Ordered by preference: sl (Sapling) > git > jj (Jujutsu).
 changes=''
@@ -103,8 +107,6 @@ if [ "$_session_agent" = codex ]; then
   _hook_context 'Use git -C /absolute/repository for Git commands targeting a checkout: older Codex releases omit exec_command workdir from hook payloads. Explicit -C keeps repository protections accurate without weakening them.'
 fi
 
-# Extensions read the payload and the state dir it selects.
-_hook_hm_read_input
 # A reused session key (pid-derived fallbacks repeat after logout/reboot)
 # must not inherit a previous session's churn bypass: the marker persists in
 # the state-home tiers, so drop it at every session start. The churn counters
@@ -119,6 +121,7 @@ if ! _hook_hm_backend; then
     _hook_edit_churn_bypass_clear
     _hook_remark_older_codex
     _hook_edit_churn_clear
+    ! _hook_start_resumes || _hook_state_resume
   fi
   _hook_muse_child_reap
   _hook_drop_pending_context start

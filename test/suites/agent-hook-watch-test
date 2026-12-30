@@ -2032,6 +2032,270 @@ fi
 _producer_reset
 
 echo ""
+echo "=== resume: work from before the session ended ==="
+
+START="$BIN_DIR/agent-hook-session-start"
+OLD_URL=https://github.com/o/r/pull/7
+YOUNG_URL=https://github.com/o/r/pull/8
+
+# A session with one push of three days ago and one of an hour ago.
+_seed_ended() {
+  _producer_reset
+  _new_sid
+  _seed_key o_r_7 $(($(date +%s) - 259200)) o_r "$OLD_URL"
+  _seed_key o_r_8 $(($(date +%s) - 3600)) o_r "$YOUNG_URL"
+}
+_stop_asks() {
+  _new_prompt
+  _run "$STOP" "${1:-claude}" '{"hook_event_name":"Stop"}'
+  printf '%s' "$HOOK_STDERR" | grep -o 'pull/[0-9]*' | sort -u | tr '\n' ' '
+}
+_start_event() {
+  jq -nc --arg sid "$SID" --arg source "$1" --arg event "${2:-SessionStart}" --arg agent "${3:-}" \
+    '{session_id:$sid, hook_event_name:$event}
+      + (if $source == "" then {} else {source:$source} end)
+      + (if $agent == "" then {} else {agent_id:$agent} end)'
+}
+
+_seed_ended
+_assert_eq "resume: before it, Stop asks about both" "pull/7 pull/8 " "$(_stop_asks)"
+
+for _agent in claude codex pi muse opencode; do
+  _source=resume
+  [ "$_agent" != opencode ] || _source=''
+  _seed_ended
+  WATCH_ENV=(AGENTGUARD_WATCH_BLOCK=1)
+  _run "$START" "$_agent" "$(_start_event "$_source")"
+  _assert_contains "resume, $_agent: the start names the old push" "$OLD_URL" "$HOOK_STDOUT"
+  _assert_not_contains "resume, $_agent: and not the recent one" "$YOUNG_URL" "$HOOK_STDOUT"
+  _assert_eq "resume, $_agent: Stop asks for the recent one as before" "pull/8 " "$(_stop_asks "$_agent")"
+  _new_prompt
+  rm -rf -- "$(_session_tool)/blocked"
+  _run "$STOP" "$_agent" '{"hook_event_name":"Stop"}'
+  _assert_eq "resume, $_agent: and blocks where it did" "$([ "$_agent" = claude ] && echo 2 || echo 0)" "$HOOK_EXIT"
+  _assert_eq "resume, $_agent: the records stay" "o_r_7 o_r_8" "$(_recorded_keys)"
+  _run "$START" "$_agent" "$(_start_event "$_source")"
+  _assert_not_contains "resume, $_agent: the old push is named once" "$OLD_URL" "$HOOK_STDOUT"
+  # The next push to it is watched as ever.
+  _seed_key o_r_7 "$(date +%s)" o_r "$OLD_URL"
+  _assert_eq "resume, $_agent: a new push counts again" "pull/7 pull/8 " "$(_stop_asks "$_agent")"
+  WATCH_ENV=()
+done
+
+# What is no resume changes nothing.
+for _case in 'startup||' 'compact||' 'clear||' '|PostCompact|' 'resume||child-1'; do
+  IFS='|' read -r _source _event _child <<<"$_case"
+  _seed_ended
+  _run "$START" claude "$(_start_event "$_source" "${_event:-SessionStart}" "$_child")"
+  _assert_eq "no resume ($_case): Stop still asks about both" "pull/7 pull/8 " "$(_stop_asks)"
+done
+
+_seed_ended
+for _key in 7 8; do printf '%s green %s\n' "$(printf '%040d' 1)" "$(date +%s)" >"$PRODUCER/done/o_r_$_key"; done
+_run "$START" claude "$(_start_event resume)"
+_assert_not_contains "resume: a push with a result on record is not named" "$OLD_URL" "$HOOK_STDOUT"
+_assert_eq "resume: and not asked for" "" "$(_stop_asks)"
+
+_seed_ended
+WATCH_ENV=(AGENTGUARD_WATCH=0)
+_run "$START" claude "$(_start_event resume)"
+_assert_not_contains "resume: nothing is said with the watch turned off" "$OLD_URL" "$HOOK_STDOUT"
+WATCH_ENV=()
+
+_seed_ended
+printf 'broken\n' >"$STATE_ROOT/$SID/watch/quiet-before"
+_assert_eq "resume: an unreadable time silences nothing" "pull/7 pull/8 " "$(_stop_asks)"
+
+printf '%s\n' $(($(date +%s) + 90000)) >"$STATE_ROOT/$SID/watch/quiet-before"
+_assert_eq "resume: a time that lies ahead silences nothing" "pull/7 pull/8 " "$(_stop_asks)"
+
+# A push need not be for the pull requests from before, and most of them ended.
+_labels_after_push() {
+  _run "$POST_BASH" claude "$(_payload "git push" "" 0 $'To github.com:o/r.git\n   1111111..2222222  topic -> topic')"
+  _context
+}
+_seed_ended
+_run "$START" claude "$(_start_event resume)"
+_context_pushed=$(_labels_after_push)
+_assert_contains "resume, push: re-arms the recent one" "started checks on $YOUNG_URL," "$_context_pushed"
+_assert_contains "resume, push: only mentions the old one" \
+  "worked on $OLD_URL before it was resumed" "$_context_pushed"
+_assert_eq "resume, push: Stop asks for the recent one alone" "pull/8 " "$(_stop_asks)"
+
+_seed_ended
+rm -- "$(_session_tool)/keys/o_r_8"
+_run "$START" claude "$(_start_event resume)"
+_context_pushed=$(_labels_after_push)
+_assert_contains "resume, push: the general reminder mentions an old one" \
+  "worked on $OLD_URL before it was resumed" "$_context_pushed"
+_assert_contains "resume, push: and stays general" "if this pushed or opened" "$_context_pushed"
+_assert_eq "resume, push: Stop does not ask for the old one" "" "$(_stop_asks)"
+_run "$POST_BASH" claude "$(_payload "gh pr ready 7" "" 0 "")"
+_assert_eq "resume: naming the old one re-arms it" "pull/7 " "$(_stop_asks)"
+
+_seed_ended
+_assert_not_contains "no resume, push: mentions no older ones" "before it was resumed" "$(_labels_after_push)"
+_assert_eq "no resume, push: re-arms both" "pull/7 pull/8 " "$(_stop_asks)"
+
+# A watcher outlived the session, and its result is news. One that had ended is not.
+_seed_ended
+printf '1 action failed %s\n' "$(date +%s)" >"$PRODUCER/exited/o_r_7"
+touch -t 202001010000 "$PRODUCER/exited/o_r_7"
+_run "$START" claude "$(_start_event resume)"
+_assert_eq "resume: a watcher that had ended before stays quiet" "pull/8 " "$(_stop_asks)"
+touch -t 202001010000 "$STATE_ROOT/$SID/watch/quiet-before"
+printf '1 action failed %s\n' "$(date +%s)" >"$PRODUCER/exited/o_r_7"
+_assert_eq "resume: a watcher that fails afterwards counts" "pull/7 pull/8 " "$(_stop_asks)"
+
+# One watcher run settles a recent push that ended meanwhile.
+_seed_ended
+_run "$START" claude "$(_start_event resume)"
+printf '%s merged %s\n' "$(printf '%040d' 1)" "$(date +%s)" >"$PRODUCER/done/o_r_8"
+_assert_eq "resume: a result that a watcher found settles the recent one" "" "$(_stop_asks)"
+
+# What is not asked for is named: nothing falls between the two.
+_seed_ended
+_seed_key o_r_7 $(($(date +%s) - 86400)) o_r "$OLD_URL"
+_seed_key o_r_8 $(($(date +%s) - 86400 + 60)) o_r "$YOUNG_URL"
+_run "$START" claude "$(_start_event resume)"
+_assert_contains "resume: a day old is named" "$OLD_URL" "$HOOK_STDOUT"
+_assert_not_contains "resume: and a minute less is not" "$YOUNG_URL" "$HOOK_STDOUT"
+_assert_eq "resume: but asked for" "pull/8 " "$(_stop_asks)"
+
+# The day ends in the second: one second less still counts.
+_seed_ended
+_run "$START" claude "$(_start_event resume)"
+_quiet=$(cat "$STATE_ROOT/$SID/watch/quiet-before")
+_seed_key o_r_7 $((_quiet - 86400)) o_r "$OLD_URL"
+_seed_key o_r_8 $((_quiet - 86399)) o_r "$YOUNG_URL"
+_assert_eq "resume: a day is the limit" "pull/8 " "$(_stop_asks)"
+
+# An old pull request that is worked on again is asked for like any other.
+# Prints what Stop asks for after a push and then a watcher that ended with $1.
+_push_then_watch() {
+  _run "$POST_BASH" claude "$(_payload "git push" "" 0 $'To github.com:o/r.git\n   1111111..2222222  topic -> topic')"
+  # Not a second ahead: the result would answer for a push that follows at once.
+  printf '%s\n' "$1 $(date +%s)" >"$PRODUCER/exited/o_r_7"
+  _stop_asks
+}
+# A session with an old push alone, whose result was green, resumed a while ago.
+_seed_worked_on() {
+  _seed_ended
+  rm -- "$(_session_tool)/keys/o_r_8"
+  printf '%s green %s\n' "$(printf '%040d' 1)" $(($(date +%s) - 200000)) >"$PRODUCER/done/o_r_7"
+  _run "$START" claude "$(_start_event resume)"
+  printf '%s\n' $(($(date +%s) - 60)) >"$STATE_ROOT/$SID/watch/quiet-before"
+  touch -t 202001010000 "$STATE_ROOT/$SID/watch/quiet-before"
+}
+_seed_worked_on
+_assert_eq "resume, worked on: a red watcher counts despite an old green result" "pull/7 " \
+  "$(_push_then_watch '1 action failed')"
+_assert_contains "resume, worked on: the next push re-arms it" "started checks on $OLD_URL," "$(_labels_after_push)"
+_assert_eq "resume, worked on: and Stop asks for it" "pull/7 " "$(_stop_asks)"
+_seed_worked_on
+_push_then_watch '1 action failed' >/dev/null
+_run "$START" claude "$(_start_event resume)"
+_assert_eq "resume, worked on: Stop asks for it after a second resume" "pull/7 " "$(_stop_asks)"
+_assert_contains "resume, worked on: and the next push re-arms it" "started checks on $OLD_URL," "$(_labels_after_push)"
+_seed_worked_on
+_assert_eq "resume, worked on: a green watcher is enough" "" "$(_push_then_watch '0 done green')"
+_seed_key o_r_7 $(($(date +%s) - 259200)) o_r "$OLD_URL"
+_assert_contains "resume, worked on: a push after the green one re-arms it" \
+  "started checks on $OLD_URL," "$(_labels_after_push)"
+_seed_worked_on
+WATCH_ENV=(AGENTGUARD_WATCH_BLOCK=1)
+_push_then_watch '1 action failed' >/dev/null
+_labels_after_push >/dev/null
+_new_prompt
+_run "$STOP" claude '{"hook_event_name":"Stop"}'
+_assert_eq "resume, worked on: a fix that nobody watches blocks" "2" "$HOOK_EXIT"
+_run "$STOP" claude '{"hook_event_name":"Stop"}'
+_assert_eq "resume, worked on: but only once" "0" "$HOOK_EXIT"
+# A failure that already had its block gets no other one from a resume alone.
+_seed_worked_on
+_push_then_watch '1 action failed' >/dev/null
+for _file in "$(_session_tool)/keys/o_r_7" "$PRODUCER/exited/o_r_7"; do touch -t 202001010001 "$_file"; done
+_run "$START" claude "$(_start_event resume)"
+_new_prompt
+_run "$STOP" claude '{"hook_event_name":"Stop"}'
+_assert_eq "resume, worked on: a second resume alone does not block again" "0 pull/7" \
+  "$HOOK_EXIT $(printf '%s' "$HOOK_STDERR" | grep -o 'pull/7' | sort -u)"
+# Nor does a stall that its watcher reported after that block.
+_seed_worked_on
+_first_resume=$(cat "$STATE_ROOT/$SID/watch/quiet-before")
+_push_then_watch '1 action failed' >/dev/null
+for _file in "$(_session_tool)/keys/o_r_7" "$(_session_tool)/blocked/o_r_7"; do touch -t 202001010001 "$_file"; done
+printf '8 stall blocked %s\n' "$(date +%s)" >"$PRODUCER/exited/o_r_7"
+_run "$START" claude "$(_start_event resume)"
+_new_prompt
+_run "$STOP" claude '{"hook_event_name":"Stop"}'
+_assert_eq "resume, worked on: a stall does not block after a second resume" 0 "$HOOK_EXIT"
+_assert_eq "resume, worked on: which dates it by the first" "$_first_resume" "$(_key_epoch o_r_7)"
+_assert_eq "resume, worked on: and leaves no file behind" "quiet-before" \
+  "$(cd "$STATE_ROOT/$SID/watch" && for _file in quiet*; do echo "$_file"; done)"
+# In use stays in use when the watcher ended green.
+_seed_worked_on
+_push_then_watch '0 done green' >/dev/null
+_run "$START" claude "$(_start_event resume)"
+_assert_not_contains "resume, worked on: a green one is not named" "$OLD_URL" "$HOOK_STDOUT"
+_labels_after_push >/dev/null
+_new_prompt
+_run "$STOP" claude '{"hook_event_name":"Stop"}'
+_assert_eq "resume, worked on: a fix after a green one and a second resume blocks" 2 "$HOOK_EXIT"
+WATCH_ENV=()
+
+# No watcher has ended yet, so the reminder is all there is: it comes each time.
+_seed_worked_on
+_new_prompt
+_labels_after_push >/dev/null
+_assert_contains "resume, push: the same push again is reminded of again" \
+  "worked on $OLD_URL before" "$(_labels_after_push)"
+
+# What a push does not mention: ended pull requests, and those of another pass.
+_seed_worked_on
+printf '%s merged %s\n' "$(printf '%040d' 1)" $(($(date +%s) - 200000)) >"$PRODUCER/done/o_r_7"
+_assert_not_contains "resume, push: a merged one is not mentioned" "$OLD_URL" "$(_labels_after_push)"
+_new_sid
+WATCH_ENV=(_HOOK_GH_W_OLDER=" $OLD_URL")
+_assert_not_contains "push: nothing is left over from an earlier pass" "before it was resumed" "$(_labels_after_push)"
+WATCH_ENV=()
+
+# Its age counts at the resume, not at the push.
+_seed_ended
+_run "$START" claude "$(_start_event resume)"
+printf '%s\n' $(($(date +%s) - 7200)) >"$STATE_ROOT/$SID/watch/quiet-before"
+_seed_key o_r_8 $(($(date +%s) - 90000)) o_r "$YOUNG_URL"
+_assert_contains "resume, push: a day counts from the resume" "started checks on $YOUNG_URL," "$(_labels_after_push)"
+
+# A planted link is no watcher's record.
+_seed_worked_on
+printf '1 action failed %s\n' "$(date +%s)" >"$TEST_TMPDIR/planted"
+ln -s "$TEST_TMPDIR/planted" "$PRODUCER/exited/o_r_7"
+_assert_eq "resume: a link in the place of a result counts for nothing" "" "$(_stop_asks)"
+rm -- "$PRODUCER/exited/o_r_7"
+
+# Room in the start's context belongs to the memory.
+_seed_ended
+for _key in {20..31}; do
+  _seed_key "o_r_$_key" $(($(date +%s) - 100000)) o_r "https://github.com/o/r/pull/$_key"
+done
+_run "$START" claude "$(_start_event resume)"
+_assert_contains "resume: a long list is cut" "pull/29 and 3 more. It may" "$HOOK_STDOUT"
+
+# Grok names no agent id for every subagent, and a source can be unreadable.
+_seed_ended
+_run "$START" grok "$(_start_event '' SubagentStart)"
+_assert_eq "no resume (a subagent without an id): nothing changes" "absent" \
+  "$([ -e "$STATE_ROOT/$SID/watch/quiet-before" ] && echo present || echo absent)"
+_no_source=$(_tmpdir)
+printf '#!/bin/sh\ncase "$*" in *.source*) exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v jq)" >"$_no_source/jq"
+chmod +x "$_no_source/jq"
+_seed_ended
+RUN_PATH="$_no_source:$WITH_WATCH_PATH" _run "$START" claude "$(_start_event compact)"
+_assert_eq "no resume (an unreadable source): nothing changes" "absent" \
+  "$([ -e "$STATE_ROOT/$SID/watch/quiet-before" ] && echo present || echo absent)"
+
+echo ""
 echo "=== hooks: exact subprocess counts on paths without obligations ==="
 
 # The whole hooks, not copies of their gates: a no-obligation Stop, and a

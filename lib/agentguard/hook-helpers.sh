@@ -755,9 +755,9 @@ _hook_codex_process_key() {
 # user on a shared host pre-create it (as a dir they own, or a symlink) and then
 # tamper with another session's guard state, deny writes, or redirect them into
 # a victim's tree (CWE-377/CWE-59). Prefer an absolute XDG_RUNTIME_DIR: a
-# per-user 0700 directory the system wipes on logout, which is the canonical
-# home for ephemeral runtime state and keeps stale per-session dirs from
-# accumulating. Fall back to an absolute XDG_STATE_HOME, then ~/.local/state,
+# per-user 0700 directory, which is the canonical home for ephemeral runtime
+# state. The system wipes it on logout, but an account that lingers never logs
+# out, so _hook_state_prune clears it as well. Fall back to an absolute XDG_STATE_HOME, then ~/.local/state,
 # and only to a uid-scoped tmp path when neither an XDG root nor HOME is
 # available, so hooks never hard-fail. Threat model: HOME-present
 # deployments are supported; the tmp fallback has no ownership/symlink
@@ -779,10 +779,7 @@ _hook_codex_process_key() {
 # denied runtime root (a sandboxed agent after reboot, before any
 # unsandboxed hook has created it), which pays a failing mkdir per hook.
 #
-# Sets _HOOK_STATE_ROOT and _HOOK_STATE_DURABLE (1 for the XDG_STATE_HOME and
-# ~/.local/state tiers, which nothing wipes at logout; never for the runtime
-# tier or the unhardened tmp fallback). Cached per session key and
-# environment.
+# Sets _HOOK_STATE_ROOT. Cached per session key and environment.
 _hook_resolve_state_root() {
   local key="$1" root runtime='' state_home='' cache
   # The answer depends on the env as well as the key, and refreshes can run
@@ -798,12 +795,10 @@ _hook_resolve_state_root() {
     /*) state_home="$XDG_STATE_HOME/agentguard/hook-state" ;;
   esac
   _HOOK_STATE_ROOT_KEY="$cache"
-  _HOOK_STATE_DURABLE=''
   for root in "$runtime" "$state_home" "${HOME:+$HOME/.local/state/agentguard/hook-state}"; do
     [ -n "$root" ] || continue
     _hook_state_tier_ok "$root" "$key" || continue
     _HOOK_STATE_ROOT="$root"
-    [ "$root" = "$runtime" ] || _HOOK_STATE_DURABLE=1
     return 0
   done
   _HOOK_STATE_ROOT="${TMPDIR:-/tmp}/agentguard-hook-state-$(id -u 2>/dev/null || echo 0)"
@@ -824,32 +819,100 @@ _hook_state_tier_ok() {
   fi
 }
 
-# Durable-tier session state outlives logout, so session start removes
-# session dirs with nothing written for AGENTGUARD_STATE_PRUNE_DAYS (default
-# 30). There is deliberately no SessionEnd removal: Claude --resume, Codex
-# resume, and Grok reuse the session key and expect their markers (such as
-# the Hive Memory context marker) to survive. A session idle past the window
-# loses them, as a runtime-tier session does at logout.
-# Counter rewrites do not bump a session dir's mtime, so a dir is stale only
-# when nothing inside it is recent either. A live session that writes
-# nothing for the whole window is pruned too; it starts over, as a
-# runtime-tier session does after logout. Runs once per session start, never
-# on the per-tool hot path, and never under the tmp fallback, where the tree
-# may be another user's.
+# Session state outlives its session, so session start removes the dirs of
+# sessions with nothing written for AGENTGUARD_STATE_PRUNE_DAYS (default 30).
+# There is deliberately no SessionEnd removal: Claude --resume, Codex resume,
+# and Grok reuse the session key and expect their markers (such as the Hive
+# Memory context marker) to survive. A session idle past the window loses them
+# and starts over, also a live one that writes nothing for so long.
+# Every tier is pruned, whichever this session uses: another agent, or a
+# sandboxed one, can have filled it, and the system empties the runtime tier
+# only at a logout, which an account that lingers never has.
+# Runs once per session start, never on the per-tool hot path.
 _hook_state_prune() {
-  local days="${AGENTGUARD_STATE_PRUNE_DAYS:-30}" dir
-  [ -n "${_HOOK_STATE_DURABLE:-}" ] || return 0
-  [ -d "${_HOOK_STATE_ROOT:-}" ] || return 0
+  local days="${AGENTGUARD_STATE_PRUNE_DAYS:-30}" root
   # 0 (or anything non-numeric) disables pruning: `-mtime -0` matches nothing,
   # so every day-old dir would look stale however recently it was written.
   case "$days" in '' | *[!0-9]* | 0 | 0*) return 0 ;; esac
+  while IFS= read -r root; do
+    _hook_state_prune_root "$root" "$days"
+    # What a killed guard left of its stderr (_hook_capture_stderr).
+    if _hook_state_own_dir "$root-stderr"; then
+      find "$root-stderr" -mindepth 1 -maxdepth 1 -type f -mtime +"$days" \
+        -exec rm -f -- {} + 2>/dev/null || true
+    fi
+  done < <(_hook_state_roots)
+}
+
+# Whether $1 is a real directory of this user. The tmp tier has a name that
+# anybody could take first, and a link could lead anywhere.
+_hook_state_own_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]
+}
+
+# Remove from state root $1 up to 100 session dirs without a write in the last
+# $2 days; the next start goes on. Two scans and one removal for all of them, as
+# the host drops what the hook found once it takes too long.
+# Counter rewrites do not bump a session dir's mtime, so a dir is stale only
+# when nothing inside it is recent either.
+_hook_state_prune_root() {
+  local root="$1" days="$2" dir fresh
+  local -a old=() stale=()
+  _hook_state_own_dir "$root" || return 0
   while IFS= read -r dir; do
-    [ -n "$dir" ] || continue
-    [ "$dir" != "${_HOOK_STATE_DIR:-}" ] || continue
-    [ -z "$(find "$dir" -mtime -"$days" -print 2>/dev/null | head -n 1)" ] || continue
-    rm -rf -- "$dir" 2>/dev/null || true
-  done < <(find "$_HOOK_STATE_ROOT" -mindepth 1 -maxdepth 1 -type d \
-    -mtime +"$days" -print 2>/dev/null)
+    # Exactly <root>/<name>: a name with a line break comes in pieces.
+    [ "${dir%/*}" = "$root" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    # This session's state, and that of the one it runs in, by name: they can
+    # have a dir in a tier that they do not use now.
+    case "${dir##*/}" in
+      "${_HOOK_SESSION_KEY:-}" | "${_HOOK_PARENT_SESSION_KEY:-}") continue ;;
+    esac
+    old[${#old[@]}]="$dir"
+    [ "${#old[@]}" -lt 500 ] || break
+  done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -mtime +"$days" -print 2>/dev/null)
+  [ "${#old[@]}" -gt 0 ] || return 0
+  # A sandbox can deny the removal. Trying it at every start would cost the
+  # same each time.
+  { : >>"$root/.writable"; } 2>/dev/null || return 0
+  # Negated, as BSD find rounds an age up and `-mtime -1` would match nothing.
+  fresh=$'\n'$(find "${old[@]}" ! -mtime +"$days" -print 2>/dev/null)$'\n'
+  for dir in "${old[@]}"; do
+    case "$fresh" in *$'\n'"$dir"[/$'\n']*) continue ;; esac
+    stale[${#stale[@]}]="$dir"
+    [ "${#stale[@]}" -lt 100 ] || break
+  done
+  [ "${#stale[@]}" -eq 0 ] || rm -rf -- "${stale[@]}" 2>/dev/null || true
+}
+
+# Set _HOOK_START_SOURCE to what began this SessionStart: the payload's source,
+# nothing where the host names none, or `unknown` when it cannot be read. Grok sends no new SessionStart after a
+# compaction, so its PostCompact, which names no source, runs that hook.
+_hook_start_source() {
+  _HOOK_START_SOURCE=''
+  case "${_HOOK_INPUT:-}" in
+    *'"source"'*)
+      _HOOK_START_SOURCE=$(printf '%s' "$_HOOK_INPUT" | jq -r '.source // empty' 2>/dev/null) ||
+        _HOOK_START_SOURCE=unknown
+      ;;
+  esac
+  case "${_HOOK_INPUT_EVENT:-}" in PostCompact | post_compact) _HOOK_START_SOURCE=compact ;; esac
+}
+
+# Whether this start brings back a session that had ended. A host that names no
+# source (OpenCode) starts a session once per process, so state from before is
+# that of an earlier one. A subagent's start is none, whatever it names.
+_hook_start_resumes() {
+  ! _hook_starts_subagent || return 1
+  _hook_start_source
+  case "$_HOOK_START_SOURCE" in '' | resume) return 0 ;; *) return 1 ;; esac
+}
+
+# Adjust the state of a session that had ended and was resumed: work that nobody
+# watched gets a cutoff (_hook_watch_resume). Everything else goes on.
+_hook_state_resume() {
+  [ -d "${_HOOK_STATE_DIR:-}/watch" ] || return 0
+  ! _hook_flag_disabled "${AGENTGUARD_WATCH:-}" || return 0
+  _hook_load_watch && _hook_watch_resume
 }
 
 # Create a hook state directory (and parents) privately. XDG_RUNTIME_DIR is
