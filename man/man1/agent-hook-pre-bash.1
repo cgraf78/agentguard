@@ -27,6 +27,27 @@ overrides it. Interactive pagers, nonempty
 and unsupported output modes remain blocked.
 .PP
 A recursive
+.B rm
+.RB ( -r ,
+.BR -R ,
+.BR --recursive ,
+with or without
+.BR -f )
+is refused on
+.BR / ,
+the home folder, what is above it,
+.BR . ,
+and
+.BR .. ;
+on the folder in which the command started, also when only a failed
+.B cd
+leads there; on what is left of a path when a variable in it is empty; and on
+protected folders as a whole. Any other
+.B rm
+passes without a word. The section Recursive rm of the README has the rules and
+what the guard cannot see.
+.PP
+A recursive
 .B grep
 .RB ( -r ,
 .BR -R ,
@@ -170,6 +191,16 @@ launch warnings.
 Set to
 .B 1
 to block those launches instead of warning.
+.SH FILES
+.TP
+.I ~/.config/agentguard/protected-folders
+More protected folders, one path per line;
+.B ~
+is the home folder and
+.B *
+stands for any one name. The file (under an absolute
+.B XDG_CONFIG_HOME
+if that is set) can only add.
 .SH EXTENSIONS
 After base policy runs, AgentGuard sources matching extension files through
 its hook helper API. Extensions can add warnings, blocks, or context while the

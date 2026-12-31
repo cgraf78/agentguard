@@ -1,0 +1,1065 @@
+#!/usr/bin/env bash
+# agent-hook-recursive-rm-test — which folders a recursive rm may not remove.
+#
+# No command here is ever run: each is a text that the guard judges.
+
+# shellcheck disable=SC1090,SC1091,SC2016,SC2088 # dynamic helper path; literal shell text.
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+echo ""
+echo "=== recursive rm: which folders ==="
+
+_rm_home="$TEST_TMPDIR/recursive-rm"
+_rm_start="$_rm_home/git/app"
+mkdir -p "$_rm_start/.git" "$_rm_home/git/repo/.git" "$_rm_home/git/tree" "$_rm_home/work/a" \
+  "$_rm_home/.cache/scratch" "$_rm_home/.cache/x" "$_rm_home/bin" "$_rm_home/.config/agentguard" \
+  "$_rm_home/.cache/x/.git" "$_rm_home"/git/other/.{hg,sl,jj,svn}
+# A linked worktree has a file of that name.
+printf 'gitdir: elsewhere\n' >"$_rm_home/git/tree/.git"
+
+# _rm_table [FOLDER] <CASES: judge each line of CASES in one process, started in
+# FOLDER. A line is `no` (refused) or `ok` and the command, with `\n` for a line
+# break. Prints the lines that came out differently, then how many there were.
+_rm_table() {
+  env HOME="$_rm_home" bash -c '
+    lib=$1
+    _HOOK_BIN_DIR="$lib/../../bin"
+    # Before the files are read, as an old Bash would read them.
+    [ -z "${RM_COMPAT-}" ] || shopt -s "$RM_COMPAT" 2>/dev/null || :
+    source "$lib/runners.sh" && source "$lib/hook-command-classifier.sh" && source "$lib/guard-recursive-rm.sh" || exit 1
+    cd "$2" || exit 1
+    # As in the hook. Each case starts without what the one before left behind.
+    set -uo pipefail
+    count=0
+    while IFS= read -r line; do
+      case "$line" in "" | "#"*) continue ;; esac
+      printf -v AGENTGUARD_CMD_TRIMMED %b "${line#* }"
+      (
+        _recursive_rm_check "$AGENTGUARD_CMD_TRIMMED"
+        got=ok
+        [ -z "$_RECURSIVE_RM_REFUSAL" ] || got=no
+        [ "$got" = "${line%% *}" ] || printf "%s: %s | %s\n" "$got" "$line" "$_RECURSIVE_RM_REFUSAL"
+      ) || printf "failed: %s\n" "$line"
+      count=$((count + 1))
+    done
+    echo "$count judged"
+  ' _ "$AGENTGUARD_ROOT/lib/agentguard" "${1:-$_rm_start}"
+}
+
+_rm_cases="$TEST_TMPDIR/recursive-rm-cases"
+cat >"$_rm_cases" <<'CASES'
+# rule 1, spellings
+no rm -r ~
+no rm -R "$HOME"
+no rm --recursive ~/
+no rm --rec ~
+no rm ~ -r
+no rm -v -r -- ~
+no rm -r /
+no rm -r ~/*
+no rm -r ~/..
+no rm -r .
+no rm -rf ./*
+no \\rm -r ~
+no /bin/rm -r ~
+no command rm -r ~
+no command -p rm -r ~
+no env A=1 rm -r ~
+no env -i rm -r ~
+no nohup rm -r ~
+no timeout 5 rm -r ~
+no bash -c 'rm -r ~'
+no bash -c "cd /tmp/x; rm -r ~"
+no (rm -r ~)
+no { rm -r ~; }
+no for i in 1 2; do rm -r ~; done
+no if true; then rm -r ~; fi
+no x=$(rm -r ~)
+no f(){ rm -r ~; }; f
+no F=-rf; rm $F ~
+no F="-r -f"; rm $F ~
+no rm -{r,f} ~
+no rm -r /tmp/x ~
+no D=~; rm -rf "$D"
+no D=$HOME; rm -r "$D"/
+no D="$HOME/x"; rm -r "$D/.."
+no for d in /tmp/a ~; do rm -rf "$d"; done
+no rm -r ~>/dev/null
+no rm -r "${HOME:?}"
+no rm -r "${HOME:?}"/*
+no rm -rf ~ | tee log
+no xargs rm -r ~ < x
+no rm -r /home
+no rm -r ~/.[!.]* ~/*
+no rm -rf ~/{.ssh,x}
+no USER=x; rm -r /home/$NOPE
+# rule 2
+no cd /tmp/x; D=$PWD; cd ~; rm -rf "${D:?}"
+no cd /tmp/x.*; T=$PWD; cd p; ls\nrm a\ncd /; rm -rf $T
+no cd /tmp/x; python3 a.py; rm -r "$PWD"
+no rm -rf "$PWD"
+no rm -rf "$PWD"/
+no rm -rf "$PWD"/*
+no rm -rf "$(pwd)"
+no rm -rf ~+
+no cd /tmp/x; cd ~; rm -rf "$OLDPWD"
+no D=$PWD; cd /tmp; rm -rf "$D"
+no cd "$X" && rm -rf "$PWD"
+ok cd /tmp/x && rm -rf "$PWD"
+ok cd /tmp/x || exit 1; rm -rf "$PWD"
+ok cd /tmp/x || { echo no; exit 1; }; rm -rf "$PWD"
+ok set -e; cd /tmp/x; rm -rf "$PWD"
+ok set -euo pipefail\ncd /tmp/x\nD=$PWD\nrm -rf "$D"
+ok cd /tmp/x && D=$PWD && cd ~ && rm -rf "$D"
+ok rm -rf "$PWD/target"
+ok rm -rf $PWD/a $PWD/b/c
+ok cd /tmp/x; rm -rf "$PWD/out"
+# rule 3
+no cd /tmp/x; rm -rf .git
+no cd $D/tree; rm -rf .git; ls
+no cd /tmp/x; rm -rf *
+no rm -rf *
+no rm -rf -- *
+no cd /tmp/x && make; rm -rf *
+ok cd /tmp/x && rm -rf *
+ok cd /tmp/x && rm -rf .git
+ok cd /tmp/x && make && rm -rf ./out *
+ok (cd /tmp/x && rm -rf *); ls
+no (cd /tmp/x && make); rm -rf *
+no (cd /tmp/x && make) && rm -rf *
+ok if cd /tmp/x; then rm -rf *; fi
+no if cd /tmp/x; then ls; fi; rm -rf *
+ok cd /tmp/x && { ls; rm -rf *; }
+ok cd /tmp/x; rm -rf old new out logs
+ok cd /tmp/x; rm -rf out.* __pycache__ *.tmp
+no cd "$D" && rm -rf *
+ok cd "${D:?}" && rm -rf *
+# rule 4
+no rm -rf "$D/home"
+no rm -rf "$D"/*
+no rm -rf "$D/"
+no D=$(cat f); rm -rf "$D/home"
+no D=$(ls -d /tmp/x.* | head -1); rm -rf "$D/tmp"/*
+no f(){ rm -rf "$1"/*; }; f
+no rm -rf "$HOME/$X"
+no rm -rf ~/git/"$X"
+no D=; rm -rf "$D/home"
+no read -r D < f; rm -rf "$D/home"
+no unset D; rm -rf "$D"/*
+no rm -rf $(cat f)/tmp/*
+no rm -rf `cat f`/home
+no X=1 make; rm -rf "$Y"/*
+ok D=$(mktemp -d); rm -rf "$D/home" "$D"/*
+ok D=$(mktemp -d /tmp/x.XXXX) || exit; rm -rf "$D/tmp"
+ok D=/tmp/x; rm -rf "$D/home" "$D"/*
+ok D=/tmp/$1; rm -rf "$D/home"
+ok rm -rf "${D:?}/home" "${D:?}"/*
+ok : "${D:?}"; rm -rf "$D/home"
+ok for d in a b "c d"; do rm -rf "$d/home"; done
+ok for d in $(ls); do rm -rf "$d"/*; done
+ok for d in /tmp/x.*; do rm -rf "$d"/*; done
+ok [ -n "$D" ] && rm -rf "$D/home"
+ok case "$D" in /tmp/x.??) rm -rf "$D/home";; esac
+ok rm -rf "$D"
+ok rm -rf "$D/x" "$D/target" $1 "$@"
+ok f(){ local T; T=$(mktemp -d); rm -rf "$T/home"; }; f
+ok D=${1:-/tmp/x}; rm -rf "$D/home"
+no D=${1:-}; rm -rf "$D/home"
+ok rm -rf "${TMPDIR:-/tmp}/x"
+ok cat > f <<'EOF'\nS=\nrm -rf ~\nEOF\nS=/tmp/x\nrm -rf "$S/home"
+ok export D=/tmp/y; bash -c 'rm -rf "$D/home"'
+ok bash -c 'D=/tmp/x; rm -rf "$D/home"'
+no bash -c 'rm -rf "$D/home"'
+ok D=/tmp/x; for v in a b; do rm -rf "$D/$v"; done
+# rule 5
+no rm -rf ~/.ssh
+no rm -r ~/.config/
+no rm -rf ~/.local
+no rm -rf ~/.local/share/*
+no rm -rf ~/git
+no rm -rf ~/git/app
+no rm -rf ~/git/app/*
+no rm -rf ~/git/a*
+no rm -rf ../app
+no rm -rf /usr /etc
+no rm -rf /tmp
+no rm -rf ~/.cache
+ok rm -rf ~/.cache/*
+no cd ~; rm -rf bin
+no cd && rm -rf .config
+no rm -rf ~/.l*
+ok rm -rf ~/git/app/target ~/git/app/.worktrees/x ~/.cache/x ~/.cache/x/* ~/.cache/x.*
+ok rm -rf /tmp/x /tmp/x.* /tmp/x/* /var/tmp/y
+ok rm -rf ~/.foo/x ~/.config/foo ~/scratch.X
+ok rm -rf __pycache__ target ./build node_modules
+ok rm -f ~/x
+ok rm ~/x -f
+ok echo "rm -r ~"
+ok git commit -m "rm -r ~ is refused"
+ok rm -rf "~>x"
+ok W=~/git/app/.worktrees/y; rm -rf "$W/target" "$W/sub/target"
+ok S=/tmp/a; for x in home tmp; do rm -rf "$S/$x"; done
+ok sed 's#rm -rf ~#x#' f
+# several variables
+ok mk(){ rm -rf $D/$1; cp -r $2 $D/$1; }; mk a b
+ok D=$(cat f); for x in lib bin; do rm -rf "$D/$2/$x"; done
+no P=$(cat f); for d in $P/*/; do rm -rf "$d"; done
+no rm -rf "$HOME/$A" "$B"
+ok rm -rf /home/$A/$B
+ok rm -rf "$D/x.*" $D/home/x.*
+# where a command stands in the text
+no cat > s.sh <<'EOF'\ncd /tmp/x && make\nEOF\ncd /tmp/x; rm -rf *
+no v=$(cd /tmp/w && cat v)\nrm -rf *\ncd /tmp/w && ls
+no out=$(true; cd /tmp/w; make 2>&1); rm -rf *
+no for d in ~/git/repo \\\\\n  ~/git/app; do rm -rf "$d"; done
+no cat <<A > x; cd /tmp/x\nrm -rf /tmp/a && cd /tmp/y\nA\nrm -rf *
+# the data of a repository
+no cd ~/git/repo && rm -rf .git
+no rm -rf ~/git/repo/.git
+no rm -rf .git
+no cd ..; rm -rf app
+no cd ..; rm -rf .
+ok rm -rf ~/git/tree/.git
+ok rm -rf ~/git/tree
+ok cd ~/.cache/x && rm -rf .git
+# unknown names in a protected place
+no for r in $(ls ~/git); do rm -rf ~/git/$r; done
+ok for r in $(ls ~/git); do rm -rf ~/git/$r/target; done
+ok rm -rf ~/git/$repo/target
+ok cd pkg; npm test; cd ..; rm -rf dist
+ok rm -rf ~/git/nosuch
+# set -e and groups
+no set -e; cd /tmp/x && make; rm -rf *
+no set -e; cd /tmp/x || true; rm -rf *
+no set -e; set +e; cd /tmp/x; rm -rf *
+ok set -e; cd /tmp/x; make && ls; rm -rf *
+no cd x || { echo missing; }; rm -rf *
+ok cd x || { echo missing; exit 1; }; rm -rf *
+no cd x || { echo missing >&2; return 1; }; rm -rf *
+no true || cd /tmp/x && rm -rf *
+no rm -rf ~/.*
+no rm -rf ~/{git,.config}
+no rm -rf .[!.]* *
+no rm -rf "$(git rev-parse --show-toplevel)"
+ok rm -rf "$(git rev-parse --show-toplevel)/target"
+# folders that the command made
+ok T=$(mktemp -d); cd "$T"; git init -q; rm -rf .git
+ok T=$(mktemp -d)\ncd $T\nrm -rf *
+ok mkdir -p /tmp/x; cd /tmp/x; rm -rf *
+ok tmp=; clean() { rm -rf "$tmp"/*; }; trap clean EXIT; tmp=$(mktemp -d)
+ok export HOME=$(mktemp -d); rm -rf "$HOME/.config" ~/.local/share
+no export HOME=$(mktemp -d); rm -rf "$HOME"
+ok rm -rf ~/.cache/"$1" ~/.cache/$name ~/.cache/$$ ~/.cache/"x-$1"
+no pushd /tmp/x; rm -rf *
+ok pushd /tmp/x && rm -rf *
+no rm -rf ~/.dotfiles
+no rm -rf ~/.claude
+# a test says something only about the way it leads to
+no if [ -z "$X" ]; then echo missing; fi; rm -rf "$X"/*
+no [ -z "$X" ] && rm -rf "$X/home"
+no [ -d "$X" ] && ls "$X"; rm -rf "$X"/*
+no [ -n "$X" ] || echo none; rm -rf "$X/home"
+no if [ -n "$X" ]; then ls; else rm -rf "$X/home"; fi
+no [ -n "$X" ] || [ -n "$Y" ] && rm -rf "$X/home"
+no [ -d "$X/home" ] && rm -rf "$X/home"
+no [[ -n $X || -n $Y ]] && rm -rf "$X/home"
+no while [ -z "$X" ]; do rm -rf "$X/home"; done
+no [ "$X" != a ] && rm -rf "$X/home"
+no ! [ -n "$X" ] && rm -rf "$X/home"
+no test "$X" = "" && rm -rf "$X"/*
+ok [ -n "$X" ] || exit 1; rm -rf "$X/home"
+ok [ -z "$X" ] && exit 1; rm -rf "$X/home"
+ok if [ -z "$X" ]; then echo missing; exit 1; fi; rm -rf "$X"/*
+ok if [ -n "$X" ]; then rm -rf "$X"/*; fi
+ok if [ -n "$X" ] && [ -d "$X" ]; then rm -rf "$X"/*; fi
+ok if [[ -n $X && -d $X ]]; then rm -rf "$X"/*; fi
+ok if [[ -z "$X" || ! -d "$X" ]]; then exit 1; fi; rm -rf "$X"/*
+ok [ -n "$X" -a -d "$X" ] && rm -rf "$X/home"
+ok [ -n "${X:-}" ] && rm -rf "$X/home"
+ok [ "$X" = /tmp/a ] && rm -rf "$X/home"
+ok [[ $X == /tmp/* ]] && rm -rf "$X"/*
+ok [[ "$X" =~ ^/tmp/ ]] || exit; rm -rf "$X"/*
+ok [ "$X" != "" ] && rm -rf "$X/home"
+ok ! [ -z "$X" ] && rm -rf "$X/home"
+ok [ -n "$1" ] || exit 2; rm -rf "$1"/*
+ok f(){ [ -n "$1" ] || return; rm -rf "$1"/*; }; f a
+no [ -n "$1" ] || exit; shift; rm -rf "$1"/*
+no case "$X" in a) ls;; esac; rm -rf "$X/home"
+ok case "$X" in '') exit 1;; esac; rm -rf "$X/home"
+ok case "$X" in "") exit 1;; *) rm -rf "$X/home";; esac
+no case "$X" in "") rm -rf "$X/home";; *) ls;; esac
+no case "$X" in a|b) ls;; *) rm -rf "$X/home";; esac
+ok case "$X" in a|b) rm -rf "$X/home";; esac
+# names of the guard's own variables
+no rm -rf "$name/home"
+no rm -rf "$text/home" 
+no rm -rf "$word"/*
+no rm -rf "$line"/* 
+no rm -rf "$fragment/home" "$index"
+no rm -rf "$values"/*
+no rm -rf "$rr_home"/*
+# HOME for one command, or changed
+no HOME=$(mktemp -d) npm test; rm -rf ~/*
+no HOME=/tmp/x rm -rf ~/*
+no export HOME=$(mktemp -d); rm -rf ~/..
+no HOME=/tmp/x npm test; rm -rf ~/.config
+no (export HOME=/tmp/x; ls); rm -rf ~/.config
+# an assignment that is not one
+no DESTDIR=/tmp/x make install && rm -rf "$DESTDIR/usr"
+no make DESTDIR=/tmp/x install; rm -rf "$DESTDIR"/*
+no docker run -e X=1 img; rm -rf "$X/home"
+no (X=/tmp/x; ls); rm -rf "$X/home"
+no rm -rf "$X/home"; X=/tmp/x
+no echo a | X=/tmp/x; rm -rf "$X/home"
+no f(){ local X=/tmp/x; ls; }; f; rm -rf "$X/home"
+no f(){ X=/tmp/x; }; rm -rf "$X/home"; f
+ok f(){ X=/tmp/x; }; f; rm -rf "$X/home"
+ok f(){ rm -rf "$X/home"; }; X=/tmp/x; f
+no f(){ rm -rf "$X/home"; }; X=/tmp/x make; f
+ok f(){ rm -rf "$X/home"; }; main(){ X=/tmp/x; f; }; main
+ok if a; then X=/tmp/a; else X=/tmp/b; fi; rm -rf "$X/home"
+no if a; then X=/tmp/a; fi; rm -rf "$X/home"
+no if a; then X=; else X=/tmp/b; fi; rm -rf "$X/home"
+ok case $k in a) X=/tmp/a;; *) X=/tmp/b;; esac; rm -rf "$X/home"
+no case $k in a) X=/tmp/a;; b) X=/tmp/b;; esac; rm -rf "$X/home"
+ok export X=/tmp/x; rm -rf "$X/home"
+ok : "${X:=/tmp/x}"; rm -rf "$X/home"
+ok printf -v X %s /tmp/x; rm -rf "$X/home"
+# cd
+no cd /tmp/x || (echo no; exit 1); rm -rf *
+no cd /tmp/x || failed=1; rm -rf *
+no cd /tmp/x || false; rm -rf *
+no if cd /tmp/x; then :; else rm -rf *; fi
+no if ! cd /tmp/x; then rm -rf *; fi
+no (set -e; make); cd /tmp/y; rm -rf *
+no set -- --release; cd /tmp/x; rm -rf *
+no cd /tmp/x || rm -rf *
+no { cd /tmp/x && ls; }; rm -rf *
+no { cd /tmp/x; ls; } && rm -rf *
+no cd /tmp/x | cat; rm -rf *
+no cd /tmp/x & rm -rf *
+no set -e; { cd /tmp/x; ls; } || true; rm -rf *
+no set -e; if cd /tmp/x; then ls; fi; rm -rf *
+no fail(){ echo no; }; cd /tmp/x || fail; rm -rf *
+no for d in a b; do cd /tmp/x || break; done; rm -rf *
+no cd "$X/home" && rm -rf *
+no f(){ cd /tmp/x || return; }; f; rm -rf *
+no while cd /tmp/x; do break; done; ls; cd -; rm -rf *
+no exec 2>&1; cd /tmp/x; rm -rf *
+no cd /tmp/x || exec 2>log; rm -rf *
+no bash -c 'cd /tmp/x'; rm -rf *
+no bash -c 'cd /tmp/x; rm -rf *'
+no x=$(cd /tmp/x; rm -rf *)
+ok { cd /tmp/x && ls; } && rm -rf *
+ok { cd /tmp/x || exit 1; }; rm -rf *
+ok if ! cd /tmp/x; then exit 1; fi; rm -rf *
+ok set -e; cd /tmp/x || (echo no; exit 1); rm -rf *
+ok set -e; { cd /tmp/x; ls; }; rm -rf *
+ok usage(){ echo no; exit 1; }; cd /tmp/x || usage; rm -rf *
+ok for d in /tmp/a /tmp/b; do cd "$d" || continue; rm -rf *; done
+ok (cd /tmp/x || exit; rm -rf *)
+ok bash -c 'cd /tmp/x && rm -rf *'
+ok bash -ec 'cd /tmp/x; rm -rf *'
+ok cd /tmp/x && bash -c 'rm -rf *'
+ok x=$(cd /tmp/x && rm -rf *)
+ok cd /tmp/x && for i in 1 2; do rm -rf *; done
+ok cd /tmp/x && if true; then rm -rf *; fi
+ok f(){ cd /tmp/x || exit 1; rm -rf *; }; f
+ok command cd /tmp/x && rm -rf *
+# everything, spelled in another way
+no rm -rf */
+no cd /tmp/x; rm -rf */
+no for d in */; do rm -rf "$d"; done
+no for d in *; do rm -rf "$d"; done
+no rm -rf ./*/
+no rm -rf ./.*
+no rm -rf .//
+no rm -rf */*
+ok cd /tmp/x && rm -rf */
+ok rm -rf */target ./*/build
+# arrays
+no dirs=(~/.config ~/.ssh); for d in "${dirs[@]}"; do rm -rf "$d"; done
+no dirs=(~/.config\n  ~/.ssh)\nfor d in "${dirs[@]}"; do rm -rf "$d"; done
+no A=(~ /tmp/x); rm -rf "${A[@]}"
+no A=("$X"); rm -rf "${A[0]}"/*
+no A=(/tmp/a); A+=(~/.ssh); rm -rf "${A[@]}"
+no A=(/tmp/a); A[1]=~/.ssh; rm -rf "${A[@]}"
+no A=(); rm -rf "${A[0]}"/*
+ok A=(/tmp/a /tmp/b); rm -rf "${A[@]}"
+ok A=(); A+=(/tmp/a); rm -rf "${A[0]}/home"
+# a substitution that fails
+no D=$(cd "$X" && pwd); rm -rf "$D/home"
+no D=$(git rev-parse --show-toplevel); rm -rf "$D/home"
+ok D=$(cd "$X" && pwd) || exit; rm -rf "$D/home"
+ok D=$(cd "$X" && pwd) && rm -rf "$D/home"
+ok set -e; D=$(cd /tmp/x && pwd); rm -rf "$D/home"
+no export D=$(cd /tmp/x && pwd) && rm -rf "$D/home"
+ok D=$(dirname "$0"); rm -rf "$D/home"
+no for d in "$A"; do rm -rf "$d"/*; done
+ok for d in $A; do rm -rf "$d"/*; done
+# repositories of any name
+no rm -rf ~/git/*/.git
+no rm -rf ~/git/$X/.git
+no rm -rf .git*
+no rm -rf ~/git/$r/*
+ok rm -rf .github
+no mkdir -p "$X"; cd "$X"; rm -rf *
+# states of their own
+no bash -c 'X=/tmp/x'; rm -rf "$X/home"
+no y=$(X=/tmp/x; echo); rm -rf "$X/home"
+no X=/tmp; X+=/..; rm -rf "$X"
+ok X=/tmp; X+=/a; rm -rf "$X"
+no read X; rm -rf "$X/home"
+no cd /tmp/x && cd -; rm -rf *
+no pushd /tmp/x && popd; rm -rf *
+no rm -rf -- ~ -v
+no rm -rf ~root
+no if false; then ls; elif cd /tmp/x; then ls; fi; rm -rf *
+ok if false; then ls; elif cd /tmp/x; then rm -rf *; fi
+no exit 0; rm -rf ~
+no rm -rf /etc /tmp/x
+no rm -rf /var/lib
+no rm -rf ~/Documents
+no rm -rf ~/.gnupg
+ok rm -rf "$A$B/home"
+ok f() {\n  local d=$1\n  rm -rf "$d"\n}\nf /tmp/x
+no f() {\n  cd /tmp/x\n  rm -rf *\n}\nf
+ok f()\n{\n  cd /tmp/x || return\n  rm -rf *\n}\nf
+ok function f {\n  cd /tmp/x && rm -rf *\n}
+# arguments of a function
+ok run() { local d="$1"; rm -rf "$d/home"; }; run /tmp/a
+ok run() { rm -rf "$1/home"; }; D=$(mktemp -d); run "$D"
+ok run() { rm -rf "$2/home"; }; for i in 1 2; do run a /tmp/x; done
+no run() { rm -rf "$2/home"; }; run a /tmp/x; run b
+no run() { rm -rf "$1/home"; }; run "$D"
+no run() { rm -rf "$1/home"; }; run "$@"
+no run() { rm -rf "$1"; }; run ~
+no run() { rm -rf "$1"; }; run /tmp/a; (run ~/.ssh)
+no run() { shift; rm -rf "$1/home"; }; run /tmp/a
+ok run() { local d=$1; shift; rm -rf "$d/home"; }; run /tmp/a b
+# folders that the command made, spelled in another way
+ok mkdir -p build/; cd build; rm -rf *
+ok mkdir -p ./build; cd build/; rm -rf *
+ok mkdir -p /tmp/x/y; cd /tmp/x; rm -rf *
+ok T=$(mktemp -d); mkdir -p $T/{a,b}; cd $T/a; rm -rf *
+ok cd "$(mktemp -d)"; rm -rf *
+no mkdir -p build; cd buildx; rm -rf *
+no T=$(mktemp -d); T=/tmp/x; cd $T; rm -rf *
+no git clone . /tmp/c; cd /tmp/c; rm -rf .git
+# variables for one command only
+ok H=$(mktemp -d); env HOME=$H bash -c 'rm -rf ~/.config "$HOME/.ssh"'
+ok env -i HOME=/tmp/h bash -c 'rm -rf ~/.config'
+ok HOME=/tmp/h bash -c 'rm -rf ~/.config'
+no env HOME=/tmp/h bash -c 'ls'; rm -rf ~/.config
+no env HOME=/tmp/h ls; rm -rf ~/.config
+no HOME=/tmp/h bash -c 'rm -rf ~'
+ok X=/tmp/x bash -c 'rm -rf "$X/home"'
+ok [[ "${X:-}" == /tmp/* ]] && rm -rf "$X/lib"
+ok [ -n "${X-}" ] && rm -rf "$X/lib"
+ok rm -rf ~/.npm
+# more ways to be in a folder
+no cd /tmp/x && true || true; rm -rf *
+ok cd /tmp/x && { rm -rf * || true; }
+no until cd /tmp/x; do rm -rf *; done
+ok until cd /tmp/x; do sleep 1; done; rm -rf *
+no time cd /tmp/x; rm -rf *
+no cd /tmp/x || { [ -d y ] || exit 1; }; rm -rf *
+no cd /tmp/x || { exit 1; } | cat; rm -rf *
+no (cd /tmp/x || exit 1); rm -rf *
+ok ( (cd /tmp/x && rm -rf *) )
+no ( (cd /tmp/x && ls) && rm -rf *)
+no set -e; (cd /tmp/x; ls) || true; rm -rf *
+no set -e; ! cd /tmp/x; rm -rf *
+no select x in a b; do cd "$x"; rm -rf *; done
+no if [ -d x ]; then cd x; fi; rm -rf *
+no case $1 in a) cd /tmp/x || exit;; esac; rm -rf *
+ok case $1 in a) cd /tmp/x || exit;; *) exit 1;; esac; rm -rf *
+no { cd /tmp/x || exit; } | cat; rm -rf *
+no X=~; X=$X/.ssh; rm -rf $X
+no unset -v X; rm -rf "$X/home"
+no X=/tmp/a; unset X; rm -rf "$X/home"
+no X=/tmp/a; read X; rm -rf "$X/home"
+no X=/tmp/a; X=$(cat f); rm -rf "$X/home"
+no X=(); X+=("$Y"); rm -rf "${X[0]}/home"
+# a redirection does not end a chain
+ok cd /tmp/b && make 2>&1 && rm -rf *
+ok cd /tmp/b && make 2>&1 | tail -5 && rm -rf .git
+ok cd /tmp/b 2>&1 && rm -rf *
+ok cd /tmp/b >/dev/null 2>&1 && rm -rf *
+ok cd /tmp/b && make >&2 && rm -rf *
+ok cd /tmp/b && make &> log && rm -rf *
+ok cd /tmp/b && make &>log && rm -rf *
+ok cd /tmp/b && make > log 2>&1 && rm -rf *
+ok cd /tmp/b >| log && rm -rf *
+ok (cd /tmp/b && make 2>&1 && rm -rf *)
+ok bash -c 'cd /tmp/b && make 2>&1 && rm -rf *'
+ok bash -c 'cd /tmp/b && make &>log && rm -rf *'
+ok D=$(cat p); [ -d "$D" ] && ls "$D" 2>&1 && rm -rf "$D/home"
+no cd /tmp/b; make 2>&1; rm -rf *
+no cd /tmp/b 2>&1; rm -rf *
+no cd /tmp/b && make 2>&1 & rm -rf *
+no bash -c 'cd /tmp/b 2>&1; rm -rf *'
+no rm -rf ~/.ssh 2>&1
+no make 2>&1 && rm -rf ~/.ssh 2>&1 | tail
+# variables for a shell within the command
+ok H=/tmp/h; out=$(HOME=$H bash -c 'rm -rf ~/.config; ./x')
+ok H=/tmp/h; out=$(env HOME=$H bash -c 'rm -rf ~/.config; ./x' 2>&1)
+ok H=/tmp/h; (HOME=$H bash -c 'rm -rf ~/.config')
+ok H=/tmp/h; (env HOME=$H bash -c 'rm -rf ~/.config 2>&1')
+ok H=/tmp/h; timeout 60 env HOME=$H bash -c 'rm -rf ~/.config'
+ok env -u XDG_CONFIG_HOME HOME=/tmp/h bash -c 'rm -rf ~/.config'
+ok x=$(bash -c 'cd /tmp/a && rm -rf *')
+ok x=$(y=$(cd /tmp/a && rm -rf *); echo)
+ok bash -c 'x=$(cd /tmp/a && rm -rf *)'; ls
+no out=$(HOME=/tmp/h bash -c 'ls'; rm -rf ~/.config)
+no out=$(HOME=/tmp/h bash -c 'ls; ls'); bash -c 'rm -rf ~/.config'
+no x=$(bash -c 'cd /tmp/a; rm -rf *')
+no x=$(bash -c 'cd /tmp/a && ls'; rm -rf *)
+no x=$(bash -c 'cd /tmp/a && ls'); y=$(rm -rf *)
+no HOME=/tmp/h make bash; bash -c 'rm -rf ~/.config'
+# arguments that are no plain text
+ok run() { rm -rf "$1/home"; }; run "$PWD/out"
+ok run() { rm -rf "$1/home"; }; run "$HOME/.cache/x"
+ok run() { rm -rf "$1/home"; }; run "$(mktemp -d)"
+ok run() { rm -rf "$1/home"; }; run "${TMPDIR:-/tmp}/x"
+ok run() { rm -rf "$1/home"; }; time run /tmp/a
+no run() { rm -rf "$1"; }; run "$HOME/.ssh"
+no run() { rm -rf "$1"/*; }; run "$PWD"
+ok cd `mktemp -d`; rm -rf *
+ok : "${T:?}"; mkdir -p "$T"; cd "$T"; rm -rf *
+ok T=/tmp/a; mkdir -p "${T}"; cd "$T"; rm -rf *
+ok mkdir -p /tmp/b && cd "$_" && rm -rf *
+no X=1 && Y=2 || Z=3; rm -rf "$Z/home"
+ok X=/tmp/a && Y=$X/b && rm -rf "$Y/home"
+no export X=/tmp/a; local X=${Y:-}; rm -rf "$X/home"
+ok f() { local d="${1:-/tmp/x}"; rm -rf "$d"/*; }; f
+# Found by reviewers who tried to get around the check: calls of functions, later
+# rounds of loops, `set -e` that does not count, substitutions that print nothing,
+# tests without quotes, and commands that look alike.
+ok for d in $(git ls-files); do rm -rf "$d/home"; done
+ok Y=1 X=$(realpath y) && rm -rf "$X/home"
+no V=$(git status)\ngit status --short || exit 1\nrm -rf "$X/home"
+no V=$(git status)\ngit status --short\n[ -d /tmp/x ] || exit 1\nrm -rf "$X/home"
+no V=$(git status)\ngit status --short\nmake || exit 1\nrm -rf *
+no V=$(git status)\ngit status --short\nmake || exit 1\ncd /tmp/x\nrm -rf *
+no V=$(git status)\ngit status --short\nmake || exit 1\nT=~/git/app\nrm -rf "$T"
+no V=$(ls)\nls -l\ntest -f a || { echo no; exit 1; }\nrm -rf "$X"/*
+no V=$(cat a)\ncat a.txt\ncd /tmp/x || exit\ncd -\nrm -rf *
+no V=$(cd /tmp/x || exit; exit)\nexit_code=0\nrm -rf "$X/home"
+no bash -c 'make'\nmake install || exit 1\nrm -rf "$X/home"
+no bash -c 'make; exit'\nmake clean\nrm -rf "$X/home"
+no case $1 in a) exit; exit 1;; esac; rm -rf *
+ok V=$(git status)\ngit status --short\ncd /tmp/x && rm -rf *
+ok V=$(git status)\ngit status --short\n[ -n "$X" ] && rm -rf "$X/home"
+ok set -e\nV=$(git status)\ngit status --short\ncd /tmp/x\nrm -rf *
+no case $1 in a) cd /tmp/x || exit;; b|c) rm -rf *;; esac
+no case $1 in a) X=/tmp/a;; b|c) rm -rf "$X/home";; esac
+no case $1 in a) X=/tmp/a;; b | c | d) rm -rf "$X/home";; esac
+no case $1 in\n  -a|--all) X=/tmp/a ;;\n  -b|--build) rm -rf "$X/home" ;;\nesac
+no case $1 in\n  a) cd /tmp/x || exit 1 ;;\n  b|c) rm -rf * ;;\nesac
+no [ -n $X ] && rm -rf $X/home
+no [ -d $X ] && rm -rf $X/*
+no if [ -d $X ]; then rm -rf $X/*; fi
+no [ -e $X ] && rm -rf "$X"/*
+no test -n $X && rm -rf $X/home
+no test -d $X && rm -rf $X/*
+no [ -d $X ] || exit 1; rm -rf $X/*
+no [ $X = "" ] && exit 1; rm -rf $X/*
+no [ $X == "" ] && exit 1; rm -rf $X/*
+no if [ $X = "" ]; then exit 1; fi; rm -rf $X/*
+no [ ! -d $X ] && exit 1; rm -rf $X/*
+no [ ! -e $D ] || rm -rf $D/*
+no [ -d $D -a -w $D ] && rm -rf $D/*
+no if [ -d $D ] && [ -w $D ]; then rm -rf $D/*; fi
+no [ -d ${D} ] && rm -rf ${D}/*
+no [ -n $1 ] && rm -rf $1/*
+no set -e; { cd /tmp/x; rm -rf *; } || true
+no set -e; (cd /tmp/x; rm -rf *) || true
+no set -e; (cd /tmp/x; rm -rf *) || echo failed
+no set -e; (cd /tmp/x; rm -rf *) && echo done
+no set -e; { X=$(git rev-parse --show-toplevel); rm -rf "$X/home"; } || true
+no set -e; f() { cd /tmp/x; rm -rf *; }; f || echo failed
+no set -e; f() { cd /tmp/x; rm -rf *; }; if f; then echo; fi
+no set -e; ! [ -z "$X" ]; rm -rf "$X/home"
+no [ -n "$CI" ] && set -e; cd /tmp/x; rm -rf *
+no if a; then set -e; fi; cd /tmp/x; rm -rf *
+no set -e; set +o errexit; cd /tmp/x; rm -rf *
+no set +o errexit; cd /tmp/x; rm -rf *
+no set -e | cat; cd /tmp/x; rm -rf *
+no { set -e; ls; } | cat; cd /tmp/x; rm -rf *
+no f() { set +e; }; set -e; f; cd /tmp/x; rm -rf *
+no set -e | cat; X=; cd /tmp/x; rm -rf *
+no exec > >(tee log); cd /tmp/x; rm -rf *
+no exec > >(tee log); rm -rf "$X/home"
+no exec > >(tee log); X=$(cat f); rm -rf "$X/home"
+no exec 1> >(tee -a log); cd /tmp/x; rm -rf *
+no exec 2> >(tee log); cd /tmp/x; rm -rf *
+no exec > >(tee -a "$L"); cd /tmp/x; rm -rf *
+no exec {fd}>f; rm -rf "$X/home"
+no exec {l}>/tmp/l; flock $l; cd /tmp/x; rm -rf *
+no exec > >(tee -a log) 2>&1; cd /tmp/x; rm -rf *
+no f() ( cd /tmp/x || exit 1; make; exit 0 ); f; rm -rf *
+no f() ( exit 1 ); f; rm -rf "$X/home"
+no build() (\n cd src || exit 1\n make\n exit $?\n)\nbuild\nrm -rf "$OUT/home"
+no rm -rf "$X"*
+no rm -rf $X*
+no rm -rf ${X}*
+no rm -rf "$1"*
+no rm -rf "$X"?*
+no rm -rf "$X".*
+no X=$(cat f); rm -rf "$X"*
+no cd /tmp/x; rm -rf "$X"*
+no X=; rm -rf "$X"*
+no rm -rf ./"$X"*
+no rm -rf ~/.config/"$(basename "$1")"
+no N=$(basename "$1"); rm -rf ~/.config/"$N"
+no N=$(basename "$(cat f)"); rm -rf ~/.config/$N
+no N=$(basename "$f" .tgz | sed 's/.*-//'); rm -rf "/opt/$N"
+no N=$(basename "$f" | cut -d. -f2); rm -rf ~/.config/$N
+no N=$(uname -r | grep fc); rm -rf "$N/lib"
+no N=$(date +%F 2>/dev/null | grep x); rm -rf "$N/home"
+no N=$(date | head -0); rm -rf "$N/home"
+no N=$(dirname "$f" | sed 's/x//'); rm -rf "$N/home"
+no N=$(date -d "$X" +%F); rm -rf ~/.config/$N
+no T=$(date +%F -r missing); rm -rf "/opt/$T"
+no N=$(stat -c %N missing); rm -rf "$N/home"
+no N=$(seq 0); rm -rf ~/.config/$N
+no N=$(wc -l < missing); rm -rf ~/.config/$N
+no N=$(id -un nobodyx); rm -rf "/home/$N"
+no B=$(git branch --show-current) || exit 1; rm -rf "/opt/$B"
+no B=$(git branch --show-current) && rm -rf "/opt/$B"
+no B=$(git diff --name-only | head -1) && rm -rf "$B"/*
+no X=$(git ls-files | head -1) || exit; rm -rf "$X/home"
+no X=$(git status --porcelain) && rm -rf "$X/home"
+no set -e; T=$(git tag | tail -1); rm -rf "/opt/$T"
+no set -e; T=$(git config x.y || true); rm -rf "$T/lib"
+no X=$(cd y && ls) && rm -rf "$X/home"
+no X=$(realpath y | head -1) && rm -rf "$X/home"
+no X=$(realpath y || true) && rm -rf "$X/home"
+no D=$(cat /tmp/mktemp.out); rm -rf "$D/home"
+no D=$(ls -d /tmp/mktemp.* | head -1); rm -rf "$D/home"
+no D=$(mktemp -d | grep x); rm -rf "$D/home"
+no X=$(cat f); rm -rf "${X?}/home"
+no X=; rm -rf "${X?}"/*
+no X=$(cat f); : "${X?}"; rm -rf "$X/home"
+no X=$(cat f); : "${X?missing}"; rm -rf "$X/home"
+no X=$(cat f); : "${X=/tmp/a}"; rm -rf "$X/home"
+no X=$(cat f); rm -rf "${X-/tmp/a}/home"
+no Y=$(ls "${X:?}"); rm -rf "$X/home"
+no echo "$(ls "${X:?}")"; rm -rf "$X/home"
+no ls "${X:?}" <(ls "${Y:?}"); rm -rf "$Y/home"
+no bash -c ': "${X:?}"'; rm -rf "$X/home"
+no echo '${X:?}'; rm -rf "$X/home"
+no clean() { rm -rf "$D/home"; }; D=$(cat f); clean
+no clean() {\n  rm -rf "$OUT/lib"\n}\nOUT=$(jq -r .out cfg.json)\nclean
+no clean() { rm -rf "$D"/*; }; D=$1; clean
+no clean() { rm -rf "$D"/*; }; if a; then D=/tmp/x; fi; clean
+no clean() { rm -rf "$D"/*; }; clean; D=/tmp/x
+no clean() { rm -rf "$D"/*; }; for D in ""; do clean; done
+no main() { cd "$W" && rm -rf *; }; W=$(cat f); main
+no f() { if a; then X=/tmp/a; fi; }; f; rm -rf "$X/home"
+no f() { rm -rf "$X/home"; X=/tmp/a; }; f
+no f() { local X; rm -rf "$X/home"; }; X=/tmp/a; f
+no f() { local X=; rm -rf "$X/home"; }; X=/tmp/a; f
+no f() { unset X; rm -rf "$X/home"; }; X=/tmp/a; f
+no clean() { rm -rf "$1/home"; }; D=$(cat f); clean "$D"
+no clean() { local d="$1"; rm -rf "$d"/*; }; D=$(cat f); clean "$D"
+no clean() { local d="$1"; rm -rf "$d"/*; }; clean ""
+no clean() { local d="$1"; rm -rf "$d"/*; }; clean "" x
+no clean() { rm -rf "$1"; }; D=~/.ssh; clean "$D"
+no clean() { rm -rf "$1"; }; for d in ~/.ssh ~/.config; do clean "$d"; done
+no clean() { rm -rf "$1"; }; X=1 clean ~/.ssh
+no clean() { rm -rf "$1"; }; time clean ~/.ssh
+no clean() { rm -rf "$@"; }; clean ~
+no clean() { rm -rf "$@"; }; clean ~/.ssh
+no clean() { rm -rf "$*"; }; clean ~
+no clean() { for d in "$@"; do rm -rf "$d"; done; }; clean ~/.ssh ~/.config
+no clean() { for d; do rm -rf "$d"; done; }; clean ~
+no clean() { shift; rm -rf "$1"; }; clean a ~/.ssh
+no clean() { while [ $# -gt 0 ]; do rm -rf "$1"; shift; done; }; clean a ~
+no clean() { cd "$1" && rm -rf .git; }; for r in app repo; do clean ~/git/$r; done
+no f() { X=/tmp/a; }; unset -f f; f; rm -rf "$X/home"
+no A=("$X" "$Y"); for d in "${A[@]}"; do rm -rf "$d/home"; done
+no A=("$X"); for d in "${A[@]}"; do rm -rf "$d"/*; done
+no f() { for d in "$@"; do rm -rf "$d/home"; done; }; f "$X"
+no f() { for d; do rm -rf "$d/home"; done; }; f "$X"
+no cd /tmp/x && for i in 1 2; do rm -rf *; cd -; done
+no cd /tmp/x || exit; for i in 1 2; do rm -rf *; cd "$OLDPWD"; done
+no X=/tmp/a; for i in 1 2; do rm -rf "$X/home"; X=; done
+no X=/tmp/a; while read -r l; do rm -rf "$X/home"; X=$(cat $l); done
+no D=/tmp/x; while :; do rm -rf "$D"/*; D=$(next); done
+no if a; then mkdir -p /tmp/x; fi; cd /tmp/x; rm -rf *
+no a && mkdir -p /tmp/x; cd /tmp/x; rm -rf *
+no (cd /tmp && mkdir q); cd q; rm -rf *
+no f() { mkdir -p /tmp/x; }; cd /tmp/x; rm -rf *
+no mkdir -p "$D/x"; D=/other; cd "$D/x"; rm -rf *
+no for r in ~/git/*; do cd "$r" && rm -rf .git; done
+no for r in ~/git/*; do cd "$r" && rm -rf *; done
+no for r in ~/git/*/; do cd $r && rm -rf .git; done
+no for r in ~/git/*/; do (cd "$r" && rm -rf .git); done
+no for r in ~/git/*; do rm -rf "$r/.git"; done
+no case $(uname) in Linux) rm -rf ~;; esac
+no case $((1+1)) in 2) rm -rf ~;; esac
+no case ${1:-$(x)} in a) rm -rf ~;; esac
+no case $(uname) in Linux) rm -rf ~/git/app;; esac
+no case $(uname) in Linux) rm -rf "$X/home";; esac
+ok f() { cd /tmp/x || return 1; }; f && rm -rf *
+ok go() { cd "$1" || return 1; }; go /tmp/x && rm -rf *
+ok up() { cd ..; }; cd /tmp/x/y && up && rm -rf *
+ok cd /tmp; mkdir foo; cd foo; make; rm -rf *
+ok while [ -z "$X" ]; do X=$(cat f); sleep 1; done; rm -rf "$X/home"
+ok until cd /tmp/x; do i=$((i+1)); sleep 1; done; rm -rf *
+ok X=$(cat f); [[ $X == */foo ]] && rm -rf "$X/home"
+ok X=$(cat f); if [ "${#X}" -gt 0 ]; then rm -rf "$X/home"; fi
+ok rm -rf 'My / Folder'
+ok rm -rf "x ~ y"
+no rm -rf .git/*
+no rm -rf ./.git/*
+no rm -rf "$PWD"/.git/*
+no rm -rf ~/git/repo/.git/*
+no cd ~/git/repo && rm -rf .git/*
+no cd ~/git/repo/.git && rm -rf *
+no rm -rf "$(git rev-parse --git-dir)"
+no rm -rf "$(git rev-parse --absolute-git-dir)"
+no G=$(git rev-parse --git-dir); rm -rf "$G"
+no cd /tmp/x || return 1; rm -rf *
+no cd /tmp/x || break; rm -rf *
+no break; rm -rf "$X/home"
+no return 0 2>/dev/null; cd /tmp/x; rm -rf *
+no cd /tmp/x || die "no"; rm -rf *
+no T=$(mktemp -d); cd "$T"; cd $SUB && rm -rf *
+no cd "$(dirname "$0")" && rm -rf *
+no D=$(cd "$(dirname "$0")" && pwd); rm -rf "$D"
+no pushd /tmp/a && pushd /tmp/b && popd && popd && rm -rf *
+no cd -q ~ && rm -rf *
+no ((cd /tmp/x && make); rm -rf *)
+no ((make); rm -rf "$X/home")
+no declare -A M; M[a]=/tmp/x; rm -rf "${M[b]}/home"
+no false && f() { ls; }; f; rm -rf "$X/home"
+no X=/tmp/a; printf -v X '%s' "$Y"; rm -rf "$X/home"
+no X=/tmp/a; IFS=, read -r X Y <<< "$l"; rm -rf "$X/home"
+no X=/tmp/a; X=${X#/tmp/a}; rm -rf "$X/home"
+no X=/etc/a; Y=${X%/*}; rm -rf "$Y"
+no case "$X" in ""|foo) rm -rf "$X/home";; esac
+no case "$X" in "$Y") rm -rf "$X/home";; esac
+no X=/tmp/a; case a in a) X=;& *) rm -rf "$X/home";; esac
+no [ -n '$X' ] && rm -rf "$X/home"
+no if [[ $X =~ ^a|b*$ ]]; then rm -rf "$X/home"; fi
+ok f() { exit 1; }; g() { f; }; g || true; rm -rf "$X/home"
+no rm -rf ~/*(N)
+no rm -rf ~/*(D)
+no rm -rf *(N)
+no rm -rf ./*(DN)
+no cd /tmp/x; rm -rf ./*(N)
+no rm -rf "$X"/*(N)
+no { rm -rf *(D) } always { ls }
+no cd /tmp/x && { ls; } || rm -rf *
+no set -e; { cd /tmp/x; ls; } && rm -rf *
+no f() { set -e; make; }; cd /tmp/x; rm -rf *
+no set -e; if { cd /tmp/x; rm -rf *; }; then ls; fi
+no set -e; if false; then ls; elif cd /tmp/x; ls; then rm -rf *; fi
+no for f in *.txt; do X=/tmp/x; done; rm -rf "$X/home"
+no cd ../x; rm -rf *
+no X=/tmp/a; read X || rm -rf "$X/home"
+ok [ "" = "$X" ] || rm -rf "$X/home"
+no [ -n "$X" -a -n "$Y" ] || rm -rf "$X/home"
+no f() { cd /tmp/x && ls; }; f; rm -rf *
+no X=~; X+=/.ssh; rm -rf "$X"
+no X=/tmp/a & rm -rf "$X/home"
+no { X=/tmp/a; } & rm -rf "$X/home"
+no ! { cd /tmp/x; } && rm -rf *
+no ls; if case $K in "") [ -n "$X" ];; a|b) X= && X=/tmp/a;; *) make; exit 1 && cd /tmp/x;; esac; true; then rm -rf * && [ -n "$X" ]; fi
+# `dirname` of a variable that may be empty
+no X=$(dirname "$X/z"); rm -rf $X/*
+no D=$(dirname "$F"); rm -rf "$D"/*
+no D=$(dirname -- "$F") && rm -rf "$D"/*
+no D="$(dirname "$F")"; rm -rf "$D/.git"
+no D=$(dirname "$F"); cd "$D"; rm -rf *
+no D=$(dirname "$F"); cd "$D" && rm -rf *
+no rm -rf "$(dirname "$F")"/*
+no D=$(dirname "$ROOT/x"); rm -rf "$D/home"
+no D=$(cd "$(dirname "$F")" && pwd); rm -rf "$D"
+no D=$(dirname ~/x); rm -rf "$D"
+no D=$(dirname ~/x/); rm -rf "$D"
+ok D=$(dirname "$F"); rm -rf "$D"
+ok D=$(dirname "$F"); rm -rf "$D/build"
+ok F=/tmp/a/b; D=$(dirname "$F"); rm -rf "$D"/*
+ok F=$(mktemp); D=$(dirname "$F"); rm -rf "$D/x"
+ok [ -n "$F" ] || exit 1; D=$(dirname "$F"); rm -rf "$D"/*
+ok D=$(dirname "${F:?}"); rm -rf "$D"/*
+ok cd /tmp/x && D=$(dirname "$F") && rm -rf "$D"/*
+ok cd "$(dirname "$F")" && rm -rf build
+ok for f in a/*.zip; do d=$(dirname "$f"); rm -rf "$d/out"; done
+ok ls | while read -r f; do d=$(dirname "$f"); rm -rf "$d"; done
+# `dirname` without quotes: no operand at all when the variable is empty
+no D=$(dirname $CONF); rm -rf "$D/lib"
+no APP=$(dirname $CONF)\nrm -rf $APP/bin $APP/lib
+no rm -rf $(dirname $CONF)/lib
+no rm -rf "$(dirname $(which foo))/lib"
+no cd $(dirname $CONF) && rm -rf .config
+no D=$(dirname -- $CONF); rm -rf "$D/lib"
+no rm -rf "$(dirname $(which "$T"))/lib"
+no D=$(dirname $(readlink -f "$(which node)")); rm -rf "$D/lib"
+no D=$(dirname $(realpath "$CONF")); rm -rf "$D/bin"
+ok D=$(dirname $(readlink -f "$0")); rm -rf "$D/bin"
+ok A=$(dirname $0); D=$(dirname "$CONF"); rm -rf "$D/lib"
+ok D=$(dirname $(mktemp)); rm -rf "$D/lib"
+ok D=$(dirname $CONF) && rm -rf "$D/lib"
+ok D=$(dirname $CONF); rm -rf "${D:?}/lib"
+ok D=$(dirname $CONF); rm -rf "$D/out"
+ok CONF=/tmp/a/b; D=$(dirname $CONF); rm -rf "$D/lib"
+ok D=$(dirname "$(readlink -f "$0")"); rm -rf "$D/bin"
+ok D=$(dirname "$(which foo)"); rm -rf "$D/lib"
+# the last command of a function decides whether it worked
+no build() { cd pkg; make; }; build && rm -rf *
+no setup() {\n  cd /srv/work\n  git pull\n}\nsetup || exit 1\nrm -rf *
+no build() {\n  cd pkg\n  make -j8\n}\nif build; then rm -rf *; fi
+no setup() { cd /srv/work; git pull; }; setup && rm -rf "$PWD"
+no build() { (ls); cd pkg; ls; make; }; build && rm -rf *
+no build() { make; ls; cd pkg; ls; make; git pull; }; build && rm -rf *
+no build() { ls; echo a; make; }; cd pkg; build && rm -rf *
+no build() { cd pkg; ls; echo a; make; }; build || rm -rf *
+ok build() { cd pkg && make; }; build && rm -rf *
+ok build() { cd pkg || exit 1; make; }; build; rm -rf *
+ok build() { cd pkg || return 1; make; }; build && rm -rf *
+# the names that are left of a list of files
+ok for z in *.zip; do rm -rf "${z%.zip}"; unzip -q "$z" -d "${z%.zip}"; done
+ok for f in *.tar.gz; do d="${f%.tar.gz}"; rm -rf "$d"; mkdir "$d"; tar xf "$f" -C "$d"; done
+ok for z in ./*.zip; do rm -rf "${z%.zip}"; done
+ok for z in *.zip; do rm -rf "${z%%.*}"; done
+ok for z in *.zip; do rm -rf "$PWD/${z%.zip}"; done
+ok for z in a/*.zip; do b=${z##*/}; rm -rf "${b%.zip}"; done
+no for d in */; do rm -rf "${d%/}"; done
+no for d in */; do rm -rf "${d%%/*}"; done
+no for f in ./*; do rm -rf "${f#./}"; done
+no for d in /srv/*; do rm -rf "/srv/${d##*/}"; done
+no for z in *; do rm -rf "${z%.zip}"; done
+# a dot within a substitution
+ok rm -rf $(fd -H -t d node_modules .)
+ok rm -rf "$(cd .. && pwd)/out"
+no rm -rf "$(cd .. && pwd)"
+no rm -rf "$(realpath ..)"
+ok rm -rf $(ls -d ./* | grep -v keep)
+no rm -rf $(echo ~)
+# a cd into a variable that may be empty can also fail
+no cd "$1" || rm -rf *
+no cd "$X" || { rm -rf "$D/home"; exit 1; }
+ok cd "$X" || exit 1; rm -rf build
+# a whole chain runs in the background
+no cd /tmp/x && make && npm start & sleep 5; rm -rf *
+no cd /tmp/x && make 2>&1 | tee log & rm -rf *
+no D=/tmp/b && npm start & rm -rf "$D/home"
+no D=/tmp/b && D=/tmp/c & rm -rf "$D/home"
+no D=/tmp/b && { make; npm start; } & rm -rf "$D/home"
+no (D=/tmp/b && npm start & rm -rf "$D/home")
+no f() { D=/tmp/b && npm start & rm -rf "$D/home"; }; f
+no if true; then D=/tmp/b && make & fi; rm -rf "$D/home"
+ok D=/tmp/b; npm start & rm -rf "$D/home"
+ok D=/tmp/b && (make & wait) && rm -rf "$D/home"
+ok D=/tmp/b && make &>/dev/null && rm -rf "$D/home"
+ok cd /tmp/x && { npm start & sleep 5; rm -rf *; }
+ok cd /tmp/x || exit 1; make && ./run & P=$!; sleep 1; kill $P; rm -rf *
+ok set -e; D=/tmp/b; cd "$D"; make & wait $!; rm -rf *
+ok for i in 1 2; do D=/tmp/$i; make && ./run & rm -rf "$D/home"; done
+# the whole list, and other version control
+no rm -rf /etc
+no rm -rf /opt/
+no rm -rf /usr/local/lib/*
+no rm -rf ~/Desktop
+no rm -rf ~/.config/agentguard/..
+no rm -rf ~/git/other/.hg
+no rm -rf ~/git/other/.sl
+no rm -rf ~/git/other/.jj
+ok rm -rf ~/.cache/x/.git
+ok rm -rf ~/git/other/.svn
+# control characters
+no echo \001text\nX=\nrm -rf "$X/home"
+no echo \001\002\003\nrm -rf ~
+CASES
+_assert_eq "every case comes out as listed" "$(grep -cE '^(ok|no) ' "$_rm_cases") judged" "$(_rm_table <"$_rm_cases")"
+
+# A project that is not on the list: all of it goes only by its name.
+_assert_eq "started in an unprotected folder" "18 judged" "$(_rm_table "$_rm_home/work/a" <<'EOF'
+no D=$(dirname "$F"); rm -rf "$D"/*
+no D=$(dirname "$F"); cd "$D" && rm -rf *
+ok D=$(dirname "$F"); cd "$D" && rm -rf build
+no rm -rf *
+no rm -rf */
+no rm -rf ./*/
+no rm -rf ./.*
+no rm -rf .//
+no rm -rf "$PWD"
+no cd /tmp/x; rm -rf */
+no cd /tmp/x; rm -rf "$PWD"
+no for d in */; do rm -rf "$d"; done
+no D=$PWD; cd /; cd /tmp; rm -rf "$D"
+no cd /tmp/x || (echo no; exit 1); rm -rf *
+ok cd /tmp/x && rm -rf */
+ok rm -rf ~/work/a
+ok rm -rf build */build
+ok cd /tmp/x; rm -rf build
+EOF
+)"
+
+# A scratch folder is no loss when a cd fails, wherever the home folder is.
+_assert_eq "started in a scratch folder" "3 judged" "$(_rm_table "$_rm_home/.cache/scratch" <<'EOF'
+ok cd /tmp/x; rm -rf *
+ok cd /tmp/x; rm -rf "$PWD"
+ok rm -rf "$PWD"/*
+EOF
+)"
+
+echo ""
+echo "=== recursive rm: the user's own list ==="
+
+printf '%s\n' '# comment' '' '$HOME/spelled' '~//double' '~/a/./dot/' '~/work/*' "  $_rm_home/keep/  " $'~/mail\r' 'relative/x' '~/deep/er/still' >"$_rm_home/.config/agentguard/protected-folders"
+_assert_eq "folders of the list, and above them" "14 judged" "$(_rm_table <<EOF
+no rm -rf ~/work/a
+no rm -rf ~/work
+no rm -rf ~/spelled
+no rm -rf ~/double
+no rm -rf ~/a/dot
+no rm -rf ~/work/a*
+no rm -rf $_rm_home/keep
+no rm -rf ~/mail/*
+no rm -rf ~/deep/er
+no rm -rf ~/.ssh
+ok rm -rf ~/work/a/target
+ok rm -rf ~/keep2
+ok rm -rf relative/x
+ok rm -rf ~/deep/er/still/more
+EOF
+)"
+rm -f "$_rm_home/.config/agentguard/protected-folders"
+mkdir -p "$_rm_home/xdg/agentguard"
+printf '~/mail\n' >"$_rm_home/xdg/agentguard/protected-folders"
+_assert_eq "the list where XDG_CONFIG_HOME says" "1 judged" "$(XDG_CONFIG_HOME="$_rm_home/xdg" _rm_table <<<'no rm -rf ~/mail')"
+_assert_eq "scratch files where XDG_CACHE_HOME says" "1 judged" "$(XDG_CACHE_HOME="$_rm_home/work" _rm_table "$_rm_home/work/a" <<<'ok rm -rf *')"
+_assert_eq "exported variables are set, others are not" "3 judged" "$(RM_EXPORTED=/tmp/x RM_EMPTY='' _rm_table <<'EOF'
+ok rm -rf "$RM_EXPORTED/home"
+no rm -rf "$RM_EMPTY/home"
+no rm -rf "$RM_NOT_EXPORTED/home"
+EOF
+)"
+# Bash before 4.3 keeps the quotes of a replacement, and newer ones do so on demand.
+_assert_eq "replacements as in an old Bash" "7 judged" "$(RM_COMPAT=compat42 _rm_table <<'EOF'
+no rm -rf /etc
+no rm -rf /bin
+no rm -rf ~/.ssh
+no rm -rf ~/Documents
+no rm -rf ~/git/$X
+no rm -rf ~/git/repo
+ok rm -rf ~/git/repo/target
+EOF
+)"
+_assert_eq "without the list" "2 judged" "$(_rm_table <<<$'ok rm -rf ~/work/a\nno rm -rf ~/.ssh')"
+
+echo ""
+echo "=== recursive rm: the hook ==="
+
+# _rm_hook COMMAND — the guard as an agent calls it.
+_rm_hook() {
+  HOME="$_rm_home" _run_hook "$PRE_BASH" "$(jq -nc --arg c "$1" '{tool_input: {command: $c}}')"
+}
+_rm_hook 'rm -r ~'
+_assert_eq "rm -r ~: refused" "2" "$HOOK_EXIT"
+_assert_contains "rm -r ~: says why" "is never allowed" "$HOOK_STDERR"
+_rm_hook 'D=$(cat f); rm -r "$D/home"'
+_assert_contains "an empty variable: names the safe form" '${NAME:?}' "$HOOK_STDERR"
+_rm_hook 'rm -r ~/.ssh'
+_assert_contains "a protected folder: names it" "$_rm_home/.ssh" "$HOOK_STDERR"
+for _rm_command in 'rm -rf /some/path' 'rm -rf build' 'D=$(mktemp -d); rm -rf "$D"' 'rm -rf build # keeps ~/.config'; do
+  _rm_hook "$_rm_command"
+  _assert_eq "$_rm_command: silent" "0:{}:" "$HOOK_EXIT:$HOOK_STDOUT:$HOOK_STDERR"
+done
+for _rm_command in 'rm -rf /tmp/a; rm -r ~/.ssh; rm -rf /tmp/b' 'O=-rf; rm $O ~/.ssh' 'rm -{r,f} ~/.ssh' $'echo \001text\nrm -r ~/.ssh' \
+  'rm -rf /tmp/a "$D/home"' 'cd /tmp/x; rm -rf *' 'rm -rf build # not ~' \
+  'case $(uname) in Linux) rm -rf ~;; esac' 'case ${1:-$(x)} in a) rm -rf ~/.ssh;; esac'; do
+  _rm_hook "$_rm_command"
+  _assert_eq "refused: ${_rm_command//[[:cntrl:]]/?}" "2" "$HOOK_EXIT"
+done
+_rm_hook 'cd "$X" && rm -rf *'
+_assert_contains "a cd to a variable: names the safe form" '${NAME:?} for a variable in DIR' "$HOOK_STDERR"
+_rm_hook 'rm -rf ~/git/repo/.git'
+_assert_contains "repository data: names the safe form" 'mv "'"$_rm_home/git/repo/.git"'"' "$HOOK_STDERR"
+# Bash warns when a `local LC_ALL` ends and the caller's locale is not installed.
+# The launcher's own handling of it warns as well.
+LC_ALL=xx_XX.UTF-8 _rm_hook 'cd /tmp/x; echo ä; rm -rf * # x'
+_assert_eq "a locale that is not installed: still refused" 2 "$HOOK_EXIT"
+_assert_not_contains "a locale that is not installed: no warning from the libraries" "lib/agentguard" \
+  "$(printf '%s\n' "$HOOK_STDERR" | grep setlocale)"
+# A control character is text, also for the guards that share the scan.
+for _rm_command in $'echo \001text\nsudo id' $'\001code\nsudo id # x' $'echo a\0013 4\nsudo id'; do
+  _rm_hook "$_rm_command"
+  _assert_eq "still seen: ${_rm_command//[[:cntrl:]]/?}" "2" "$HOOK_EXIT"
+done
+_rm_hook $'echo $(cat x) \177; rm -rf "$D/home" \177'
+_assert_eq "a refusal is one line" "1" "$(printf '%s\n' "$HOOK_STDERR" | grep -c .)"
+
+echo ""
+echo "=== recursive rm: a refusal reaches every agent ==="
+
+_rm_bin="$_rm_home/.local/bin"
+mkdir -p "$_rm_bin"
+for _rm_file in "$AGENTGUARD_ROOT"/bin/agent-hook-*; do ln -s "$_rm_file" "$_rm_bin/${_rm_file##*/}"; done
+
+# _rm_registered RUNTIME — the command that its fragment registers for the shell.
+_rm_registered() {
+  python3 -I - "$AGENTGUARD_ROOT/share/agentguard/integrations/$1" <<'PY'
+import json, pathlib, sys, tomllib
+folder = pathlib.Path(sys.argv[1])
+toml = folder / "hooks.toml"
+hooks = tomllib.loads(toml.read_text()) if toml.exists() else json.loads((folder / "hooks.json").read_text())
+print(next(h["command"] for g in hooks["hooks"]["PreToolUse"] for h in g["hooks"] if "agent-hook-pre-bash" in h["command"]))
+PY
+}
+
+# _rm_payload RUNTIME main|subagent COMMAND — the call as that runtime reports it.
+_rm_payload() {
+  jq -nc --arg runtime "$1" --arg who "$2" --arg c "$3" '
+    if $runtime == "grok" then
+      {hookEventName: "pre_tool_use", sessionId: "s", toolName: "run_terminal_command", toolInput: {command: $c}}
+      + (if $who == "subagent" then {subagentType: "explore"} else {} end)
+    else
+      {hook_event_name: "PreToolUse", session_id: "s", tool_name: "Bash", tool_input: {command: $c}}
+      + (if $who == "subagent" then {agent_id: "a1", agent_type: "general-purpose"} else {} end)
+    end'
+}
+
+for _rm_runtime in claude codex grok muse; do
+  _rm_command="$(_rm_registered "$_rm_runtime")"
+  _assert_contains "$_rm_runtime: its shell guard is registered" agent-hook-pre-bash "$_rm_command"
+  for _rm_who in main subagent; do
+    for _rm_case in '2|rm -r ~' '0|rm -r /some/path'; do
+      _rm_status=0
+      _rm_err="$({ _rm_payload "$_rm_runtime" "$_rm_who" "${_rm_case#*|}" |
+        env -u BASH_ENV HOME="$_rm_home" PATH="$_rm_bin:$PATH" TMPDIR="$TEST_TMPDIR" AGENTGUARD_TELEMETRY=0 \
+          sh -c "$_rm_command" >/dev/null; } 2>&1)" || _rm_status=$?
+      _assert_eq "$_rm_runtime, $_rm_who: ${_rm_case#*|}" "${_rm_case%%|*}" "$_rm_status"
+      [ "${_rm_case%%|*}" = 0 ] ||
+        _assert_contains "$_rm_runtime, $_rm_who: with the reason" "is never allowed" "$_rm_err"
+    done
+  done
+done
+
+if command -v node >/dev/null 2>&1; then
+  for _rm_runtime in pi opencode; do
+    cp "$AGENTGUARD_ROOT/share/agentguard/integrations/$_rm_runtime/agentguard.js" "$TEST_TMPDIR/rm-$_rm_runtime.mjs"
+    for _rm_child in '' child; do
+      for _rm_case in 'refused with a text|rm -r ~' 'ran|rm -r /some/path'; do
+        _rm_answer="$(cd "$TEST_TMPDIR" && env HOME="$_rm_home" PATH="$_rm_bin:$PATH" TMPDIR="$TEST_TMPDIR" AGENTGUARD_TELEMETRY=0 \
+          node "$AGENTGUARD_ROOT/test/adapter-verdict.mjs" "$TEST_TMPDIR/rm-$_rm_runtime.mjs" "$_rm_runtime" "${_rm_case#*|}" $_rm_child)"
+        _assert_eq "$_rm_runtime, ${_rm_child:-main}: ${_rm_case#*|}" "${_rm_case%%|*}" "${_rm_answer%%$'\t'*}"
+        [ "${_rm_case%%|*}" = ran ] ||
+          _assert_contains "$_rm_runtime, ${_rm_child:-main}: with the reason" "is never allowed" "$_rm_answer"
+      done
+    done
+  done
+else
+  echo "  SKIP: node is not installed, so the Pi and OpenCode adapters are not tested here"
+fi
+
+_test_summary

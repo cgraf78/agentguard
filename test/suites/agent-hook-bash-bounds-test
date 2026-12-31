@@ -153,6 +153,36 @@ printf 'git reset --hard; true' >"$_bounds_command"
 PRE_BASH="$_bounds_late/bin/agent-hook-pre-bash" _bounds_run 60
 _assert_eq "time runs out in a later check: blocked" "2" "$HOOK_EXIT"
 _assert_contains "time runs out in a later check: reason" "did not finish within 30s" "$HOOK_STDERR"
+# The same within the check of a recursive rm.
+_install_hook_fixture "$_bounds_late" agent-hook-pre-bash
+printf '%s\n' '_rr_follow_fragments() { SECONDS=$((SECONDS + 1000)); }' >>"$_bounds_late/lib/agentguard/guard-recursive-rm.sh"
+printf 'X=; rm -rf "$X/home"' >"$_bounds_command"
+PRE_BASH="$_bounds_late/bin/agent-hook-pre-bash" _bounds_run 60
+_assert_eq "time runs out in the recursive rm check: blocked" "2" "$HOOK_EXIT"
+_assert_contains "time runs out in the recursive rm check: reason" "did not finish within 30s" "$HOOK_STDERR"
+
+# Values and lists that multiply: far below the limit, and no wrong refusal.
+{
+  printf 'for a in'
+  for ((_i = 0; _i < 250; _i++)); do printf ' w%s' "$_i"; done
+  printf '; do rm -rf "/tmp/x'
+  for ((_i = 0; _i < 200; _i++)); do printf '$a'; done
+  printf '"'
+  for ((_i = 0; _i < 60; _i++)); do printf ' /tmp/%s{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}' "$_i"; done
+  printf '; done'
+} >"$_bounds_command"
+_bounds_run 60
+_assert_eq "values that multiply: judged" "0" "$HOOK_EXIT"
+_bounds_assert_within "values that multiply" 15
+
+# A chain of assignments: each adds a variable to what is known.
+{
+  for ((_i = 0; _i < 200; _i++)); do printf 'A%s=x && ' "$_i"; done
+  printf 'rm -rf "$A3/home"'
+} >"$_bounds_command"
+_bounds_run 60
+_assert_eq "a long chain of assignments: judged" "0" "$HOOK_EXIT"
+_bounds_assert_within "a long chain of assignments" 10
 
 {
   for ((_i = 0; _i < 30000; _i++)); do printf 'echo hello world; '; done

@@ -1921,7 +1921,7 @@ _active_heredoc_payloads() {
 # extensions rely on: those of the original text, then any that only its code
 # shows.
 _hook_executable_fragments_uncached() {
-  local text="$1" depth="${2:-0}" code fragments fragment count=0 _HOOK_MARK_DEPTH
+  local text="$1" depth="${2:-0}" code fragments fragment count=0 lines='' _HOOK_MARK_DEPTH
   local -a blocks=('')
   local -A seen=()
   _hook_code_text "$text"
@@ -1937,6 +1937,11 @@ _hook_executable_fragments_uncached() {
   # mark can only move fragments: every block is printed in the end.
   _HOOK_MARK_DEPTH="$depth"
   fragments="$(_hook_scan_fragments "$code" "$depth")"
+  if [ -n "${_HOOK_KEEP_CODE_SCAN-}" ] && [ "$depth" -eq 0 ]; then
+    _hook_cut_scan "$fragments" 2>/dev/null
+    fragments="$_HOOK_SCAN_FRAGMENTS"
+    lines="$_HOOK_SCAN_TEXT"
+  fi
   while IFS= read -r fragment; do
     if [ "$fragment" = $'\1' ]; then
       blocks[++count]=''
@@ -1954,6 +1959,37 @@ _hook_executable_fragments_uncached() {
   while IFS= read -r fragment; do
     [ -n "${seen["x$fragment"]+x}" ] || printf '%s\n' "$fragment"
   done < <(printf '%s' "${blocks[@]}")
+  # The fragments of the code in the order they run, for who asked for them.
+  [ -z "$lines" ] || _hook_print_scan "$fragments" "$lines" 2>/dev/null
+}
+
+# Print code fragments $1 and code text $2 behind the output of a scan, with their
+# lengths at the end. A mark between them would be one that a command can contain,
+# and looking for it takes seconds in a long text. Call it and _hook_cut_scan with
+# `2>/dev/null`: at their end Bash warns about a caller's LC_ALL that is not
+# installed.
+_hook_print_scan() {
+  local LC_ALL=C
+  printf '%s%s\1%s %s' "$1" "$2" "${#1}" "${#2}"
+}
+
+# Take output $1 of a scan with _HOOK_KEEP_CODE_SCAN apart again.
+_hook_cut_scan() {
+  local LC_ALL=C all="$1" tail code text
+  _HOOK_SCAN_FRAGMENTS="$all"
+  _HOOK_SCAN_CODE=''
+  _HOOK_SCAN_TEXT=''
+  tail="${all: -40}"
+  [ -n "$tail" ] || tail="$all"
+  tail="${tail##*$'\1'}"
+  [[ "$tail" =~ ^([0-9]+)\ ([0-9]+)$ ]] || return 0
+  code="${BASH_REMATCH[1]}"
+  text="${BASH_REMATCH[2]}"
+  all="${all:0:${#all}-${#tail}-1}"
+  [ $((code + text)) -le "${#all}" ] || return 0
+  _HOOK_SCAN_TEXT="${all:${#all}-text}"
+  _HOOK_SCAN_CODE="${all:${#all}-text-code:code}"
+  _HOOK_SCAN_FRAGMENTS="${all:0:${#all}-text-code}"
 }
 
 # Print each line of $1 and note it in the caller's `seen`.
@@ -1966,10 +2002,14 @@ _hook_print_fragments() {
   done <<<"$1"
 }
 
+# With _HOOK_KEEP_CODE_SCAN, the scan of the code ends with the commands as they
+# were split, each with a new line behind it (_hook_print_scan).
 _hook_scan_fragments() {
-  local text="$1" depth="${2:-0}" command marked fragment payload
+  local text="$1" depth="${2:-0}" command marked fragment payload keep='' lines=''
+  [ -z "${_HOOK_KEEP_CODE_SCAN-}" ] || [ "$depth" -ne 0 ] || [ -n "$_HOOK_CODE_TEXT_OFF" ] || keep=1
 
   while IFS= read -r -d '' command; do
+    [ -z "$keep" ] || lines+="$command"$'\n'
     if _original_command_is_code "$command" "$depth"; then
       printf '\1%s\n' "${_HOOK_CODE_COMMANDS["x$command"]}"
       continue
@@ -2037,6 +2077,7 @@ _hook_scan_fragments() {
       done < <(_active_heredoc_payloads "$text")
     fi
   fi
+  [ -z "$keep" ] || _hook_print_scan '' "$lines" 2>/dev/null
 }
 
 _hook_executable_fragments() {
@@ -2064,9 +2105,20 @@ _hook_executable_fragments() {
 }
 
 _hook_cache_executable_fragments() {
-  local text="$1"
+  local text="$1" all _HOOK_KEEP_CODE_SCAN=1
+  # Here and not in the process below, so that later callers find the result.
+  _hook_code_text "$text"
+  all="$(_hook_executable_fragments_uncached "$text" 0)"
+  # The fragments of the code alone, in the order they run, and its text without
+  # comments and here-documents. The scan had both on the way, so a
+  # guard that needs the order need not scan again. A `#` or a here-document
+  # within `bash -c '...'` can still add some of its text to these fragments.
+  _hook_cut_scan "$all" 2>/dev/null
+  _HOOK_CODE_SCAN_TEXT="$_HOOK_SCAN_TEXT"
+  _HOOK_CODE_SCAN="${_HOOK_SCAN_CODE:-$_HOOK_SCAN_FRAGMENTS}"
   _HOOK_EXECUTABLE_FRAGMENTS_CACHE_TEXT="$text"
-  _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE="$(_hook_executable_fragments_uncached "$text" 0)"
+  # As the capture of the fragments alone would be.
+  _store_captured _HOOK_EXECUTABLE_FRAGMENTS_CACHE_VALUE "$_HOOK_SCAN_FRAGMENTS"
 }
 
 # Run "$@" with the fragments of command text $1 as its last argument, for
@@ -5156,112 +5208,6 @@ _strip_unbalanced_trailing_groupers() {
     s="${s%?}"
   done
   printf '%s' "$s"
-}
-
-_rm_target_is_dangerous() {
-  local target="$1" home_var="\$HOME" home_brace="\${HOME}" tilde expanded norm home_parent
-  local home_or_else='^\$\{HOME:?[-?=][^}]*\}(.*)$'
-  tilde=$(printf '\176')
-  _shell_word_token "$target" target
-  target="$(_strip_unbalanced_trailing_groupers "$target")"
-  # `${HOME:?}` is the home directory too; ShellCheck recommends that form for rm.
-  if [[ "$target" =~ $home_or_else ]]; then target="$home_var${BASH_REMATCH[1]}"; fi
-
-  # Literal catastrophic forms, including globs that wipe a whole tree (these
-  # don't normalize to a bare dir, so keep matching them directly).
-  case "$target" in
-    / | '/*' | '//' | '//*' | \
-      "$tilde" | "$tilde"/ | "$tilde"'/*' | \
-      "$home_var" | "$home_var"/ | "$home_var"'/*' | \
-      "$home_brace" | "$home_brace"/ | "$home_brace"'/*' | \
-      . | ./ | './*' | .. | ../ | '../*')
-      return 0
-      ;;
-  esac
-
-  { [ "$target" = "$HOME" ] || [ "$target" = "$HOME/" ]; } && return 0
-
-  # Lexically normalize (expanding ~ / $HOME / ${HOME}) and compare against /,
-  # $HOME, and $HOME's parent — catches $HOME/., ~/.., trailing-slash and ..
-  # forms that resolve to a catastrophic target without being literal matches.
-  expanded="$(_expand_home_path_token "$target")"
-  norm="$(_normalize_path_lexically "$expanded")"
-  home_parent="$(_normalize_path_lexically "$HOME/..")"
-  [ "$norm" = "/" ] && return 0
-  [ "$norm" = "$HOME" ] && return 0
-  [ -n "$home_parent" ] && [ "$norm" = "$home_parent" ] && return 0
-
-  # A trailing `/*` glob wipes everything directly under its parent, so it is as
-  # dangerous as the parent itself. Catch the normalized parent-of-home form
-  # (`/home/*`, `${HOME}/../*`, `~/../*` → `/home/*`); the literal `/*` and
-  # `$HOME/*` forms are already handled above.
-  case "$norm" in
-    */'*')
-      local globdir="${norm%/'*'}"
-      [ -z "$globdir" ] && globdir="/"
-      [ "$globdir" = "/" ] && return 0
-      [ "$globdir" = "$HOME" ] && return 0
-      [ -n "$home_parent" ] && [ "$globdir" = "$home_parent" ] && return 0
-      ;;
-  esac
-  return 1
-}
-
-_rm_fragment_rf_state() {
-  local fragment="$1" word i after_options=0 recursive=0 force=0 dangerous=0
-  local -a words=()
-
-  _fragment_token_words "$fragment" words
-  _fragment_command_index "$fragment" i || return 1
-  [ "$i" -lt "${#words[@]}" ] || return 1
-  _word_matches_command "${words[$i]}" "rm" || return 1
-  ((i++))
-
-  while [ "$i" -lt "${#words[@]}" ]; do
-    _clean_command_word "${words[$i]}" word
-    if [ "$after_options" -eq 0 ]; then
-      case "$word" in
-        --)
-          after_options=1
-          ((i++))
-          continue
-          ;;
-        --recursive)
-          recursive=1
-          ((i++))
-          continue
-          ;;
-        --force)
-          force=1
-          ((i++))
-          continue
-          ;;
-        --*)
-          ((i++))
-          continue
-          ;;
-        -?*)
-          [[ "${word#-}" == *[rR]* ]] && recursive=1
-          [[ "${word#-}" == *f* ]] && force=1
-          ((i++))
-          continue
-          ;;
-      esac
-    fi
-
-    # Pass the raw token, not the _clean_command_word form: cleaning strips a
-    # trailing `}` (for `{ … }` groups), which would turn `${HOME}` into `${HOME`
-    # and hide it from the dangerous-target check.
-    _rm_target_is_dangerous "${words[$i]}" && dangerous=1
-    ((i++))
-  done
-
-  [ "$recursive" -eq 1 ] && [ "$force" -eq 1 ] || return 1
-  if [ "$dangerous" -eq 1 ]; then
-    printf 'block'
-  else
-    printf 'warn'
-  fi
 }
 
 # Recognize literal cat pager selections without executing command text. Unlike
