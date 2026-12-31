@@ -86,6 +86,27 @@ is not retried with a plain clear. A Stop that stays silent because the prompt
 cycle's bell was already taken (a turn that started without a prompt) leaves
 its bell to the next idle notification (see
 .BR agent-hook-notification (1)).
+.PP
+Hive Memory reminds once of something the agent was asked to remember and did
+not write. Only Claude Code shows such a reminder at the end of a turn, so the
+hook calls
+.B hm hook stop
+with
+.B HIVE_MEMORY_STOP_REACHES_AGENT
+set to
+.B 1
+there and to
+.B 0
+for every other agent, which gets it with its next prompt. The value is empty
+when the Stop says nothing about the session's own agent, such as a subagent's.
+.PP
+A reminder counts only when the hook's answer went out. Until then the marker
+.I hm-reminder-unseen
+in the session's state stands for it, and the next prompt or Stop passes
+.B HIVE_MEMORY_REMINDER_LOST=1
+to
+.BR hm ,
+which then gives the reminder again.
 .SH ENVIRONMENT
 .TP
 .B HIVE_MEMORY_HOOK_ACTIVE

@@ -35,6 +35,9 @@ _HOOK_HM_CTX_BODY=''
 # Set while a tracked `hm` call runs: `hm` may have counted memory as delivered
 # that is not part of _HOOK_CTX yet.
 _HOOK_HM_EXCHANGE_OPEN=''
+# Set while an answer of `hm` that can hold a reminder is not out yet; see
+# _hook_hm_reminder_begin.
+_HOOK_HM_REMINDER_OPEN=''
 _HOOK_HM_QUIET=''
 # Set by agent-hook-session-start: _hook_finish still has to request memory.
 _HOOK_HM_START_DUE=''
@@ -436,6 +439,10 @@ _hook_exit() {
       _HOOK_TELEMETRY_BLOCKS+="${_HOOK_TELEMETRY_BLOCKS:+$'\x1e'}AgentGuard internal error ($internal)"
       [ -n "$_HOOK_EMITTED" ] || printf '{}\n'
     fi
+  fi
+  # `hm` may have counted a reminder as given that this hook never got out.
+  if [ -n "$_HOOK_HM_REMINDER_OPEN" ]; then
+    (_hook_hm_reminder_unseen) >/dev/null 2>&1 || :
   fi
   # Before the record, because a host can kill the hook soon after its signal.
   # Subshell and `|| :` as below. An exit this early has no such function yet.
@@ -4350,6 +4357,9 @@ _hook_hm_session_start() { _hook_lazy_call _hook_load_hive_memory _hook_hm_sessi
 _hook_hm_prompt_submit() { _hook_lazy_call _hook_load_hive_memory _hook_hm_prompt_submit; }
 _hook_hm_context_reset() { _hook_lazy_call _hook_load_hive_memory _hook_hm_context_reset; }
 _hook_hm_mark_dirty() { _hook_lazy_call _hook_load_hive_memory _hook_hm_mark_dirty; }
+_hook_hm_stop_reach() { _hook_lazy_call _hook_load_hive_memory _hook_hm_stop_reach "$@"; }
+_hook_hm_reminder_unseen() { _hook_lazy_call _hook_load_hive_memory _hook_hm_reminder_unseen; }
+_hook_hm_reminder_seen() { _hook_lazy_call _hook_load_hive_memory _hook_hm_reminder_seen; }
 _hook_hm_finalize_delivery() {
   [ -n "$_HOOK_HM_TRACKED" ] || return 0
   _hook_lazy_call _hook_load_hive_memory _hook_hm_finalize_delivery
@@ -4593,6 +4603,10 @@ _hook_hm_tool_complete() {
 }
 
 _hook_hm_stop() {
+  # `hm` reminds of a wish once, so it has to know whether the agent sees that
+  # reminder at the end of a turn. Empty: this Stop is not the one to ask.
+  local -x HIVE_MEMORY_STOP_REACHES_AGENT=''
+  ! _hook_hm_available || _hook_hm_stop_reach HIVE_MEMORY_STOP_REACHES_AGENT
   _hook_hm_event stop
 }
 
@@ -4871,6 +4885,7 @@ _hook_drop_pending_context() {
     [ -e "$pending.$part" ] || continue
     rm -f "$pending.$part" 2>/dev/null
     _hook_hm_mark_dirty
+    [ "$part" != prompt ] || _hook_hm_reminder_unseen
     [ "$part" != start ] ||
       rm -f "$_HOOK_STATE_DIR/hm-session-start-context-emitted" 2>/dev/null
   done
@@ -4908,6 +4923,8 @@ _hook_defer_context() {
   ) 2>/dev/null; then
     rm -f "$file.$$" 2>/dev/null
     _hook_hm_mark_dirty
+    # Grok does not read what this answer holds, so its marker stays.
+    _HOOK_HM_REMINDER_OPEN=''
     _hook_telemetry_note _HOOK_TELEMETRY_WARNINGS \
       "Context dropped: ${pending%/*} cannot be written"
     return 1
@@ -5036,6 +5053,7 @@ _hook_finish() {
   if [ -n "$_HOOK_BLOCKED" ] || [ "$emit_status" -ne 0 ]; then
     _hook_hm_undelivered
   fi
+  [ -z "$_HOOK_HM_REMINDER_OPEN" ] || [ "$emit_status" -ne 0 ] || _hook_hm_reminder_seen
   _HOOK_UNFINISHED=''
   if [ -n "${_HOOK_LIMIT_AFTER:-}" ] && [ -n "$_HOOK_LIMIT_FD" ] && [ -n "$_HOOK_ANSWERED" ]; then
     _hook_limit_tell answered

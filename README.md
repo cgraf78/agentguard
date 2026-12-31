@@ -984,7 +984,9 @@ To add a new managed agent runtime:
   by once-per-prompt guidance. The hook passes prompt text and path facts; it
   does not decide what should be written.
 
-- `agent-hook-stop` asks Hive Memory for any pending-memory reminder, runs its
+- `agent-hook-stop` asks Hive Memory for a pending-memory reminder and tells it
+  whether this agent sees one at the end of a turn (only Claude Code does; the
+  others get it with their next prompt), runs its
   extensions, checks the session's watch obligations (once per prompt, a
   stderr reminder naming recorded pull requests with no live watcher and no
   green, merged, or closed result from a check after their last push or
@@ -1043,7 +1045,7 @@ exports `HIVE_MEMORY_AGENT_ID` and `HIVE_MEMORY_SESSION_ID` into the agent's
 tool shell, matching the agent name and session key the hooks pass to
 `hm hook`. With them, `hm remember` and `hm note` write receipts that clear the
 reminder after the next successful tool event. Without them, the memory is
-still written, but the reminder can repeat.
+still written, but one reminder follows all the same.
 When an agent session is launched from `$HOME`, AgentGuard treats that as "no
 active project" rather than passing home as a project hint. Explicit file paths
 under `$HOME` still pass through, so one long-lived session can work across many

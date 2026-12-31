@@ -33,6 +33,17 @@ cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-prompt-submit-work" <<'SCRIPT'
 if [ "${TEST_BLOCK_PROMPT:-0}" = 1 ]; then
   _hook_block "blocked by test"
 fi
+# TEST_EXT_HM=1: the extension asks `hm` something of its own.
+[ "${TEST_EXT_HM:-0}" != 1 ] || _hook_hm_tool_complete 0
+# TEST_WAIT=1: another hook of the session runs meanwhile.
+if [ "${TEST_WAIT:-0}" = 1 ]; then
+  : >"$TMPDIR/waiting"
+  wait_left=500
+  while [ ! -e "$TMPDIR/go-on" ] && [ "$wait_left" -gt 0 ]; do
+    sleep 0.02
+    wait_left=$((wait_left - 1))
+  done
+fi
 # TEST_STOP=1: the host's time limit ends the hook here. $$ is the hook.
 [ "${TEST_STOP:-0}" != 1 ] || kill -TERM $$
 # TEST_PREPEND=1 rewrites the context in front of Hive Memory's block, so
@@ -59,6 +70,14 @@ fi
 [ "${TEST_STOP:-0}" != 1 ] || kill -TERM $$
 SCRIPT
 
+# A Stop extension that blocks, or is stopped by the host's time limit.
+cat >"$DELIVERY_ROOT/fixture/bin/agent-hook-stop-work" <<'SCRIPT'
+# shellcheck shell=bash
+[ "${TEST_BLOCK_STOP:-0}" != 1 ] || _hook_block "go on"
+[ "${TEST_EXT_HM:-0}" != 1 ] || _hook_hm_tool_complete 0
+[ "${TEST_STOP:-0}" != 1 ] || kill -TERM $$
+SCRIPT
+
 # Stop notifications must never reach the real terminal.
 printf '#!/usr/bin/env bash\nexit 0\n' >"$DELIVERY_STUB/term-notify-sound"
 chmod +x "$DELIVERY_STUB/term-notify-sound"
@@ -67,9 +86,12 @@ chmod +x "$DELIVERY_STUB/term-notify-sound"
 # HM_OLD=1 rejects the delivery flags with a usage error, like an `hm` that
 # predates them; HM_FAIL=1 fails every call. Tracked responses that inject
 # context report one emitted memory unless they carry their own `delivery`.
+# HM_RESPONSE_FOR names the only event that gets that answer.
 cat >"$DELIVERY_STUB/hm" <<'SCRIPT'
 #!/usr/bin/env bash
 printf 'args=%s|session=%s\n' "$*" "${HIVE_MEMORY_SESSION_ID:-}" >>"$HM_LOG"
+printf '%s %s\n' "$2" "${HIVE_MEMORY_STOP_REACHES_AGENT-unset}" >>"$HM_LOG.reach"
+printf '%s\n' "$2${HIVE_MEMORY_REMINDER_LOST:+ lost=$HIVE_MEMORY_REMINDER_LOST}" >>"$HM_LOG.lost"
 # The host's time limit ends the hook while `hm` still works (_run_stopped).
 [ "${HM_STOP:-0}" != 1 ] || kill -TERM "$(cat "$TMPDIR/hook.pid")"
 if [ "${HM_FAIL:-0}" = 1 ]; then
@@ -111,7 +133,7 @@ if [ -n "${HM_FILL:-}" ]; then
     body=$(head -c "$count" /dev/zero | tr '\0' "$HM_FILL")$pad
   fi
   response=$(jq -cn --arg body "$body" '{warnings: [], actions: [{kind: "inject_context", body: $body}]}')
-elif [ -n "${HM_RESPONSE:-}" ] && [ -f "$HM_RESPONSE" ]; then
+elif [ -n "${HM_RESPONSE:-}" ] && [ -f "$HM_RESPONSE" ] && [ "${HM_RESPONSE_FOR:-$2}" = "$2" ]; then
   response=$(cat "$HM_RESPONSE")
 else
   response='{"warnings":[],"actions":[]}'
@@ -367,6 +389,46 @@ _run_hook agent-hook-stop claude s-claude "$(_stop_payload s-claude)" >/dev/null
 _assert_eq "Stop only reports the stop event" "args=hook stop --json|session=s-claude" \
   "$(tail -n 1 "$case_dir/hm.log")"
 
+# Stop tells `hm` whether the agent sees its reminder.
+# _reach WHAT EXPECTED AGENT [PAYLOAD [NAME=VALUE...]], in the current case.
+_reach() {
+  local what="$1" expected="$2" agent="$3" payload="${4:-}"
+  shift 3
+  [ "$#" -eq 0 ] || shift
+  _run_hook agent-hook-stop "$agent" "s-$agent" "${payload:-$(_stop_payload "s-$agent")}" "$@" >/dev/null
+  _assert_eq "Stop, $what" "stop $expected" "$(tail -n 1 "$case_dir/hm.log.reach")"
+}
+
+for reach_agent in claude:1 codex:0 grok:0 muse:0 opencode:0 pi:0 someagent:0; do
+  _delivery_case
+  _reach "${reach_agent%:*}: what the agent sees" "${reach_agent#*:}" "${reach_agent%:*}"
+  _reach "${reach_agent%:*}: an inherited value does not count" "${reach_agent#*:}" "${reach_agent%:*}" '' \
+    HIVE_MEMORY_STOP_REACHES_AGENT=7
+done
+_delivery_case
+_reach "claude: a subagent's Stop does not vouch for its parent" "" claude \
+  '{"session_id": "s-claude", "agent_id": "a1"}'
+_reach "claude: a nested session has its own key, so it does" 1 claude '{"session_id": "s-other"}'
+_reach "muse: a nested session with an inherited key does not" "" muse '{"session_id": "s-other"}'
+_reach "claude: nor does a payload without a session" "" claude '{}'
+_run_hook agent-hook-prompt-submit claude s-claude "$(_prompt_payload s-claude)" >/dev/null
+_assert_eq "only Stop says it" "prompt-submit unset" "$(tail -n 1 "$case_dir/hm.log.reach")"
+
+# The dirty marker is about memory and can stay for many prompts.
+_run_hook agent-hook-prompt-submit claude s-claude "$(_prompt_payload s-claude)" HM_FAIL=1 >/dev/null
+_assert_file_exists "claude: a failed prompt leaves a reset" "$(dirty_marker)"
+_reach "claude: an owed reset does not matter" 1 claude
+
+_delivery_case
+_respond_with_context 500
+_run_hook agent-hook-prompt-submit grok s-grok "$(_prompt_payload s-grok)" \
+  HM_RESPONSE="$case_dir/response.json" >/dev/null
+_assert_file_exists "grok: the prompt's text waits for a tool call" \
+  "$case_dir/state/agentguard/pending-context/s-grok.prompt"
+_reach "grok: text that no tool call picked up leaves it open" "" grok
+rm -f "$case_dir/state/agentguard/pending-context/s-grok.prompt"
+_reach "grok: and no longer when one did" 0 grok
+
 _delivery_case
 _respond_with_context 500
 _run_hook agent-hook-prompt-submit claude s-claude "$(_prompt_payload s-claude)" \
@@ -397,6 +459,184 @@ _run_stopped() {
   _run_hook "$name" "$agent" "s-$agent" "$payload" HM_RESPONSE="$case_dir/response.json" "$@" \
     sh -c 'echo $$ >"$TMPDIR/hook.pid"; exec "$0"'
 }
+# `hm` counts a reminder as given when it answers, so a hook whose answer did not
+# get out has to say so at the next prompt or Stop.
+_remind() {
+  printf '%s\n' '{"warnings":[],"actions":[{"kind":"remind","body":"write it down"}]}' \
+    >"$case_dir/response.json"
+}
+# _lost WHAT EXPECTED: what the last call of `hm` was told.
+_lost() {
+  _assert_eq "$1" "$2" "$(tail -n 1 "$case_dir/hm.log.lost")"
+}
+_unseen() {
+  printf '%s\n' "$(_state_dir "$1")/hm-reminder-unseen"
+}
+_ask() { # HOOK AGENT [NAME=VALUE...], with the reminder as the answer
+  local hook="$1" agent="$2" payload
+  shift 2
+  payload=$(_prompt_payload "s-$agent")
+  [ "$hook" = agent-hook-prompt-submit ] || payload=$(_stop_payload "s-$agent")
+  _run_hook "$hook" "$agent" "s-$agent" "$payload" HM_RESPONSE="$case_dir/response.json" "$@" \
+    >"$case_dir/out"
+}
+
+for lost_hook in agent-hook-prompt-submit agent-hook-stop; do
+  lost_event=${lost_hook#agent-hook-}
+  _delivery_case
+  _remind
+  _ask "$lost_hook" claude
+  _assert_contains "$lost_event: the reminder is in the answer" "write it down" "$(cat "$case_dir/out")"
+  _assert_file_missing "$lost_event: which is out, so nothing is open" "$(_unseen s-claude)"
+  _ask agent-hook-stop claude
+  _lost "$lost_event: nothing to report" "stop"
+
+  # `hm` failed or ran into the time limit after it counted the reminder.
+  _ask "$lost_hook" claude HM_FAIL=1
+  _assert_file_exists "$lost_event failed: the reminder is open" "$(_unseen s-claude)"
+  _ask "$lost_hook" claude HM_RESPONSE=
+  _lost "$lost_event failed: the next one says so" "$lost_event lost=1"
+  _assert_file_missing "$lost_event failed: and only once" "$(_unseen s-claude)"
+  _ask "$lost_hook" claude HM_RESPONSE=
+  _lost "$lost_event failed: the one after it does not" "$lost_event"
+
+  # Told of the loss, `hm` repeats the reminder, and this time it gets out.
+  _ask "$lost_hook" claude HM_FAIL=1
+  _ask "$lost_hook" claude
+  _lost "$lost_event repeated: says so" "$lost_event lost=1"
+  _assert_file_missing "$lost_event repeated: closed" "$(_unseen s-claude)"
+
+  # An inherited value is no loss, and an extension's own question is not the
+  # end of the answer.
+  _delivery_case
+  _remind
+  _ask "$lost_hook" claude TEST_EXT_HM=1 HM_RESPONSE_FOR="$lost_event" HIVE_MEMORY_REMINDER_LOST=1
+  _assert_eq "$lost_event, an extension asks too: no loss" "$lost_event tool-complete " \
+    "$(tr '\n' ' ' <"$case_dir/hm.log.lost")"
+  _assert_contains "$lost_event, an extension asks too: in the answer" "write it down" "$(cat "$case_dir/out")"
+  _assert_file_missing "$lost_event, an extension asks too: nothing is open" "$(_unseen s-claude)"
+
+  # The answer has no reader any more.
+  _delivery_case
+  _remind
+  lost_payload=$(_prompt_payload s-claude)
+  [ "$lost_event" = prompt-submit ] || lost_payload=$(_stop_payload s-claude)
+  mkfifo "$case_dir/pipe"
+  exec 7<>"$case_dir/pipe"
+  exec 8>"$case_dir/pipe"
+  exec 7>&-
+  (_run_hook "$lost_hook" claude s-claude "$lost_payload" \
+    HM_RESPONSE="$case_dir/response.json" >&8) 2>/dev/null
+  exec 8>&-
+  _assert_file_exists "$lost_event, nobody reads it: the reminder is open" "$(_unseen s-claude)"
+
+  # `hm` could not record the loss, so it has to hear of it again.
+  printf '%s\n' '{' '  "actions": [],' '  "warnings": [],' '  "memory_pending": true' '}' \
+    >"$case_dir/response.json"
+  _ask "$lost_hook" claude
+  _lost "$lost_event, not recorded: it was told" "$lost_event lost=1"
+  _assert_file_exists "$lost_event, not recorded: still open" "$(_unseen s-claude)"
+  printf '%s\n' '{' '  "actions": [],' '  "warnings": [],' '  "memory_pending": false' '}' \
+    >"$case_dir/response.json"
+  _ask "$lost_hook" claude
+  _lost "$lost_event, not recorded: it is told again" "$lost_event lost=1"
+  _assert_file_missing "$lost_event, not recorded: then closed" "$(_unseen s-claude)"
+
+  # The host stops the hook while `hm` works, or afterwards in an extension.
+  for stop_where in HM_STOP=1 TEST_STOP=1; do
+    _delivery_case
+    _remind
+    lost_payload=$(_prompt_payload s-claude)
+    [ "$lost_event" = prompt-submit ] || lost_payload=$(_stop_payload s-claude)
+    _run_stopped "$lost_hook" claude "$lost_payload" "$stop_where" \
+      HM_RESPONSE="$case_dir/response.json" >/dev/null 2>&1
+    _assert_eq "$lost_event stopped, $stop_where: status" "143" "$?"
+    _assert_file_exists "$lost_event stopped, $stop_where: the reminder is open" "$(_unseen s-claude)"
+  done
+done
+
+# A subagent or a nested session that asks under the same key gets the text, but
+# the session's own agent does not. The other one is not told of a loss.
+_delivery_case
+_remind
+lost_child='{"session_id": "s-claude", "agent_id": "a1", "prompt": "check it", "cwd": "/tmp/project"}'
+for _ in 1 2; do
+  _run_hook agent-hook-prompt-submit claude s-claude "$lost_child" \
+    HM_RESPONSE="$case_dir/response.json" >/dev/null
+  _lost "subagent's prompt: hears of no loss" "prompt-submit"
+  _assert_file_exists "subagent's prompt: open for its parent" "$(_unseen s-claude)"
+done
+_ask agent-hook-stop claude
+_lost "subagent's prompt: the parent's Stop says so" "stop lost=1"
+_assert_file_missing "subagent's prompt: the parent has it now" "$(_unseen s-claude)"
+
+# Two hooks of one session at once: a subagent's prompt gets the reminder while
+# the session's own prompt hook, which has one as well, still works. That one's
+# answer goes out last and must not close the subagent's.
+_delivery_case
+_remind
+_ask agent-hook-prompt-submit claude TEST_WAIT=1 &
+lost_pid=$!
+lost_left=500
+while [ ! -e "$case_dir/waiting" ] && [ "$lost_left" -gt 0 ]; do
+  sleep 0.02
+  lost_left=$((lost_left - 1))
+done
+_assert_file_exists "two at once: the first one waits" "$case_dir/waiting"
+_run_hook agent-hook-prompt-submit claude s-claude "$lost_child" \
+  HM_RESPONSE="$case_dir/response.json" >/dev/null
+: >"$case_dir/go-on"
+wait "$lost_pid"
+_assert_contains "two at once: the first answer went out" "write it down" "$(cat "$case_dir/out")"
+_assert_file_exists "two at once: the other one is still open" "$(_unseen s-claude)"
+
+# On a full file system the marker is created, but stays empty.
+_delivery_case
+_remind
+mkdir -p "$(_state_dir s-claude)"
+: >"$(_unseen s-claude)"
+chmod 400 "$(_unseen s-claude)"
+_ask agent-hook-stop claude
+_assert_contains "empty marker: the reminder is in the answer" "write it down" "$(cat "$case_dir/out")"
+_assert_file_missing "empty marker: closed all the same" "$(_unseen s-claude)"
+
+# A marker that cannot be removed would bring the reminder at every Stop. With
+# the file that AgentGuard tries the folder with, it does not take another one.
+_delivery_case
+_ask agent-hook-stop claude HM_FAIL=1
+_assert_file_exists "state folder not writable: the reminder is open" "$(_unseen s-claude)"
+: >"$(_state_dir s-claude)/.writable"
+chmod 500 "$(_state_dir s-claude)"
+if ! { : >"$(_state_dir s-claude)/probe"; } 2>/dev/null; then
+  _ask agent-hook-stop claude HM_RESPONSE=
+  _lost "state folder not writable: no loss is told" "stop"
+fi
+chmod 700 "$(_state_dir s-claude)"
+
+# Grok gets a prompt's text with its next tool call, or not at all.
+_delivery_case
+_remind
+_ask agent-hook-prompt-submit grok
+_assert_file_missing "grok: waiting is not lost" "$(_unseen s-grok)"
+_ask agent-hook-prompt-submit grok HM_RESPONSE=
+_lost "grok: no tool call took it, so the next prompt says so" "prompt-submit lost=1"
+_delivery_case
+_remind
+mkdir -p "$case_dir/state/agentguard"
+: >"$case_dir/state/agentguard/pending-context"
+_ask agent-hook-prompt-submit grok
+_assert_file_exists "grok: text that cannot wait is lost" "$(_unseen s-grok)"
+
+# A blocked prompt never reaches the agent. A blocked Stop shows it the text.
+_delivery_case
+_remind
+_ask agent-hook-prompt-submit claude TEST_BLOCK_PROMPT=1
+_assert_file_exists "blocked prompt: the reminder is open" "$(_unseen s-claude)"
+_ask agent-hook-stop claude TEST_BLOCK_STOP=1
+_lost "blocked prompt: the Stop says so" "stop lost=1"
+_assert_contains "blocked Stop: the text is on stderr" "write it down" "$(cat "$case_dir/stderr")"
+_assert_file_missing "blocked Stop: so it is given" "$(_unseen s-claude)"
+
 for stop_agent in claude codex pi grok; do
   for stop_where in TEST_STOP=1 HM_STOP=1; do
     _delivery_case
