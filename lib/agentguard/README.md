@@ -232,12 +232,15 @@ launches cannot clear it early. Both commands come from
 tracking and bells do not require the pane marker or audit logging.
 Herdr retains its native agent indicators.
 
-Hive Memory's backend CLI jobs set `HIVE_MEMORY_HOOK_ACTIVE=1`. For every
-agent type, these jobs neither ring nor change terminal attention, even when
-they inherit the user's pane or session ID. They also leave the parent
-session's startup state intact. Safety guards, telemetry, and extensions
-still run; ordinary interactive agents and their child notifications retain
-their usual behavior when the marker is unset or differs from `1`.
+Hive Memory's backend CLI jobs set `HIVE_MEMORY_HOOK_ACTIVE=1`, and so does
+`claude-session-name` for the agent it asks. For every agent type, these helper
+calls get no memories and no memory reminders, and they neither ring nor change
+terminal attention, even when they inherit the user's pane or session ID. They
+also leave the parent session's startup state intact. Safety guards, telemetry,
+and extensions still run where the call loads hooks at all (the one that names a
+session normally does not); ordinary interactive agents and their child
+notifications retain their usual behavior when the marker is unset or differs
+from `1`.
 
 Notifications pass tmux-tools the kind of attention: `done` for a ringing Stop
 and unclassified notifications, `waiting` for permission prompts and questions
@@ -496,7 +499,11 @@ documents.
 ## Script Notes
 
 `claude-session-name` is a PATH-visible helper used by
-`agent-hook-session-end-claude`. It can also name older transcripts in batch:
+`agent-hook-session-end-claude`. The agent it asks for a name runs without its
+built-in tools, hooks, plugins, MCP servers, and Hive Memory. A session gets no
+name from the hook when nobody would look for it by name: a headless run
+(`claude -p`) without a terminal, or a session started in a temp folder. The
+command can also name older transcripts in batch, those included:
 
 ```text
 claude-session-name <transcript_path>

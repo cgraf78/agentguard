@@ -80,9 +80,11 @@ for
 (see
 .BR agent-hook-post-edit (1)).
 .PP
-Hive Memory backend jobs set
+Hive Memory backend jobs and
+.BR claude-session-name (1)
+set
 .BR HIVE_MEMORY_HOOK_ACTIVE=1 .
-Their events are still recorded, but do not change busy marks, waiting or
+Their events, where the call loads hooks, are still recorded, but do not change busy marks, waiting or
 blocked attention, permission-request records, or child routing state, for
 any agent type.
 .PP

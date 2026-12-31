@@ -112,9 +112,11 @@ which then gives the reminder again.
 .B HIVE_MEMORY_HOOK_ACTIVE
 When exactly
 .BR 1 ,
-identifies a Hive Memory backend job. Across all agent types, its hooks neither
+identifies a helper call: a Hive Memory backend job or
+.BR claude-session-name (1).
+Across all agent types, its hooks neither
 ring nor change terminal attention, even with an inherited pane or session ID.
-Safety guards, telemetry, and extensions still run.
+Safety guards, telemetry, and extensions still run where the call loads hooks.
 .TP
 .B AGENTGUARD_STOP_BLOCK_ENDS_TURN
 Set to

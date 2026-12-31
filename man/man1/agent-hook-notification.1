@@ -106,9 +106,11 @@ pending mark, and no flag is recorded.
 .B HIVE_MEMORY_HOOK_ACTIVE
 When exactly
 .BR 1 ,
-identifies a Hive Memory backend job. Its notifications neither ring nor raise
+identifies a helper call: a Hive Memory backend job or
+.BR claude-session-name (1).
+Its notifications neither ring nor raise
 or clear attention marks, regardless of agent type or payload validity.
-Extensions and telemetry still run. Otherwise the usual notification rules
+Extensions and telemetry still run where the call loads hooks. Otherwise the usual notification rules
 apply, including interactive child permission prompts.
 .SH EXIT STATUS
 .TP

@@ -14,6 +14,19 @@ The extension can name untitled Claude sessions through
 .BR claude-session-name (1)
 while the generic hook owns stdin parsing, extension loading, and final JSON
 emission.
+.PP
+Naming starts another agent, so a session that nobody would look for by name
+gets none: a headless run
+.RB ( "claude \-p" ,
+which Claude marks with
+.BR CLAUDE_CODE_ENTRYPOINT=sdk-cli )
+without a terminal, as programs start it, or a session that was started in a temp folder or below one. A checkout in
+.B $TMPDIR
+counts as a project and gets its name, one in
+.I /tmp
+or
+.I /var/tmp
+does not. A temp folder that holds the home folder does not count.
 .SH EXIT STATUS
 .TP
 .B 0

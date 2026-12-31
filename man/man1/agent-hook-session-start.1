@@ -40,12 +40,14 @@ edit-churn counts (see
 in the state directory the hooks use, so every start, including one after
 compaction, clear, or resume, opens a fresh churn window.
 .PP
-Hive Memory backend jobs set
+Hive Memory backend jobs and
+.BR claude-session-name (1)
+set
 .BR HIVE_MEMORY_HOOK_ACTIVE=1 .
 Their startup leaves the existing edit-churn bypass, churn counts, and
 Muse child tracking intact: an inherited session key belongs to the live
 parent, not a stale session being restarted. Safety checks, extensions, telemetry, and ordinary
-state retention still run.
+state retention still run where the call loads hooks.
 .SH ENVIRONMENT
 .TP
 .B AGENTGUARD_HIVE_MEMORY_HOOKS

@@ -11,6 +11,14 @@ Claude CLI for a lowercase dash-separated session name. It is used by
 AgentGuard's Claude session-end integration and can also be run manually for
 transcript backfills.
 .PP
+Claude only has to answer, so it runs without its built-in tools, and with
+.B CLAUDE_CODE_SAFE_MODE=1
+in its environment, which leaves out hooks, plugins, MCP servers and instruction
+files. Hooks that an administrator manages still run, and
+.B HIVE_MEMORY_HOOK_ACTIVE=1
+keeps memories and memory reminders out of them: a message such as "remember
+this" is only something to name.
+.PP
 System reminders and slash commands are ignored before naming. If there is no
 usable transcript content or naming fails, the command exits silently.
 .SH DEPENDENCIES
