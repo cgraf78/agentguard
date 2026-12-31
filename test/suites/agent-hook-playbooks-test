@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# agent-hook-playbooks-test — playbooks given back after a compaction.
+
+# shellcheck disable=SC1090,SC1091 # dynamic helper path resolved at runtime.
+# shellcheck source=test/clean-env.sh
+. "$(dirname "$0")/../clean-env.sh" || exit 1
+AGENTGUARD_TEST_HELPERS="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/agent-hook-helpers.sh"
+. "$AGENTGUARD_TEST_HELPERS" || exit 1
+
+command -v jq >/dev/null 2>&1 || {
+  echo "SKIP: jq is missing"
+  exit 0
+}
+
+echo ""
+echo "=== playbooks after a compaction ==="
+
+# A copy of the checkout, so that no extension of this machine takes part.
+fixture=$(_tmpdir)
+_install_hook_fixture "$fixture" agent-hook-post-bash agent-hook-playbooks agent-hook-session-start
+_mock_home
+export XDG_RUNTIME_DIR="$TEST_TMPDIR/run"
+mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config/agentguard" "$HOME/books/garden" "$HOME/work"
+chmod 700 "$XDG_RUNTIME_DIR"
+unset XDG_CONFIG_HOME XDG_STATE_HOME
+conf="$HOME/.config/agentguard/playbooks.conf"
+records="$TEST_TMPDIR/records"
+sid=0
+cd "$HOME/work" || exit 1
+
+# book NAME CHARACTERS ID...: a playbook of exactly that size.
+book() {
+  local file="$HOME/books/$1" size=$2 text='# Made-up playbook'$'\n\n' id
+  shift 2
+  for id in "$@"; do text+="<!-- agent-rule-id: $id -->"$'\n'; done
+  while [ "${#text}" -lt "$size" ]; do text+='- Water the plants before noon, and never at night.'$'\n'; done
+  text="${text:0:size-1}"
+  printf '%s\n' "$text" >"$file"
+}
+
+# hook NAME AGENT PAYLOAD: the answer of one hook. A failure shows in it.
+hook() {
+  printf '%s' "$3" |
+    AGENTGUARD_NAME="$2" AGENTGUARD_HIVE_MEMORY_HOOKS="${memory:-0}" AGENTGUARD_TELEMETRY="${telemetry:-0}" \
+      AGENTGUARD_TELEMETRY_DIR="$records" "$fixture/bin/$1" 2>"$TEST_TMPDIR/stderr" || printf 'exit %s' "$?"
+  cat "$TEST_TMPDIR/stderr"
+}
+
+# shows OUTPUT [AGENT_ID] [AGENT]: a command of session $sid printed OUTPUT.
+shows() {
+  hook agent-hook-post-bash "${3:-claude}" "$(jq -cn --arg s "s-$sid" --arg o "$1" --arg a "${2:-}" '
+    {session_id: $s, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: {command: "cat it"},
+     tool_response: {stdout: $o, stderr: ""}} + (if $a == "" then {} else {agent_id: $a} end)')"
+}
+opens() { shows "$(cat "$HOME/books/$1")" "${2:-}" "${3:-claude}"; }
+
+start() {
+  hook agent-hook-playbooks "${3:-claude}" "$(jq -cn --arg s "s-$sid" --arg w "$1" --arg a "${2:-}" '
+    {session_id: $s, hook_event_name: "SessionStart", source: $w} + (if $a == "" then {} else {agent_id: $a} end)')"
+}
+# compacts [AGENT_ID]: the text that the agent gets, or the whole answer when it
+# has none.
+compacts() { start compact "${1:-}" | jq -r '.hookSpecificOutput.additionalContext // tojson' 2>/dev/null; }
+counters() { find "$records" -name '*-playbooks.json' -exec jq -cS '.counters' {} + | sort; }
+state() { printf '%s/agentguard/hook-state/s-%s/playbooks' "$XDG_RUNTIME_DIR" "$sid"; }
+next() { sid=$((sid + 1)); }
+
+book garden/roses.md 900 garden-roses
+book garden/herbs.md 1200 garden-herbs garden-herbs-second
+book garden/trees.md 9400 garden-trees
+book lamps.md 700 lamps
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\n' >"$TEST_TMPDIR/on"
+
+# --- Off by default ---
+
+next
+_assert_eq "no setting: a command's answer is empty" '{}' "$(opens garden/roses.md)"
+_assert_path_missing "no setting: nothing is noted" "$(state)"
+_assert_eq "no setting: nothing after a compaction" '{}' "$(start compact)"
+
+cp "$TEST_TMPDIR/on" "$conf"
+for agent in codex grok muse pi opencode; do
+  next
+  _assert_eq "$agent: a command's answer is empty" '{}' "$(opens garden/roses.md '' "$agent")"
+  _assert_path_missing "$agent: nothing is noted" "$(state)"
+  _assert_eq "$agent: nothing after a compaction" '{}' "$(start compact '' "$agent")"
+done
+
+next
+_assert_eq "memory job: a command's answer is empty" '{}' "$(HIVE_MEMORY_HOOK_ACTIVE=1 opens garden/roses.md)"
+_assert_path_missing "memory job: nothing is noted for its parent" "$(state)"
+
+# --- Giving back ---
+
+next
+_assert_eq "noting adds nothing to the command's answer" '{}' "$(opens garden/roses.md)"
+opens lamps.md >/dev/null
+for source in startup resume clear; do
+  _assert_eq "start with source $source: nothing" '{}' "$(start "$source")"
+done
+got=$(compacts)
+_assert_contains "after a compaction: the first playbook, whole" "$(cat "$HOME/books/garden/roses.md")" "$got"
+_assert_contains "after a compaction: the second playbook, whole" "$(cat "$HOME/books/lamps.md")" "$got"
+# shellcheck disable=SC2088 # Text, not a path to expand.
+_assert_contains "each has its path" '=== ~/books/garden/roses.md ===' "$got"
+_assert_eq "the last opened comes first" 'lamps.md roses.md' \
+  "$(printf '%s\n' "$got" | sed -n 's|^=== .*/\(.*\) ===$|\1|p' | tr '\n' ' ' | sed 's/ $//')"
+_assert_not_contains "nothing is named without its text" 'not repeated' "$got"
+_assert_eq "the answer names the event" SessionStart "$(start compact | jq -r .hookSpecificOutput.hookEventName)"
+_assert_contains "the next compaction gives them again" 'Water the plants' "$(compacts)"
+
+printf '%s\n' '- A new line at the end.' >>"$HOME/books/lamps.md"
+_assert_contains "the text is read fresh" '- A new line at the end.' "$(compacts)"
+rm "$HOME/books/lamps.md"
+_assert_not_contains "a playbook that is gone: not named" 'lamps' "$(compacts)"
+book lamps.md 700 lamps
+
+next
+_assert_eq "nothing opened: nothing" '{}' "$(start compact)"
+shows 'garden/roses.md:3:<!-- agent-rule-id: garden-roses -->' >/dev/null
+shows '3:<!-- agent-rule-id: garden-roses -->' >/dev/null
+shows 'see <!-- agent-rule-id: garden-roses --> there' >/dev/null
+shows $'<!-- agent-rule-id: garden-roses -->\n\n<!-- agent-rule-id: lamps -->' >/dev/null
+shows $'see <!-- agent-rule-id: garden-roses -->\n- Text.' >/dev/null
+shows $'See:\n  <!-- agent-rule-id: garden-roses -->\n- Text.' >/dev/null
+shows $'See:\n<<!-- agent-rule-id: garden-roses -->\n- Text.' >/dev/null
+shows $'<!-- agent-rule-id: garden-roses --><b>\n- Text.' >/dev/null
+_assert_eq "a search result does not count as opened" '{}' "$(start compact)"
+shows '<!-- agent-rule-id: ../../x -->' >/dev/null
+shows '<!-- agent-rule-id: not-there -->' >/dev/null
+_assert_eq "an unknown id: nothing" '{}' "$(start compact)"
+
+next
+opens garden/herbs.md >/dev/null
+_assert_eq "a playbook with two ids comes once" 1 "$(compacts | grep -c '^=== ')"
+
+next
+shows "$(printf 'x%.0s' {1..70000})"$'\n'"$(cat "$HOME/books/lamps.md")" >/dev/null
+_assert_eq "beyond the first 64 KB: not noted" '{}' "$(start compact)"
+
+next
+payload=$(jq -cn --arg s "s-$sid" --arg o "$(cat "$HOME/books/lamps.md")" '{session_id: $s, hook_event_name: "PostToolUse",
+  tool_name: "Bash", tool_input: {command: "cat it"}, tool_response: {stdout: $o, persistedOutputPath: "/x/out.txt"}}')
+_assert_eq "an output cut to a preview: the answer is empty" '{}' "$(hook agent-hook-post-bash claude "$payload")"
+_assert_eq "an output cut to a preview: not noted" '{}' "$(start compact)"
+shows "$(cat "$HOME/books/lamps.md")"$'\n''{"persistedOutputPath":"/x"}' >/dev/null
+_assert_contains "a text about that field: noted" 'agent-rule-id: lamps' "$(compacts)"
+
+# More ids than files are looked at.
+next
+book garden/ids.md 900 id-{1..14}
+opens garden/roses.md >/dev/null
+opens garden/ids.md >/dev/null
+_assert_eq "a playbook with fourteen ids: once, and the one before it" 2 "$(compacts | grep -c '^=== ')"
+
+next
+shows "$(cat "$HOME/books/garden/roses.md" "$HOME/books/lamps.md")" >/dev/null
+_assert_eq "two in one output: both" 2 "$(compacts | grep -c '^=== ')"
+
+# --- Room ---
+
+next
+opens garden/roses.md >/dev/null
+opens garden/trees.md >/dev/null
+got=$(compacts)
+_assert_contains "too long: named by its path" $'\n- ~/books/garden/trees.md' "$got"
+_assert_not_contains "too long: no part of its text" 'agent-rule-id: garden-trees' "$got"
+_assert_contains "too long: a shorter one still comes whole" "$(cat "$HOME/books/garden/roses.md")" "$got"
+
+next
+opens garden/trees.md >/dev/null
+got=$(compacts)
+_assert_contains "only one too long: its path" $'\n- ~/books/garden/trees.md' "$got"
+_assert_not_contains "only one too long: no word about complete texts" 'complete' "$got"
+
+# The limit itself, with a text and a path in the answer.
+next
+opens garden/trees.md >/dev/null
+book garden/exact.md 5000 exact
+opens garden/exact.md >/dev/null
+opens garden/roses.md >/dev/null
+got=$(compacts)
+_assert_contains "text and path: an empty line between them" $'\n\nYou had opened these' "$got"
+size=$((5000 + 9500 - ${#got}))
+book garden/exact.md "$size" exact
+got=$(compacts)
+_assert_eq "exactly 9,500 characters: fits" "9500 $size" \
+  "${#got} $(case "$got" in *"$(cat "$HOME/books/garden/exact.md")"*) echo "$size" ;; esac)"
+book garden/exact.md "$((size + 1))" exact
+_assert_not_contains "one more: does not" 'exact.md ===' "$(compacts)"
+rm "$HOME/books/garden/exact.md"
+
+# Characters, not bytes, where the locale knows them.
+utf8=$(locale -a 2>/dev/null | grep -i -m1 -e '^C\.utf-*8$' -e '^en_US\.utf-*8$')
+if [ -n "$utf8" ]; then
+  next
+  { printf '# Made-up playbook\n\n<!-- agent-rule-id: umlauts -->\n' && printf 'ä%.0s' {1..8000} && echo; } >"$HOME/books/garden/umlauts.md"
+  opens garden/umlauts.md >/dev/null
+  _assert_contains "8,000 characters of two bytes: fit" "$(cat "$HOME/books/garden/umlauts.md")" "$(LC_ALL=$utf8 compacts)"
+fi
+
+# Paths alone can be too much, too.
+next
+deep="$TEST_TMPDIR/$(printf 'd%.0s' {1..200})/$(printf 'e%.0s' {1..200})/$(printf 'f%.0s' {1..200})/$(printf 'g%.0s' {1..200})"
+mkdir -p "$deep"
+for i in {1..12}; do
+  book garden/trees.md 9400 "far-$i"
+  mv "$HOME/books/garden/trees.md" "$deep/far-$i.md"
+done
+printf 'AGENTGUARD_PLAYBOOK_DIR=%s\n' "$deep" >"$conf"
+for i in {1..12}; do shows "$(cat "$deep/far-$i.md")" >/dev/null; done
+got=$(compacts)
+_assert_eq "long paths: within the limit, the last opened kept" yes \
+  "$([ "${#got}" -le 9500 ] && [ "${#got}" -gt 8000 ] && case "$got" in *far-12.md*) echo yes ;; esac)"
+cp "$TEST_TMPDIR/on" "$conf"
+book garden/trees.md 9400 garden-trees
+
+# Sizes around the limit: never more than 9,500 characters, and every text that
+# is there is whole.
+most=0 broken=''
+for size in 2700 2900 3000 3050 3100; do
+  next
+  for i in {1..15}; do
+    book "garden/many-$i.md" "$size" "many-$i"
+    opens "garden/many-$i.md" >/dev/null
+  done
+  got=$(compacts)
+  [ "${#got}" -le "$most" ] || most=${#got}
+  [ "$(printf '%s\n' "$got" | grep -c '^=== ')" -ge 2 ] || broken+=" $size: too few"
+  [ "$(printf '%s\n' "$got" | grep -c -e '^=== ' -e '^- ~/books/')" -eq 12 ] || broken+=" $size: not twelve"
+  for i in {15..1}; do
+    case "$got" in
+      *"many-$i.md ==="*) case "$got" in *"$(cat "$HOME/books/garden/many-$i.md")"*) ;; *) broken+=" $size: $i cut" ;; esac ;;
+    esac
+  done
+done
+_assert_eq "around the limit: whole texts, twelve named" '' "$broken"
+_assert_eq "around the limit: at most 9,500 characters" yes "$([ "$most" -le 9500 ] && [ "$most" -gt 8000 ] && echo yes || echo "$most")"
+
+# --- Files that are being written, or are no text ---
+
+next
+book garden/odd.md 600 odd
+opens garden/odd.md >/dev/null
+printf '# Made-up playbook\n\n<!-- agent-rule-id: odd -->\n- One.\n- cut sho' >"$HOME/books/garden/odd.md"
+_assert_not_contains "a file cut short: no text" 'cut sho' "$(compacts)"
+printf '# Made-up playbook\n\n<!-- agent-rule-id: odd -->\none\n\0two\n' >"$HOME/books/garden/odd.md"
+_assert_not_contains "a file with a NUL byte: no text" 'one' "$(compacts | grep -v -e '^You had' -e '^- ')"
+: >"$HOME/books/garden/odd.md"
+_assert_eq "an empty file: nothing" '{}' "$(start compact)"
+printf '# Made-up playbook\r\n\r\n<!-- agent-rule-id: odd -->\r\n- One.\r\n' >"$HOME/books/garden/odd.md"
+next
+opens garden/odd.md >/dev/null
+_assert_contains "a file with CRLF line breaks: whole" '- One.' "$(compacts)"
+{
+  printf 'A line.\n%.0s' {1..25}
+  printf '<!-- agent-rule-id: odd -->\n- One.\n'
+} >"$HOME/books/garden/odd.md"
+_assert_eq "an id far down in the file: nothing" '{}' "$(start compact)"
+{
+  printf 'A line.\n%.0s' {1..19}
+  printf '<!-- agent-rule-id: odd -->\n- One.\n'
+} >"$HOME/books/garden/odd.md"
+_assert_contains "an id in line 20: found" '- One.' "$(compacts)"
+rm "$HOME/books/garden/odd.md"
+mkdir "$HOME/books/garden/shed"
+book garden/shed/tools.md 600 odd
+_assert_eq "a file two folders down: nothing" '{}' "$(start compact)"
+rm -r "$HOME/books/garden/shed"
+if [ "$(id -u)" != 0 ]; then
+  book garden/odd.md 600 odd
+  chmod 000 "$HOME/books/garden/odd.md"
+  _assert_eq "an unreadable file: nothing" '{}' "$(start compact)"
+  chmod 600 "$HOME/books/garden/odd.md"
+fi
+
+# --- Subagents ---
+
+next
+opens garden/roses.md >/dev/null
+opens lamps.md child-1 >/dev/null
+_assert_not_contains "a subagent's playbook is not its parent's" 'lamps' "$(compacts)"
+got=$(compacts child-1)
+_assert_contains "a subagent gets its own" 'agent-rule-id: lamps' "$got"
+_assert_not_contains "a subagent does not get its parent's" 'roses' "$got"
+# The text can name the field, and a host can put it elsewhere.
+next
+shows "$(cat "$HOME/books/lamps.md")"$'\n''{"agent_id":"child-3"}' >/dev/null
+_assert_contains "a text about agent_id: the main agent's" 'lamps' "$(compacts)"
+_assert_eq "a text about agent_id: not a subagent's" '{}' "$(start compact child-3)"
+next
+hook agent-hook-post-bash claude "$(jq -cn --arg s "s-$sid" --arg o "$(cat "$HOME/books/lamps.md")" '{session_id: $s,
+  hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: {command: "cat it"}, tool_response: {stdout: $o}, agent_id: "child-4"}')" >/dev/null
+_assert_eq "agent_id after the output: not the main agent's" '{}' "$(start compact)"
+_assert_contains "agent_id after the output: the subagent's" 'lamps' "$(compacts child-4)"
+_assert_eq "another subagent gets nothing" '{}' "$(start compact child-2)"
+_assert_eq "an agent id that is no name: nothing noted" '{}' "$(opens lamps.md '../x')"
+_assert_eq "an agent id that is no name: nothing given" '{}' "$(start compact '../x')"
+
+# --- Settings ---
+
+next
+opens garden/roses.md >/dev/null
+opens lamps.md >/dev/null
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\r\nAGENTGUARD_PLAYBOOK_SKIP=other garden-roses\n' >"$conf"
+got=$(compacts)
+_assert_not_contains "skipped: not given back" 'roses' "$got"
+_assert_contains "skipped: the others are" 'agent-rule-id: lamps' "$got"
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_SKIP=garden-herbs\n' >"$conf"
+opens garden/herbs.md >/dev/null
+_assert_not_contains "skipped by one of its two ids" 'herbs' "$(compacts)"
+for bad in '' 'AGENTGUARD_PLAYBOOK_DIR=' 'AGENTGUARD_PLAYBOOK_DIR=books' 'AGENTGUARD_PLAYBOOK_DIR=~/none' \
+  $'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=0' $'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=x'; do
+  printf '%s\n' "$bad" >"$conf"
+  _assert_eq "setting '${bad//$'\n'/ }': nothing" '{}' "$(start compact)"
+done
+rm "$conf"
+_assert_eq "setting removed: nothing at once" '{}' "$(start compact)"
+mkdir -p "$TEST_TMPDIR/xdg/agentguard"
+cp "$TEST_TMPDIR/on" "$TEST_TMPDIR/xdg/agentguard/playbooks.conf"
+_assert_contains "setting under XDG_CONFIG_HOME" 'agent-rule-id: lamps' \
+  "$(export XDG_CONFIG_HOME="$TEST_TMPDIR/xdg" && compacts)"
+_assert_eq "a relative XDG_CONFIG_HOME does not count" '{}' "$(cd "$TEST_TMPDIR" && XDG_CONFIG_HOME=xdg start compact)"
+
+# --- Every second compaction ---
+
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=2\n' >"$conf"
+patterns=''
+for i in {1..12}; do
+  next
+  _assert_eq "every second: nothing opened, so not counted" '{}' "$(start compact)"
+  opens lamps.md >/dev/null
+  pattern=''
+  for _ in 1 2 3 4; do
+    case "$(compacts)" in *'agent-rule-id: lamps'*) pattern+='1' ;; '{}') pattern+='0' ;; *) pattern+='?' ;; esac
+  done
+  patterns+="$pattern"$'\n'
+done
+_assert_eq "every second: they take turns, and sessions differ in the first" $'0101\n1010' \
+  "$(printf '%s' "$patterns" | sort -u)"
+# turns [N]: which of N compactions of this session get the text.
+turns() {
+  local n pattern=''
+  for ((n = 0; n < ${1:-4}; n++)); do
+    case "$(compacts)" in *'agent-rule-id: lamps'*) pattern+='1' ;; '{}') pattern+='0' ;; *) pattern+='?' ;; esac
+  done
+  echo "$pattern"
+}
+last=$(printf '%s' "$patterns" | tail -1)
+rm -r "$(state)"
+shows $'<!-- agent-rule-id: not-there -->\n- Text.' >/dev/null
+start compact >/dev/null
+opens lamps.md >/dev/null
+_assert_eq "every second: a compaction with nothing to give does not count" "$last" "$(turns)"
+echo x >"$(state)/main~count"
+_assert_eq "every second: a damaged count starts again" "$last" "$(turns)"
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=3\n' >"$conf"
+rm "$(state)/main~count"
+_assert_eq "every third: one of three" 2 "$(turns 6 | grep -o -E '100100|010010|001001' | tr -cd 1 | wc -c | tr -d ' ')"
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=10\n' >"$conf"
+rm "$(state)/main~count"
+_assert_eq "every tenth: one of ten" 1 "$(turns 10 | tr -cd 1 | wc -c | tr -d ' ')"
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=2\n' >"$conf"
+if [ "$(id -u)" != 0 ]; then
+  got=''
+  # Four sessions, because half of them would begin with a silent one anyway.
+  for _ in 1 2 3 4; do
+    next
+    opens lamps.md >/dev/null
+    chmod 500 "$(state)"
+    got+="$(start compact)$(start compact) "
+    chmod 700 "$(state)"
+  done
+  _assert_eq "every second: no place for the count, so nothing" '{}{} {}{} {}{} {}{} ' "$got"
+fi
+
+# --- The audit record ---
+
+telemetry=1
+rm -rf "$records"
+next
+opens garden/roses.md >/dev/null
+opens garden/trees.md >/dev/null
+first=$(compacts) second=$(compacts)
+_assert_eq "record: one compaction gets the text" yes \
+  "$(case "$first$second" in '{}'*roses* | *roses*'{}') echo yes ;; *) echo no ;; esac)"
+_assert_eq "record: both compactions, with what was or would have been given" \
+  $'{"playbook-path.garden-trees":1,"playbook.garden-roses":2,"playbooks.context.main":1,"playbooks.given":1}\n{"playbook-path.garden-trees":1,"playbook.garden-roses":2,"playbooks.context.main":1,"playbooks.silent":1}' \
+  "$(counters)"
+_assert_eq "record: the event is a session start" SessionStart \
+  "$(find "$records" -name '*-playbooks.json' -exec jq -r '.event' {} + | sort -u)"
+cp "$TEST_TMPDIR/on" "$conf"
+rm -rf "$records"
+opens lamps.md child-1 >/dev/null
+compacts child-1 >/dev/null
+_assert_eq "record: a subagent is named" '{"playbook.lamps":1,"playbooks.context.agent-child-1":1,"playbooks.given":1}' "$(counters)"
+rm -rf "$records"
+start compact child-2 >/dev/null
+_assert_eq "record: nothing opened" '{"playbooks.none":1}' "$(counters)"
+rm -rf "$records"
+printf 'AGENTGUARD_PLAYBOOK_DIR=~/none\n' >"$conf"
+start compact >/dev/null
+_assert_eq "record: a failure is no empty list" '{"playbooks.failed":1}' "$(counters)"
+rm -rf "$records"
+start startup >/dev/null
+_assert_eq "record: no counter at another start" null "$(counters)"
+telemetry=0
+cp "$TEST_TMPDIR/on" "$conf"
+
+# --- Commands that end at the same time ---
+
+next
+_assert_eq "the state is private" 700 "$(
+  umask 022
+  opens lamps.md >/dev/null
+  stat -c %a "$(state)" 2>/dev/null || stat -f %Lp "$(state)"
+)"
+next
+for i in {1..15}; do opens "garden/many-$i.md" >/dev/null & done
+wait
+_assert_eq "15 commands at once: every id, whole" 15 "$(grep -c -x 'many-[0-9]*' "$(state)/main")"
+
+# --- The hook's own shell, in which the ids are noted ---
+
+next
+mkdir "$TEST_TMPDIR/trap"
+: >"$TEST_TMPDIR/trap/"$'!-- agent-rule-id: trap -->\n- Text.\n'
+_assert_eq "options, IFS, and file name patterns stay out of it" $'same options, same IFS\n[lamps ]' "$(
+  cd "$TEST_TMPDIR/trap" || exit 1
+  . "$fixture/lib/agentguard/hook-playbooks.sh"
+  set -u
+  options="$-$(shopt)" fields="$IFS"
+  _HOOK_PLAYBOOKS_IDS=''
+  _hook_playbooks_ids $'<!-- agent-rule-id: lamps -->\n- Text.\n<!-- agent-rule-id: t* -->\n- Text.'
+  [ "$options" != "$-$(shopt)" ] || printf 'same options, '
+  [ "$fields" != "$IFS" ] || printf 'same IFS\n'
+  printf '[%s]' "${_HOOK_PLAYBOOKS_IDS//$'\n'/ }"
+)"
+_assert_contains "a later message of the hook still comes" 'may contain credentials' \
+  "$(shows "$(cat "$HOME/books/lamps.md")"$'\n'"AKIA$(printf 'A%.0s' {1..16})")"
+opens lamps.md team-1@garden >/dev/null
+telemetry=1
+rm -rf "$records"
+start compact team-1@garden >/dev/null
+_assert_contains "an @ in the agent id: counted under another sign" '"playbooks.context.agent-team-1_garden":1' "$(counters)"
+telemetry=0
+
+# --- Whatever fails is silent ---
+
+next
+opens lamps.md >/dev/null
+module="$fixture/lib/agentguard/hook-playbooks.sh"
+[ -L "$module" ] || [ -f "$module" ] || _fail "fixture: has the module" "missing: $module"
+original=$(cat "$module")
+# fault NAME CONTENT: the module of the fixture, damaged.
+fault() {
+  rm -f "$module"
+  [ -z "$2" ] || printf '%s\n' "$2" >"$module"
+  _assert_eq "$1: nothing after a compaction" '{}' "$(start compact)"
+  _assert_eq "$1: a command goes on" '{}' "$(opens lamps.md)"
+}
+fault "module missing" ''
+fault "module cut short" "$(printf '%s\n' "$original" | head -60)"
+fault "module with a syntax error" "$(printf '%s\n' "$original" | sed '60s/^/if then;/')"
+fault "module that stops" "$original"$'\n'"_hook_playbooks_find() { exit 7; }"
+fault "module with an unset variable" "$original"$'\n'"_hook_playbooks_find() { : \"\$_no_such_variable\"; }; _hook_playbooks_note() { : \"\$_no_such_variable\"; }"
+printf '%s\n' "$original" >"$module"
+# The hooks of an update that came before its library.
+older="$fixture/lib/agentguard/hook-helpers.sh"
+helpers=$(cat "$older")
+rm "$older"
+printf '%s\n' "$helpers" | sed 's/^_hook_playbooks_on()/_other_name()/' >"$older"
+_assert_eq "older library: nothing after a compaction" '{}' "$(start compact)"
+_assert_eq "older library: a command goes on" '{}' "$(opens lamps.md)"
+printf '%s\n' "$helpers" >"$older"
+_assert_contains "module repaired: works again" 'agent-rule-id: lamps' "$(compacts)"
+
+next
+mkdir -p "${XDG_RUNTIME_DIR}/agentguard/hook-state/s-$sid"
+: >"$(state)"
+_assert_eq "no folder for the state: a command goes on" '{}' "$(opens lamps.md)"
+_assert_eq "no folder for the state: nothing given" '{}' "$(start compact)"
+
+# --- Bash 3.2, which macOS has ---
+
+bash3="${AGENTGUARD_TEST_BASH3:-}"
+[ -n "$bash3" ] || case "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" in 3) bash3=/bin/bash ;; esac
+if [ -n "$bash3" ]; then
+  next
+  payload=$(jq -cn --arg s "s-$sid" --arg o "$(cat "$HOME/books/lamps.md")" '{session_id: $s, hook_event_name: "PostToolUse",
+    tool_name: "Bash", tool_input: {command: "cat it"}, tool_response: {stdout: $o}}')
+  export AGENTGUARD_NAME=claude AGENTGUARD_HIVE_MEMORY_HOOKS=0
+  _assert_eq "Bash 3.2: a command's answer is empty" '{}' \
+    "$(printf '%s' "$payload" | "$bash3" "$fixture/bin/agent-hook-post-bash" 2>&1)"
+  _assert_contains "Bash 3.2: the text after a compaction" 'agent-rule-id: lamps' \
+    "$(printf '{"session_id":"s-%s","hook_event_name":"SessionStart","source":"compact"}' "$sid" |
+      "$bash3" "$fixture/bin/agent-hook-playbooks" 2>&1 | jq -r '.hookSpecificOutput.additionalContext')"
+fi
+
+_test_summary

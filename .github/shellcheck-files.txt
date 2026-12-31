@@ -4,6 +4,7 @@ program	bin/agent-hook-context
 program	bin/agent-hook-notification
 program	bin/agent-hook-permission-request
 program	bin/agent-hook-permission-request-claude
+program	bin/agent-hook-playbooks
 program	bin/agent-hook-post-bash
 program	bin/agent-hook-post-edit
 program	bin/agent-hook-post-mcp
@@ -42,6 +43,7 @@ program	lib/agentguard/hook-edit-lint.sh
 program	lib/agentguard/hook-helpers.sh
 program	lib/agentguard/hook-grep-mask.sh
 program	lib/agentguard/hook-hive-memory.sh
+program	lib/agentguard/hook-playbooks.sh
 program	lib/agentguard/hook-record.sh
 program	lib/agentguard/hook-shell-edit.sh
 program	lib/agentguard/hook-timeout.sh
@@ -107,6 +109,7 @@ program	test/suites/agent-hook-perf-regression-test
 program	test/suites/agent-hook-process-key-test
 program	test/suites/agent-hook-performance-test
 program	test/suites/agent-hook-permission-request-test
+program	test/suites/agent-hook-playbooks-test
 program	test/suites/agent-hook-session-test
 program	test/suites/agent-hook-search-test
 program	test/suites/agent-hook-refusal-text-test

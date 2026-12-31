@@ -482,7 +482,7 @@ if command -v jq >/dev/null 2>&1; then
   _start_others=(
     agent-hook-post-bash agent-hook-post-edit agent-hook-post-mcp agent-hook-telemetry
     agent-hook-prompt-submit agent-hook-stop agent-hook-session-start agent-hook-session-end
-    agent-hook-compact agent-hook-notification
+    agent-hook-compact agent-hook-notification agent-hook-playbooks
   )
   _install_hook_fixture "$_start_root" "${_start_others[@]}"
   _start_late() {

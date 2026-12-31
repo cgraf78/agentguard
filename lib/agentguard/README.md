@@ -98,6 +98,12 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   status of a watcher or a merge) is loaded lazily through
   `_hook_load_hidden_status`. Extensions add their own tools and wrappers to it;
   see `docs/watch-protocol.md`.
+- `hook-playbooks.sh` (notes which playbooks an agent opened, and gives them back
+  after a compaction) is internal and loaded through `_hook_load_playbooks`, only
+  when a command's output shows a playbook or a compaction has ended, and only
+  where the user turned it on (`_hook_playbooks_on`). A failure in it is
+  silent. It works for Claude Code alone; before another host
+  gets it, show that this host passes a second start answer on in full.
 - `watch.sh` (the watch-obligation engine) and `watch-github.sh` (its
   pull-request vocabulary) are loaded lazily through `_hook_load_watch` and
   `_hook_load_watch_github`. Extensions use their documented helpers to record,

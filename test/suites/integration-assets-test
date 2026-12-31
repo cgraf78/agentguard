@@ -43,7 +43,11 @@ expected = {
             ("^mcp__", "agent-hook-pre-mcp", 10),
         ],
         "SessionEnd": [(None, "agent-hook-session-end", 30)],
-        "SessionStart": [(None, "agent-hook-session-start", 10)],
+        "SessionStart": [
+            (None, "agent-hook-session-start", 10),
+            # Apart from the hook above, because Claude cuts a long answer.
+            ("compact", "agent-hook-playbooks", 10),
+        ],
         "PreCompact": [(None, "agent-hook-compact", 10)],
         # Opt-in bypass-mode prompt answers. A bare `Bash` matcher also runs
         # on Monitor commands, but Claude ignores its allow there, so Monitor
@@ -163,7 +167,7 @@ for runtime, events in expected.items():
     for event, groups in events.items():
         if runtime == "codex":
             matcher = None
-        elif event in tool_events or any(group[0] is not None for group in groups):
+        elif event in tool_events or (groups and groups[0][0] is not None):
             matcher = ""
         else:
             matcher = None

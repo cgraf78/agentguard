@@ -7,6 +7,11 @@ other user settings. Its `agent-hook-permission-request` group answers
 bypass-mode Bash and Monitor prompts only when the user opts in with
 `AGENTGUARD_PERMISSION_REQUEST_ALLOW`; otherwise it does nothing.
 
+`agent-hook-playbooks` runs only after a compaction, and does nothing without its
+settings file (see its manual page). It is apart from `agent-hook-session-start`
+because Claude Code cuts an answer over 10,000 characters, but shows several
+answers in full.
+
 Consume it with `../_shared/reconcile-hooks.jq` as one provider-owned generation,
 then put personal or machine policy in a separate later layer. Reconciliation
 lets AgentGuard change a command or retire an event without accumulating stale

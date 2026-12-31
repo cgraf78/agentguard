@@ -4108,6 +4108,47 @@ _hook_load_hidden_status() {
   declare -F _hook_status_advice >/dev/null
 }
 
+# Playbooks that an agent opened, given back after a compaction
+# (hook-playbooks.sh). Only Claude Code: no other host is known to show a second
+# answer to a session start in full.
+#
+# Whether the user has named a folder with playbooks and this hook runs for an
+# agent that gets them back. Read each time, so that adding or removing the file
+# takes effect in running sessions. Without it this costs one file test.
+_hook_playbooks_on() {
+  local agent
+  case "${XDG_CONFIG_HOME:-}" in
+    /*) _HOOK_PLAYBOOKS_CONF="${XDG_CONFIG_HOME%/}/agentguard/playbooks.conf" ;;
+    *) _HOOK_PLAYBOOKS_CONF="${HOME:-}/.config/agentguard/playbooks.conf" ;;
+  esac
+  [ -f "$_HOOK_PLAYBOOKS_CONF" ] || return 1
+  # A memory job inherits the key of the session that started it.
+  ! _hook_hm_backend || return 1
+  _hook_agent_name agent
+  [ "$agent" = claude ]
+}
+
+# Set _HOOK_PLAYBOOKS_TEXT to the part of the command output in the variable named
+# by $1 that can show playbooks, or fail when there is none in it. Byte matching,
+# only the first 64 KB, and a name instead of the text, because this sees the
+# output of every command.
+_hook_playbooks_shown() {
+  local LC_ALL=C
+  _HOOK_PLAYBOOKS_TEXT="${!1:0:65536}"
+  case "$_HOOK_PLAYBOOKS_TEXT" in *'<!-- agent-rule-id: '*) return 0 ;; *) return 1 ;; esac
+}
+
+# A module that is missing or damaged only means that nothing is given back.
+_hook_load_playbooks() {
+  _HOOK_PLAYBOOKS_READY=''
+  # In POSIX mode a missing file would end the shell.
+  [ -r "$_AGENTGUARD_LIB_DIR/hook-playbooks.sh" ] || return 1
+  # shellcheck source=hook-playbooks.sh
+  # shellcheck disable=SC1091 # sibling module resolved from this file's dir.
+  source "$_AGENTGUARD_LIB_DIR/hook-playbooks.sh"
+  [ -n "$_HOOK_PLAYBOOKS_READY" ]
+}
+
 # Pull-request checks prefilters, shared by post-bash and the watch pass in
 # watch-github.sh (_hook_gh_watch_pass). They live here, outside the lazily
 # loaded library, so a command that matches none of them never loads it:
@@ -4744,6 +4785,7 @@ _hook_event_name() {
       _event_name="SessionStart"
       ! _hook_starts_subagent || _event_name="SubagentStart"
       ;;
+    agent-hook-playbooks*) _event_name="SessionStart" ;;
     agent-hook-prompt-submit*) _event_name="UserPromptSubmit" ;;
     agent-hook-pre-*) _event_name="PreToolUse" ;;
     agent-hook-post-*)
