@@ -1,0 +1,95 @@
+.TH AGENT-HOOK-PLAYBOOKS 1 "2026-12-31" "agentguard" "User Commands"
+.SH NAME
+agent-hook-playbooks \- give an agent back the playbooks that a compaction removed
+.SH SYNOPSIS
+.B agent-hook-playbooks
+.SH DESCRIPTION
+A playbook is a Markdown file with instructions for one kind of work, which an
+agent opens when it needs them. A compaction removes its text from the context,
+and agents rarely open it again.
+.PP
+.B agent-hook-playbooks
+handles the
+.B SessionStart
+event that Claude Code sends after a compaction
+.RB ( source
+.BR compact ),
+for the main agent and for subagents. It adds the current text of the playbooks
+that this agent had opened, the last opened first. Only whole files are added,
+up to 9,500 characters in all; the others, at most twelve in total, are named by
+their path. It is a hook of its own because Claude Code cuts a longer answer to
+a short preview, and the memories of
+.BR agent-hook-session-start (1)
+need that room themselves.
+.PP
+A playbook counts as opened when a command printed it:
+.BR agent-hook-post-bash (1)
+looks in the first 64 KB of each output for lines of the form
+.PP
+.RS
+<!-- agent-rule-id: ID -->
+.RE
+.PP
+and notes the ids for the session. Such lines count only with more text after
+them, because a search can print them, too. The line has to be within the first 20
+lines of the file, and the file has to end with a line break. An output so
+long that Claude Code shows the agent only its beginning does not count, and
+files opened with another tool are not seen.
+.PP
+Nothing is noted or added without the settings file below, for any other agent,
+or in a Hive Memory backend job. Whatever fails is silent: the answer is then
+empty JSON.
+.SH FILES
+.TP
+.I ~/.config/agentguard/playbooks.conf
+(or under an absolute
+.BR XDG_CONFIG_HOME )
+Turns the feature on. It is read each time, so creating or removing it takes
+effect in running sessions. It holds
+.I NAME=value
+lines, where a leading
+.B ~/
+means the home directory and nothing else is expanded:
+.RS
+.TP
+.B AGENTGUARD_PLAYBOOK_DIR
+The folder with the playbooks: its
+.B *.md
+files and those of its direct subfolders. Required.
+.TP
+.B AGENTGUARD_PLAYBOOK_SKIP
+Ids of playbooks that are never given back, separated by spaces.
+.TP
+.B AGENTGUARD_PLAYBOOK_EVERY
+A number from 1 to 99, by default 1. With 2, only every second compaction of an
+agent gets the text, so that work with and without it can be compared. Which one
+is first depends on the session.
+.RE
+.SH TELEMETRY
+The audit record of this hook has one of these counters:
+.B playbooks.given
+(this compaction got the text),
+.B playbooks.silent
+(it was only recorded),
+.B playbooks.none
+(the agent had opened nothing that exists), or
+.B playbooks.failed
+(an error, or settings that name no folder). With the first two,
+.B playbooks.context.main
+or
+.BI playbooks.context.agent- AGENT_ID
+says for whom, and
+.BI playbook. ID
+(a whole text) or
+.BI playbook-path. ID
+(a path) names each playbook that was given or would have been, with its place in
+the order as the number.
+.SH EXIT STATUS
+.TP
+.B 0
+Always; nothing is ever blocked.
+.SH SEE ALSO
+.BR agent-hook-compact (1),
+.BR agent-hook-post-bash (1),
+.BR agent-hook-session-start (1),
+.BR agentguard-telemetry (1)

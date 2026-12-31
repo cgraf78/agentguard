@@ -963,6 +963,12 @@ To add a new managed agent runtime:
   session's edit-churn counts, which no longer describe what the model sees.
   A subagent's compaction keeps its parent's counts.
 
+- `agent-hook-playbooks` gives a Claude Code agent back the playbooks that a
+  compaction removed from its context: the current text of the instruction files
+  that its commands had printed before. It does nothing until
+  `~/.config/agentguard/playbooks.conf` names their folder; see
+  `agent-hook-playbooks(1)`.
+
 - `agent-hook-permission-request` (PermissionRequest) does nothing, not even
   an audit record, unless `AGENTGUARD_PERMISSION_REQUEST_ALLOW=1` is set in
   the hook/launcher environment. Then, in a Claude Code `bypassPermissions`

@@ -289,7 +289,7 @@ _hook_telemetry_exit() {
     case "${hook#agent-hook-}" in
       pre-*) event=PreToolUse ;;
       post-*) event=PostToolUse ;;
-      session-start*) event=SessionStart ;;
+      session-start* | playbooks*) event=SessionStart ;;
       session-end*) event=SessionEnd ;;
       prompt-submit*) event=UserPromptSubmit ;;
       compact*) event=PreCompact ;;

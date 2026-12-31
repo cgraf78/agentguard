@@ -136,6 +136,17 @@ if [ -n "$_stdout" ]; then
   fi
 fi
 
+# Note which playbooks the output showed, for agent-hook-playbooks. Without a
+# word, and an unset variable must not end this hook: whatever goes wrong there, it
+# goes on as before. A subshell would cost a millisecond. An older half of an
+# update has no such function.
+if [ -n "$_stdout" ] && declare -F _hook_playbooks_on >/dev/null && _hook_playbooks_on &&
+  _hook_playbooks_shown _stdout 2>/dev/null; then
+  set +u
+  { _hook_load_playbooks && _hook_playbooks_note; } >/dev/null 2>&1 || :
+  set -u
+fi
+
 # A push or pull-request creation starts fresh checks on the pushed head
 # commit, and the command returns long before they finish, so an agent that
 # stops here reports work as done while CI is still running or red. Network

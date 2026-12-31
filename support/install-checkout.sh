@@ -18,6 +18,7 @@ commands=(
   agent-hook-notification
   agent-hook-permission-request
   agent-hook-permission-request-claude
+  agent-hook-playbooks
   agent-hook-post-bash
   agent-hook-post-edit
   agent-hook-post-mcp
