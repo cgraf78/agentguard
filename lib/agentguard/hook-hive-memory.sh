@@ -141,6 +141,11 @@ _hook_hm_exchange() {
   # whole hook process getting killed later and its output discarded.
   _hook_timeout_prefix "${AGENTGUARD_HIVE_MEMORY_TIMEOUT:-2}"
 
+  local -x HIVE_MEMORY_REMINDER_LOST=''
+  case "$event" in
+    prompt-submit | stop) _hook_hm_reminder_begin ;;
+  esac
+
   # Only tracked calls have delivery arguments.
   [ "${#_HOOK_HM_DELIVERY_ARGS[@]}" -eq 0 ] || _HOOK_HM_EXCHANGE_OPEN=1
   _hook_hm_run "$err" "$project_infer" "$project" "${hm_args[@]}" \
@@ -180,6 +185,10 @@ _hook_hm_exchange() {
   # timeout guard killing it, for example), and the output is discarded here:
   # leave a reset pending so the next prompt re-sends.
   [ "$rc" -eq 0 ] || [ -z "$_HOOK_HM_TRACKED" ] || _hook_hm_mark_dirty
+  # Not for an extension's own question in between, which has no reminder.
+  case "$event" in
+    prompt-submit | stop) _hook_hm_reminder_received "$rc" ;;
+  esac
   [ "$rc" -eq 0 ] || _HOOK_HM_EXCHANGE_OPEN=''
   if [ "$rc" -ne 0 ] && [ -n "$_HOOK_HM_QUIET" ]; then
     # Hooks whose response cannot carry context (PreCompact) report on stderr
@@ -761,6 +770,101 @@ _hook_hm_context_reset() {
   _hook_hm_event context-reset
   _HOOK_HM_QUIET=''
   [ "$_HOOK_HM_LAST_RC" -eq 0 ] || _hook_hm_mark_dirty
+}
+
+# --- Reminders that `hm` gives once ---
+#
+# `hm` counts a reminder as given when it answers. Until this hook's answer is
+# out, a marker in the session's state says that the agent has not seen it, and
+# the next prompt or Stop tells `hm` so with HIVE_MEMORY_REMINDER_LOST=1. It is
+# not the dirty marker: that one is about memory, outlives many prompts, and
+# would send all of it again. It holds the id of the hook that left it, so that
+# of two hooks at once neither removes the other's. Not covered: SIGKILL while
+# `hm` works.
+_HOOK_HM_REMINDER_MARKER=hm-reminder-unseen
+# What the marker held when this hook reported the loss.
+_HOOK_HM_REMINDER_REPORTED=''
+
+# Before `hm` is asked: report an earlier loss, unless another agent asks under
+# this session's key, or the marker could not be removed afterwards, which would
+# bring the reminder at every Stop. The answer is open from here on, so a hook
+# that is stopped leaves the marker (_hook_exit).
+_hook_hm_reminder_begin() {
+  _HOOK_HM_REMINDER_REPORTED=''
+  if [ -e "$_HOOK_STATE_DIR/$_HOOK_HM_REMINDER_MARKER" ] && [ -w "$_HOOK_STATE_DIR" ] &&
+    _hook_hm_owns_session; then
+    IFS= read -r _HOOK_HM_REMINDER_REPORTED \
+      <"$_HOOK_STATE_DIR/$_HOOK_HM_REMINDER_MARKER" 2>/dev/null || true
+    HIVE_MEMORY_REMINDER_LOST=1
+  fi
+  _HOOK_HM_REMINDER_OPEN=1
+}
+
+_hook_hm_reminder_unseen() {
+  _hook_mkstate "$_HOOK_STATE_DIR" || return 0
+  printf '%s\n' "$$" >"$_HOOK_STATE_DIR/$_HOOK_HM_REMINDER_MARKER" 2>/dev/null || true
+}
+
+# Remove the marker if it holds $1, or nothing: on a full file system it can be
+# created, but the id not be written.
+_hook_hm_reminder_remove() {
+  local holds=''
+  [ -e "$_HOOK_STATE_DIR/$_HOOK_HM_REMINDER_MARKER" ] || return 0
+  IFS= read -r holds <"$_HOOK_STATE_DIR/$_HOOK_HM_REMINDER_MARKER" 2>/dev/null || true
+  [ -n "$holds" ] && [ "$holds" != "$1" ] ||
+    rm -f "$_HOOK_STATE_DIR/$_HOOK_HM_REMINDER_MARKER" 2>/dev/null || true
+}
+
+# After `hm` ended with status $1. A failed call may have counted a reminder
+# before it failed. An answer without one has nothing to lose. It settles the
+# reported loss too, unless the wish is still open: `hm` may not have been able to
+# record the loss, or has left the reminder to the next prompt.
+_hook_hm_reminder_received() {
+  case "$1:$_HOOK_HM_RESPONSE" in
+    0:*'"remind"'*) _hook_hm_reminder_unseen ;;
+    0:*'"memory_pending": true'* | 0:*'"memory_pending":true'*) _HOOK_HM_REMINDER_OPEN='' ;;
+    0:*)
+      _HOOK_HM_REMINDER_OPEN=''
+      [ -z "$HIVE_MEMORY_REMINDER_LOST" ] || _hook_hm_reminder_remove "$_HOOK_HM_REMINDER_REPORTED"
+      ;;
+    *)
+      _HOOK_HM_REMINDER_OPEN=''
+      _hook_hm_reminder_unseen
+      ;;
+  esac
+}
+
+# From _hook_finish, when the answer is out. The marker stays when the agent of
+# this session does not get it: another agent under the same key asked, or the
+# hook blocked the prompt. A blocked Stop shows the text on stderr.
+_hook_hm_reminder_seen() {
+  _HOOK_HM_REMINDER_OPEN=''
+  _hook_hm_owns_session || return 0
+  case "${_HOOK_BLOCKED:+blocked}:${_HOOK_SELF##*/}" in
+    :* | blocked:agent-hook-stop*) _hook_hm_reminder_remove "$$" ;;
+  esac
+}
+
+# Store in the variable named by $1 whether the agent sees what this Stop hook
+# returns: 1 when the host shows it and goes on working, 0 when the text is
+# dropped or waits for the next prompt, which has a reminder of its own. Checked
+# on 2026-12-31: Claude Code shows it, Muse does not. Codex and Grok get `{}` from
+# _hook_finish, and the Pi and OpenCode adapters keep it for the next prompt.
+#
+# Left as it is when this Stop says nothing about the session's own agent: it is
+# another agent's, or Grok's last prompt still waits for a tool call to take its
+# text along, which the next prompt gives up on (_hook_drop_pending_context).
+_hook_hm_stop_reach() {
+  local _reach_agent _reach_waiting=''
+  _hook_hm_owns_session || return 0
+  if _hook_pending_context _reach_waiting && [ -e "$_reach_waiting.prompt" ]; then
+    return 0
+  fi
+  _hook_agent_name _reach_agent
+  case "$_reach_agent" in
+    claude) printf -v "$1" 1 ;;
+    *) printf -v "$1" 0 ;;
+  esac
 }
 
 # Last line: the whole file was read (see _hook_load_module).
