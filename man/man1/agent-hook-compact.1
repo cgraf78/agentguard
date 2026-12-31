@@ -22,7 +22,7 @@ after compaction the model no longer sees the edits they counted. This
 hook leaves the churn bypass marker in place, but Claude Code follows
 compaction with a session start, which removes it (see
 .BR agent-hook-session-start (1)).
-A Hive Memory backend job
+A helper call, such as a Hive Memory backend job
 .RB ( HIVE_MEMORY_HOOK_ACTIVE=1 )
 inherits the live parent's session key, so its compaction leaves the
 counts alone. So does the compaction of a subagent that shares its

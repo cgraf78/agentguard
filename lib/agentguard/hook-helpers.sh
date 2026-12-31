@@ -2142,8 +2142,9 @@ _hook_muse_child_reap_turn() {
 }
 
 # Hive Memory marks every backend CLI, regardless of vendor or operation, to
-# prevent recursive memory hooks. Those jobs can inherit the user's pane and
-# session identity, but must neither ring nor change that session's attention.
+# prevent recursive memory hooks, and claude-session-name marks the agent it
+# asks. Those jobs can inherit the user's pane and session identity, but must
+# neither ring nor change that session's attention.
 # Do not skip safety hooks, telemetry, or extensions: this is display admission.
 _hook_hm_backend() {
   [ "${HIVE_MEMORY_HOOK_ACTIVE:-0}" = 1 ]

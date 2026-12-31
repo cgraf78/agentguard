@@ -23,7 +23,7 @@ session start
 .RB ( agent-hook-session-start (1)),
 and context compaction on runtimes that wire
 .BR agent-hook-compact (1),
-clears the session's counts, except in Hive Memory backend jobs
+clears the session's counts, except in helper calls such as Hive Memory backend jobs
 .RB ( HIVE_MEMORY_HOOK_ACTIVE=1 ),
 which share their parent's session. A counter file from the older
 lifetime-count format reads as no recent edits and is rewritten on the

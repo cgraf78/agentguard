@@ -176,8 +176,8 @@ if you use it.
   default, and values above `999999` are capped there. Every session start,
   and context compaction where the runtime wires `agent-hook-compact`
   (PreCompact: Claude Code, Codex, Muse, and Pi), clears the session's counts,
-  except in Hive Memory backend jobs and at a subagent's compaction, which
-  share their parent's session.
+  except in helper calls such as Hive Memory backend jobs and at a subagent's
+  compaction, which share their parent's session.
   Older counter files from the lifetime-count format read as no recent edits
   and are rewritten on the next edit. Run
   `agentguard-churn-bypass on` for a deliberate mid-session edit
@@ -437,12 +437,15 @@ pane terminal's foreground agent owns the mark, so launched agents cannot
 clear it independently (both commands come from
 [tmux-tools](https://github.com/cgraf78/tmux-tools)).
 
-Hive Memory's backend CLI jobs set `HIVE_MEMORY_HOOK_ACTIVE=1`. For every
-agent type, these jobs neither ring nor change terminal attention, even when
-they inherit the user's pane or session ID. They also leave the parent
-session's startup state intact. Safety guards, telemetry, and extensions
-still run; ordinary interactive agents and their child notifications retain
-their usual behavior when the marker is unset or differs from `1`.
+Hive Memory's backend CLI jobs set `HIVE_MEMORY_HOOK_ACTIVE=1`, and so does
+`claude-session-name` for the agent it asks. For every agent type, these helper
+calls get no memories and no memory reminders, and they neither ring nor change
+terminal attention, even when they inherit the user's pane or session ID. They
+also leave the parent session's startup state intact. Safety guards, telemetry,
+and extensions still run where the call loads hooks at all (the one that names a
+session normally does not); ordinary interactive agents and their child
+notifications retain their usual behavior when the marker is unset or differs
+from `1`.
 
 When the host supplies session and turn IDs, busy marks carry a length-prefixed
 session/turn token so a delayed Stop cannot clear newer work. The foreground-terminal
@@ -947,9 +950,9 @@ To add a new managed agent runtime:
 
 - `agent-hook-session-start` detects repo type in `sl`, `git`, then `jj` order,
   reports uncommitted changes, warns on high disk usage, and injects Hive Memory
-  startup context when `hm` is installed and configured. Outside Hive Memory
-  backend jobs, it also clears the session's edit-churn bypass marker and
-  churn counts.
+  startup context when `hm` is installed and configured. Outside helper calls
+  such as Hive Memory backend jobs, it also clears the session's edit-churn
+  bypass marker and churn counts.
 
 - `agent-hook-context` gives Grok the context of the two hooks above and
   `agent-hook-prompt-submit` after the next tool call, because Grok reads none
@@ -1138,7 +1141,11 @@ exit it cannot confirm. Older Bash (macOS `/bin/bash` 3.2) measures the
 deadline in whole seconds and can end up to a second early.
 
 `claude-session-name` is a PATH-visible helper used by
-`agent-hook-session-end-claude`. It can also name older transcripts in batch:
+`agent-hook-session-end-claude`. The agent it asks for a name runs without its
+built-in tools, hooks, plugins, MCP servers, and Hive Memory. A session gets no
+name from the hook when nobody would look for it by name: a headless run
+(`claude -p`) without a terminal, or a session started in a temp folder. The
+command can also name older transcripts in batch, those included:
 
 ```text
 claude-session-name <transcript_path>

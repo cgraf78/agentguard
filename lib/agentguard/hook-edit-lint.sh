@@ -24,6 +24,8 @@
 #   normalization);
 # - a temp root that contains $HOME is ignored (TMPDIR=$HOME, or HOME=/tmp
 #   in a container), since home files such as agent configs are real work.
+# With a second argument, a checkout is scratch as well, but only under the
+# system's own temp directories: $TMPDIR can be a disk with somebody's projects.
 # Builtins only: this runs once per edited file.
 _hook_edit_is_scratch() {
   local root dir tmpdir="${TMPDIR:-}" home="${HOME:-}" private_tmpdir=''
@@ -48,6 +50,9 @@ _hook_edit_is_scratch() {
         "$root"/*) continue ;;
       esac
     fi
+    case "${2:+$root}" in
+      /tmp | /var/tmp | /private/tmp | /private/var/tmp) return 0 ;;
+    esac
     # $1 is under $root, so stripping components reaches $root exactly.
     dir="${1%/*}"
     while [ "$dir" != "$root" ]; do

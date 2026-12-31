@@ -2765,6 +2765,75 @@ _assert_file_exists "session-end: re-check case reaches the namer" \
 _assert_eq "session-end: title written during naming is not overwritten" \
   "user-rename" "$(_session_end_titles "$SESSION_END_RACE")"
 
+# Naming starts another agent, so sessions that nobody looks for by name go
+# without. Args: name, expected title, entrypoint, terminal as `ps` prints it,
+# folder where the session started, folder where it ended (the same if not given).
+# HOME is no real folder: a temp root that holds HOME would not count as one.
+_check_session_end_named() {
+  local transcript="$MOCK_END_DIR/throwaway.jsonl"
+  jq -nc --arg from "$5" --arg to "${6-$5}" '
+    {type: "mode"},
+    ({type: "user", message: {content: "Untitled."}} + if $from == "" then {} else {cwd: $from} end),
+    ({type: "user", message: {content: "Later."}} + if $from == "" then {} else {cwd: $to} end)
+  ' >"$transcript" || _fail "session-end: $1: cannot write the transcript"
+  jq -nc --arg t "$transcript" --arg c "${6-$5}" \
+    '{session_id: "sess-throwaway", transcript_path: $t, cwd: $c}' |
+    AGENTGUARD_SESSION_ID="$TEST_SID" \
+      CLAUDE_CODE_ENTRYPOINT="$3" \
+      TEST_TTY="$4" \
+      HOME=/nonexistent/home \
+      TMPDIR="$THROWAWAY_TMPDIR/" \
+      AGENTGUARD_NAME="claude" \
+      BASH_ENV="$SESSION_END_BASH_ENV" \
+      PATH="$MOCK_END_DIR/bin:$PATH" \
+      "$MOCK_END_DIR/bin/agent-hook-session-end" >/dev/null 2>&1
+  _assert_eq "session-end: $1" "$2" "$(_session_end_titles "$transcript")"
+}
+# A TMPDIR of the user's own that also holds a project, outside of /tmp.
+_scratch_tmpdir THROWAWAY_TMPDIR
+mkdir -p "$THROWAWAY_TMPDIR/project/.git" "$THROWAWAY_TMPDIR/loose"
+cat >"$MOCK_END_DIR/bin/ps" <<MOCK
+#!/usr/bin/env bash
+[ "\$1 \$2" != "-o tty=" ] || { [ "\$TEST_TTY" = fail ] && exit 1; printf '%s\n' "\$TEST_TTY "; exit 0; }
+exec $(printf '%q' "$(command -v ps)") "\$@"
+MOCK
+chmod +x "$MOCK_END_DIR/bin/ps"
+_check_session_end_named "an interactive session gets its name" structured-title cli pts/3 /srv/project
+_check_session_end_named "a headless run gets no name (Linux)" "" sdk-cli '?' /srv/project
+_check_session_end_named "a headless run gets no name (macOS)" "" sdk-cli '??' /srv/project
+_check_session_end_named "a headless run gets no name (BSD)" "" sdk-cli - /srv/project
+_check_session_end_named "an interactive session with an inherited mark gets its name" \
+  structured-title sdk-cli pts/3 /srv/project
+_check_session_end_named "a headless run gets its name when ps fails" structured-title sdk-cli fail /srv/project
+_check_session_end_named "another program that uses Claude gets its name" \
+  structured-title sdk-ts '?' /srv/project
+_check_session_end_named "without a mark the session gets its name" structured-title "" '?' /srv/project
+_check_session_end_named "without a folder the session gets its name" structured-title cli pts/3 ""
+_check_session_end_named "a session in /tmp gets no name" "" cli pts/3 /tmp
+_check_session_end_named "a session in TMPDIR gets no name" "" cli pts/3 "$THROWAWAY_TMPDIR"
+_check_session_end_named "a session below TMPDIR gets no name" "" cli pts/3 "$THROWAWAY_TMPDIR/loose"
+case "$THROWAWAY_TMPDIR" in
+  # This checkout is in a temp directory itself, where nothing gets a name.
+  /tmp/* | /var/tmp/* | /private/tmp/* | /private/var/tmp/*) ;;
+  *)
+    _check_session_end_named "a session in a project in TMPDIR gets its name" \
+      structured-title cli pts/3 "$THROWAWAY_TMPDIR/project"
+    _check_session_end_named "a session beside TMPDIR gets its name" \
+      structured-title cli pts/3 "${THROWAWAY_TMPDIR}-other/x"
+    ;;
+esac
+# Termux has no /tmp to write to.
+if THROWAWAY_CHECKOUT=$(mktemp -d /tmp/agentguard-throwaway.XXXXXX 2>/dev/null); then
+  CLEANUP_DIRS+=("$THROWAWAY_CHECKOUT")
+  mkdir -p "$THROWAWAY_CHECKOUT/.git" "$THROWAWAY_CHECKOUT/src"
+  _check_session_end_named "a session in a checkout in /tmp gets no name" \
+    "" cli pts/3 "$THROWAWAY_CHECKOUT/src"
+fi
+_check_session_end_named "a session that left the temp folder gets no name" "" cli pts/3 /tmp /srv/project
+_check_session_end_named "a session that went to a temp folder gets its name" \
+  structured-title cli pts/3 /srv/project /tmp
+rm -f "$MOCK_END_DIR/bin/ps"
+
 echo ""
 echo "=== claude-session-name ==="
 
@@ -2780,6 +2849,8 @@ JSONL
 cat >"$SESSION_NAME_DIR/claude" <<'MOCK'
 #!/usr/bin/env bash
 cat >/dev/null
+printf '<%s>' "safe=${CLAUDE_CODE_SAFE_MODE-unset}" \
+  "marker=${HIVE_MEMORY_HOOK_ACTIVE-unset}" "$@" >"${0%/*}/call"
 printf '%s\n' '"AgentGuard Session Naming"'
 MOCK
 chmod +x "$SESSION_NAME_DIR/claude"
@@ -2790,5 +2861,52 @@ result=$(
 )
 _assert_eq "claude-session-name: names transcript from user messages" \
   "agentguard-session-naming" "$result"
+# Without the marker, a message such as "remember X" brings the memory reminder
+# into this helper, and its answer to that becomes the name. Without safe mode it
+# starts every hook, plugin and MCP server of the user.
+_assert_eq "claude-session-name: asks without memory, customizations, tools and a saved session" \
+  "<safe=1><marker=1><-p><--tools><><--no-session-persistence>" \
+  "$(cat "$SESSION_NAME_DIR/call")"
+
+# The whole way: the hooks of the agent that is asked, with a wish to name.
+cat >"$SESSION_NAME_DIR/hm" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${0%/*}/hm-calls"
+printf '{\n  "actions": [{"kind": "remind", "body": "write a memory"}],\n  "warnings": []\n}\n'
+MOCK
+cat >"$SESSION_NAME_DIR/claude" <<MOCK
+#!/usr/bin/env bash
+prompt=\$(cat)
+hook() {
+  jq -nc --arg e "\$1" --arg p "\$prompt" \
+    '{hook_event_name: \$e, session_id: "namer", prompt: \$p, cwd: "/tmp"}' |
+    AGENTGUARD_NAME=claude "$BIN_DIR/\$2"
+}
+{ hook UserPromptSubmit agent-hook-prompt-submit; hook Stop agent-hook-stop; } >"\${0%/*}/hooks" 2>&1
+printf 'remember-the-staging-host\n'
+MOCK
+chmod +x "$SESSION_NAME_DIR/hm"
+printf '%s\n' '{"type":"user","message":{"content":"Please remember the staging host."}}' \
+  >"$SESSION_NAME_TRANSCRIPT"
+: >"$SESSION_NAME_DIR/config.toml"
+_name_wish() {
+  : >"$SESSION_NAME_DIR/hm-calls"
+  AGENTGUARD_HIVE_MEMORY_HOOKS=1 HIVE_MEMORY_CONFIG="$SESSION_NAME_DIR/config.toml" \
+    PATH="$SESSION_NAME_DIR:$PATH" "$@"
+}
+result=$(_name_wish "$BIN_DIR/claude-session-name" "$SESSION_NAME_TRANSCRIPT")
+_assert_eq "claude-session-name: names a session with a wish" "remember-the-staging-host" "$result"
+_assert_eq "claude-session-name: its agent's hooks never ask hm" "" "$(cat "$SESSION_NAME_DIR/hm-calls")"
+_assert_not_contains "claude-session-name: its agent gets no memory reminder" \
+  "write a memory" "$(cat "$SESSION_NAME_DIR/hooks")"
+# The same agent without the marker asks `hm` and gets its reminder, so the two
+# checks above can fail.
+printf 'Please remember the staging host.' | _name_wish "$SESSION_NAME_DIR/claude" >/dev/null
+_assert_contains "claude-session-name: any other agent's prompt hook asks hm" \
+  "hook prompt-submit" "$(cat "$SESSION_NAME_DIR/hm-calls")"
+_assert_contains "claude-session-name: any other agent's Stop hook asks hm" \
+  "hook stop" "$(cat "$SESSION_NAME_DIR/hm-calls")"
+_assert_contains "claude-session-name: any other agent gets the reminder" \
+  "write a memory" "$(cat "$SESSION_NAME_DIR/hooks")"
 
 _test_summary

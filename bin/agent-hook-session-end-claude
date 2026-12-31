@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # agent-hook-session-end-claude — Claude-specific SessionEnd extension.
 # Sourced by agent-hook-session-end via _hook_source_agent.
-# Auto-names untitled sessions using claude-session-name.
+# Auto-names untitled sessions using claude-session-name, except those that
+# nobody looks for by name (_agentguard_session_is_throwaway).
 
 # Whether transcript $1 is already titled: true when any of its lines is a
 # top-level custom-title record. Transcripts reach gigabytes, and parsing every
@@ -40,11 +41,36 @@ _agentguard_transcript_has_custom_title() {
   return 1
 }
 
+# Whether nobody will look for this session by its name, so that starting another
+# agent to name it is a waste: a headless run (`claude -p`) that a program
+# started, or a session that was started in a temp folder, also in a checkout
+# there. In doubt the session gets its name.
+#
+# The folder comes from the beginning of the transcript $1. The hook's own payload
+# names the folder where the session ended, which follows each `cd` of the agent.
+#
+# Claude marks a headless run as `sdk-cli` for its hooks. An interactive session
+# inherits that mark when a headless one started its terminal, but it has a
+# terminal, for which `ps` prints a name instead of `?` (Linux), `??` (macOS) or
+# `-` (BSD).
+_agentguard_session_is_throwaway() {
+  local folder
+  if [ "${CLAUDE_CODE_ENTRYPOINT:-}" = sdk-cli ]; then
+    case "$(ps -o tty= -p "$_HOOK_HOST_PID" 2>/dev/null | tr -d '[:space:]')" in
+      '?' | '??' | -) return 0 ;;
+    esac
+  fi
+  folder=$(head -c 1000000 -- "$1" 2>/dev/null |
+    jq -r -R 'fromjson? | objects | .cwd | strings' 2>/dev/null | head -n 1)
+  [ -n "$folder" ] && _hook_load_edit_lint && _hook_edit_is_scratch "$folder/" any
+}
+
 _agentguard_claude_session_end() {
   # The base hook exports these before sourcing agent extensions; keep local
   # fallbacks so this file also lint-checks and no-ops when run directly.
   local transcript_path="${tp:-}" session_id="${sid:-}"
   [ -f "$transcript_path" ] || return 0
+  ! _agentguard_session_is_throwaway "$transcript_path" || return 0
 
   # Already titled — skip
   _agentguard_transcript_has_custom_title "$transcript_path" && return 0
