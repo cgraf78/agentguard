@@ -50,6 +50,6 @@ _run_isolated '{"tool_input":{"command":"grep -r pattern src/"}}'
 _assert_eq "real grep -r still blocked" "2" "$HOOK_EXIT"
 
 _run_isolated '{"tool_input":{"command":"rm -rf /some/path"}}'
-_assert_contains "real rm -rf still warns" "WARNING" "$HOOK_STDERR"
+_assert_eq "real rm -rf of a path: silent" "" "$HOOK_STDERR"
 
 _test_summary

@@ -664,6 +664,15 @@ _hook_load_grep_mask() {
 _grep_mask_clears() { _hook_lazy_call _hook_load_grep_mask _grep_mask_clears "$@"; }
 _grep_stop_is_wrong() { _hook_lazy_call _hook_load_grep_mask _grep_stop_is_wrong "$@"; }
 
+# The check of recursive `rm` commands (guard-recursive-rm.sh), sourced and called
+# the same way.
+_HOOK_RECURSIVE_RM_LOADED=''
+# shellcheck disable=SC2329 # Called by name through _hook_lazy_call.
+_hook_load_recursive_rm() {
+  _hook_load_module _HOOK_RECURSIVE_RM_LOADED guard-recursive-rm.sh _RECURSIVE_RM_MODULE_READY
+}
+_recursive_rm_check() { _hook_lazy_call _hook_load_recursive_rm _recursive_rm_check "$@"; }
+
 # Whether text $1 holds the name of a command whose use can be refused for the
 # harm it does, in any place.
 _pre_bash_names_guarded() {
@@ -709,7 +718,7 @@ _hook_run_guards() {
   _GUARD_TTY_REQUIRED=0
   _GUARD_GIT_COMMIT=0
   _GUARD_VCS_AUTHORING_IN_EXPANSION=0
-  _GUARD_RM_RF=""
+  _GUARD_RM_FRAGMENTS=()
   _GUARD_KILL=""
   _GUARD_CHMOD=""
   _GUARD_LONG_SLEEP=0
@@ -725,6 +734,9 @@ _hook_run_guards() {
   while IFS= read -r frag; do
     [ -n "$frag" ] || continue
     _agentguard_deadline_ok || break
+    # The first command of `case $(uname) in Linux) rm ...` is not at the start of its
+    # fragment.
+    case "$frag" in 'case '*rm*) _GUARD_RM_FRAGMENTS+=("$frag") ;; esac
 
     # Most fragments in compound inspection commands are plain words. Keep
     # those in the current shell: command substitution plus the recursive
@@ -911,17 +923,14 @@ _hook_run_guards() {
         _GUARD_GIT_ABSORB=1
         ;;
 
-      # Block rm -rf on dangerous paths (/ ~ $HOME . ..), warn on all other rm -rf.
-      # Accumulates across fragments: "block" in any fragment overrides "warn".
+      # A recursive `rm` is refused or passes, and never warned about: a warning
+      # reaches the agent when the folder is gone. The folders are judged once for
+      # the whole command, after this loop. The option can stand anywhere, also in
+      # a variable or a brace list.
       rm | */rm)
-        if [ "$_GUARD_RM_RF" != "block" ]; then
-          local rmstate
-          rmstate=$(_rm_fragment_rf_state "$frag") || true
-          case "$rmstate" in
-            block) _GUARD_RM_RF="block" ;;
-            warn) [ -z "$_GUARD_RM_RF" ] && _GUARD_RM_RF="warn" ;;
-          esac
-        fi
+        case "$frag" in
+          *-*[rR]* | *'$'* | *'{'*) _GUARD_RM_FRAGMENTS+=("$frag") ;;
+        esac
         ;;
 
       # Broad process-kill classifier:
@@ -1094,15 +1103,13 @@ _hook_run_guards
 # inspection must be scoped to a pathspec.
 _block_protected_bare_git_command "$AGENTGUARD_CMD_TRIMMED"
 
-# Block rm -rf on dangerous paths, warn on all other rm -rf.
-case "$_GUARD_RM_RF" in
-  block)
-    _hook_block "rm -rf on / ~ \$HOME . or .. is never allowed"
-    ;;
-  warn)
-    _hook_warn 'rm -rf detected. Verify the target path is correct before proceeding.'
-    ;;
-esac
+# Block a recursive rm on dangerous paths.
+if [ "${#_GUARD_RM_FRAGMENTS[@]}" -gt 0 ]; then
+  _RECURSIVE_RM_REFUSAL=''
+  _recursive_rm_check "$AGENTGUARD_CMD_TRIMMED" "${_GUARD_RM_FRAGMENTS[@]}"
+  _pre_bash_check_deadline
+  [ -z "$_RECURSIVE_RM_REFUSAL" ] || _hook_block "$_RECURSIVE_RM_REFUSAL"
+fi
 
 if [ "$_GUARD_VCS_AUTHORING_IN_EXPANSION" -eq 1 ]; then
   _hook_block 'VCS commit-authoring commands inside command substitutions are not allowed. Put literal backticks in single-quoted data, or assign the title/body in a safely quoted script variable before invoking the outer command.'

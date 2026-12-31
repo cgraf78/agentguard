@@ -33,9 +33,9 @@ is opinionated, so read it before you install.
 
 | Action | What triggers it |
 | --- | --- |
-| **Block** | `rm -rf` on `/`, `~`, `$HOME`, its parent, `.`, or `..`; `sudo` and `doas`; `git reset --hard`; `git clean -f`; `git push --force` (`--force-with-lease` stays allowed), `--mirror`, and `--prune`; `chmod 777`; `kill` of PID 1, 0, or -1; interactive commands such as editors, `man`, `top`-style monitors, debuggers, and `watch`; [commands that would print a credential](#printed-credentials), such as a bare `env`; edits to `.env`, SSH keys, `*.pem`, `.netrc`, and credential files |
+| **Block** | a recursive `rm` on `/`, `~`, `$HOME`, what is above it, `.`, or `..`, and [other folders that it should not remove](#recursive-rm); `sudo` and `doas`; `git reset --hard`; `git clean -f`; `git push --force` (`--force-with-lease` stays allowed), `--mirror`, and `--prune`; `chmod 777`; `kill` of PID 1, 0, or -1; interactive commands such as editors, `man`, `top`-style monitors, debuggers, and `watch`; [commands that would print a credential](#printed-credentials), such as a bare `env`; edits to `.env`, SSH keys, `*.pem`, `.netrc`, and credential files |
 | **Block (opinionated)** | `grep -r` (use `rg`), tree-walking `find` (use `fd`), and raw `git absorb` (use [`git absorb-and-rebase`](https://github.com/cgraf78/git-tools)) |
-| **Warn** | other `rm -rf`, `kill -9`, `killall`, `pkill`, world-writable `chmod`, a foreground `sleep` of 60 seconds or more (suggests `wait-until`, which ships with AgentGuard), credentials in command output, and repeated edits to one file (blocked after 10) |
+| **Warn** | `kill -9`, `killall`, `pkill`, world-writable `chmod`, a foreground `sleep` of 60 seconds or more (suggests `wait-until`, which ships with AgentGuard), credentials in command output, and repeated edits to one file (blocked after 10) |
 | **Remind** | check for private details on `git commit`, in case the repository is public; after a push or `gh pr create`, the pull request is not done until its checks pass (suggests [`git pr-watch`](https://github.com/cgraf78/git-tools) when it is installed) |
 | **After edits** | format and lint edited files with sley and return findings to the agent; lint (without formatting) files a shell command rewrote in place with `sed -i`, `perl -i`, or a Python write (`AGENTGUARD_POST_EDIT_LINT=0` turns lint off; `AGENTGUARD_POST_EDIT_LINT_TIMEOUT`, default 20 s, caps lint per edit) |
 | **Record** | every hook event in the [audit log](#audit-telemetry) (`AGENTGUARD_TELEMETRY=0` turns it off) |
@@ -643,6 +643,65 @@ limit-job --timeout --memory
 
 The runner's own call is still judged as well.
 
+### Recursive `rm`
+
+`agent-hook-pre-bash` refuses an `rm` with `-r`, `-R` or `--recursive`, with or
+without `-f`, when it removes, or would remove after a small mistake:
+
+- `/`, the home folder, a folder above it, `.` or `..`, or everything in one of
+  them.
+- The folder in which the command started, by `$PWD`, `$(pwd)`, a variable set
+  from them, or `*`. `cd /tmp/x; make; rm -rf *` empties that folder when the `cd`
+  fails. A chain (`cd DIR && rm ...`), `cd DIR || exit`, or `set -e` is fine. So is
+  a folder that the command made with `mkdir` or `mktemp`, and a start in a
+  temporary folder or below `~/.cache`.
+- The data of a repository: a `.git`, `.sl`, `.hg` or `.jj` folder outside such
+  places. Commits that were never pushed are only there.
+- What is left of a path when a variable in it is empty: `"$X/home"` is `/home`
+  then, and `"$X"/*` is everything. `"${X:?}/home"` is fine, because the command
+  stops. So is a variable that the command sets to a text or from `mktemp`, and one
+  that it tested on the way (`[ -n "$X" ] && rm ...`, `[ -d "$X" ] || exit`).
+- A protected folder as a whole, or a folder above one: system folders, and in the
+  home folder places such as `~/.ssh`, `~/.config`, `~/.local/share`, `~/Documents`
+  and each `~/git/NAME` that is there, except a linked worktree. What is inside
+  them is free, such as `~/git/NAME/target`. `rm -rf /tmp/*` and
+  `rm -rf ~/.cache/*` are allowed.
+
+Some safe commands are refused as well, because the guard does not follow what makes
+them safe: a test of `$?` after a `cd`, or `[ -d DIR ] || mkdir DIR` before
+`cd DIR`. `cd DIR && rm ...` passes.
+
+Each refusal names the folder and the safe form. There is no warning for any other
+`rm`: it would reach the agent when the folder is gone.
+
+Add your own protected folders in `~/.config/agentguard/protected-folders` (or
+under an absolute `XDG_CONFIG_HOME`), one path per line. `~` is the home folder
+and `*` stands for any one name. The file can only add. Only the first 16384
+characters are read.
+
+```text
+# comment
+~/work/*
+/srv/data
+```
+
+The guard reads text and nothing else. It follows functions at each call and loops
+for two rounds. It does not see:
+
+- what `fd -x rm`, `find -exec`, `flock FILE rm`, a script file, a sourced file,
+  `eval`, a Python program (`shutil.rmtree`), `ssh HOST 'rm ...'`, a `trap`, or a
+  here-document for a shell removes, nor names that `xargs` or `read` get
+- where a link leads
+- an `rm` that stands in a variable (`$RM -rf ~`), behind a redirection
+  (`>log rm ...`), or in a form of zsh alone (`repeat 2 rm ...`,
+  `for d (a b) rm ...`)
+- two variables of one path that are empty at once, and which element of an array
+  an index names
+- some unusual orders of commands, such as a loop that goes back and forth with
+  `cd "$OLDPWD"`, or a function in the background that changes the folder. The
+  check is for mistakes that someone could really make, not for every text that a
+  shell accepts
+
 Each hook emits one JSON response through `_hook_finish`, except that a
 switched-off `agent-hook-permission-request` prints `{}` from the helpers'
 knob gate before anything else runs.
@@ -783,9 +842,10 @@ To add a new managed agent runtime:
   shell parse; a top-level `write_stdin` call stays unhooked (see
   `share/agentguard/integrations/codex/README.md`).
 
-- `agent-hook-pre-bash` blocks destructive `rm -rf` targets such as `/`,
-  `~`, `$HOME`, `$HOME`'s parent, `.`, `..`, and their `/*` globs, and warns on
-  other `rm -rf` usage. It also blocks `grep -r`/`-R`/`--recursive` (use
+- `agent-hook-pre-bash` blocks a recursive `rm` on `/`, `~`, `$HOME`, what is
+  above it, `.`, `..`, their `/*` globs, and the folders under
+  [Recursive `rm`](#recursive-rm); any other `rm` passes without a word. It also
+  blocks `grep -r`/`-R`/`--recursive` (use
   `rg`; a `-r` inside a substitution belongs to the command it runs),
   tree-walking `find` (use `fd`), raw `git absorb` (use
   `git absorb-and-rebase`), `sudo`/`doas`, `git reset --hard`,
@@ -978,7 +1038,7 @@ To add a new managed agent runtime:
   session, it allows any Bash or Monitor prompt, such as one for an `rm`
   whose target Claude cannot rule out, which headless and nested sessions
   would otherwise deny. `agent-hook-pre-bash` still blocks the destructive
-  `rm -rf` targets listed under Default Policy (see agent-hook-pre-bash(1)).
+  `rm` targets listed under Default Policy (see agent-hook-pre-bash(1)).
   See `agent-hook-permission-request(1)` and
   `agent-hook-permission-request-claude(1)`.
 

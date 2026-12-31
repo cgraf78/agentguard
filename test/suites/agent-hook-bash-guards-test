@@ -712,7 +712,8 @@ done
 
 _run_hook "$PRE_BASH" "$(jq -nc --arg c "wait-until --cmd 'rm -rf build'" '{"tool_input":{"command":$c}}')"
 _assert_eq "wait-until --cmd rm -rf: allowed" "0" "$HOOK_EXIT"
-_assert_contains "wait-until --cmd rm -rf: warns" "rm -rf detected" "$HOOK_STDERR"
+_run_hook "$PRE_BASH" "$(jq -nc --arg c "wait-until --cmd 'rm -r ~'" '{"tool_input":{"command":$c}}')"
+_assert_eq "wait-until --cmd rm -r ~: blocked" "2" "$HOOK_EXIT"
 
 for _wait_command in \
   "wait-until --cmd 'test -f done' --timeout 90" \

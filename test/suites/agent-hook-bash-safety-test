@@ -49,10 +49,10 @@ _assert_eq "rm -rf ~ |: exit 2" "2" "$HOOK_EXIT"
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"rm -rf / && ls"}}'
 _assert_eq "rm -rf / &&: exit 2" "2" "$HOOK_EXIT"
 
-# rm -rf /some/path → warns but allows
+# rm -rf /some/path → allowed, without a word
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"rm -rf /some/path"}}'
 _assert_eq "rm -rf /some/path: exit 0" "0" "$HOOK_EXIT"
-_assert_contains "rm -rf /some/path: warns" "WARNING" "$HOOK_STDERR"
+_assert_eq "rm -rf /some/path: silent" "" "$HOOK_STDERR"
 
 # rm -r -f / → blocked
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"rm -r -f /"}}'
@@ -132,7 +132,7 @@ _assert_eq "exec rm -rf /: exit 2" "2" "$HOOK_EXIT"
 
 _run_hook "$PRE_BASH" '{"tool_input":{"command":"exec rm -rf /tmp/somewhere"}}'
 _assert_eq "exec rm -rf /tmp/somewhere: exit 0" "0" "$HOOK_EXIT"
-_assert_contains "exec rm -rf /tmp/somewhere: warns" "WARNING" "$HOOK_STDERR"
+_assert_eq "exec rm -rf /tmp/somewhere: silent" "" "$HOOK_STDERR"
 
 # Every spelling of the options and of the target counts. Each line is the only
 # test for one step of the check; the commands are only judged, never run.
@@ -491,7 +491,8 @@ _run_hook "$PRE_BASH" '{"tool_input":{"command":"rm -rf ${HOME}/.cache/*"}}'
 _assert_eq "rm -rf \${HOME}/.cache/*: allowed" "0" "$HOOK_EXIT"
 _assert_not_contains "rm -rf \${HOME}/.cache/*: no BLOCKED" "BLOCKED" "$HOOK_STDERR"
 
-_run_hook "$PRE_BASH" '{"tool_input":{"command":"rm -rf /tmp/*"}}'
+# The home folder of this test is below /tmp, and what is above it is never removed.
+HOME=/nonexistent/home _run_hook "$PRE_BASH" '{"tool_input":{"command":"rm -rf /tmp/*"}}'
 _assert_eq "rm -rf /tmp/*: allowed" "0" "$HOOK_EXIT"
 _assert_not_contains "rm -rf /tmp/*: no BLOCKED" "BLOCKED" "$HOOK_STDERR"
 

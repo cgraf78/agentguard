@@ -142,37 +142,8 @@ if command -v node >/dev/null 2>&1; then
     for _text_guard_dir in "$_text_bin" "$_text_silent"; do
       _text_reason=$(
         cd "$TEST_TMPDIR" && env HOME="${_text_guard_dir%/.local/bin}" PATH="$_text_guard_dir:$PATH" TMPDIR="$TEST_TMPDIR" AGENTGUARD_TELEMETRY=0 \
-          node --input-type=module - "$TEST_TMPDIR/refusal-$_text_runtime.mjs" "$_text_runtime" <<'JS'
-const [file, runtime] = process.argv.slice(2);
-const adapter = await import(file);
-let reason;
-if (runtime === "pi") {
-  const handlers = {};
-  const api = new Proxy(
-    { getAllTools: () => [{ name: "bash", sourceInfo: { source: "builtin" } }], on: (e, h) => (handlers[e] ??= []).push(h) },
-    { get: (target, key) => target[key] ?? (() => undefined) },
-  );
-  adapter.default(api);
-  const sessionManager = { getSessionId: () => "text", getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] };
-  const ctx = { cwd: "/tmp", mode: "tui", hasUI: false, ui: { notify() {}, setStatus() {} }, sessionManager };
-  const call = { toolCallId: "text", toolName: "bash" };
-  for (const start of handlers.tool_execution_start ?? []) await start({ ...call, args: { command: "true" } }, ctx);
-  for (const judge of handlers.tool_call) {
-    const answer = await judge({ ...call, input: { command: "true" } }, ctx);
-    if (answer?.block) reason = answer.reason;
-  }
-} else {
-  const quiet = new Proxy(() => Promise.resolve({ data: {} }), { get: (target, key) => (key === "then" ? undefined : quiet) });
-  const hooks = await adapter.AgentGuardPlugin({ client: quiet, directory: "/tmp", worktree: "/tmp", project: { id: "text" } });
-  try {
-    await hooks["tool.execute.before"]({ tool: "bash", sessionID: "text", callID: "text" }, { args: { command: "true" } });
-  } catch (error) {
-    reason = error.message;
-  }
-}
-console.log(reason === undefined ? "ran" : reason.trim() ? "refused with a text" : "refused silently");
-process.exit(0);
-JS
+          node "$AGENTGUARD_ROOT/test/adapter-verdict.mjs" "$TEST_TMPDIR/refusal-$_text_runtime.mjs" "$_text_runtime" true |
+          cut -f1
       )
       _text_what="${_text_guard_dir%/.local/bin}"
       _assert_eq "$_text_runtime, ${_text_what##*/}: refused with a text" "refused with a text" "$_text_reason"

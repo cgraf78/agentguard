@@ -59,7 +59,9 @@ and no `suppressOutput` (see `_hook_strict_output_agent`).
   second look, which can only lift a stop) is likewise loaded by
   `agent-hook-pre-bash` only when a grep already looks recursive and has a form
   that the plain scan can misread; a module that fails to load blocks the call
-  as an internal error. The same holds for
+  as an internal error. The same holds for `guard-recursive-rm.sh`, which judges
+  the folders of a recursive `rm` and loads for an `rm` with something like that
+  option, and for
   `guard-credential-print.sh`, which refuses commands that would print a
   credential; it loads for a command that names a place holding some, and
   reads its pipelines with `shell-pipelines.awk`. Extensions may call the stubbed

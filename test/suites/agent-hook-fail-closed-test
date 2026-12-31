@@ -227,6 +227,23 @@ _fc_install
 _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload "$_fc_mask_grep")"
 _assert_eq "grep mask module present: substitution -r allowed" "0:{}" "$HOOK_EXIT:$HOOK_STDOUT"
 
+# The check of a recursive rm loads only for an rm with such an option.
+for _fc_case in missing partial undefined; do
+  _fc_install
+  case "$_fc_case" in
+    missing) rm -f "$_fc_root/lib/agentguard/guard-recursive-rm.sh" ;;
+    partial) printf '%s\n' '# cut short' >"$_fc_root/lib/agentguard/guard-recursive-rm.sh" ;;
+    undefined)
+      printf '%s\n' '# defines nothing' '_RECURSIVE_RM_MODULE_READY=1' \
+        >"$_fc_root/lib/agentguard/guard-recursive-rm.sh"
+      ;;
+  esac
+  _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'rm -r /some/path')"
+  _fc_assert_internal_block "$_fc_case recursive rm module"
+  _fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'rm -f /some/file')"
+  _assert_eq "$_fc_case recursive rm module: a plain rm is allowed" "0:{}" "$HOOK_EXIT:$HOOK_STDOUT"
+done
+
 # The guard against printed credentials loads only for a command that passes
 # its text check.
 for _fc_case in missing partial; do
@@ -251,11 +268,11 @@ _assert_eq "healthy compound command: response" "{}" "$HOOK_STDOUT"
 _assert_not_contains "healthy compound command: no internal error" \
   "internal error" "$HOOK_STDERR"
 
-_fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'git push --force; rm -rf build')"
+_fc_run agent-hook-pre-bash claude "$(_fc_bash_payload 'git push --force; killall build')"
 _assert_eq "real block: exit 2" "2" "$HOOK_EXIT"
 _assert_contains "real block: block reason replayed" \
   "BLOCKED: git push --force" "$HOOK_STDERR"
-_assert_contains "real block: warning replayed" "WARNING: rm -rf" "$HOOK_STDERR"
+_assert_contains "real block: warning replayed" "WARNING: This kill" "$HOOK_STDERR"
 _assert_not_contains "real block: no internal error" "internal error" "$HOOK_STDERR"
 
 _fc_capture_dir="$XDG_RUNTIME_DIR/agentguard/hook-state-stderr"
