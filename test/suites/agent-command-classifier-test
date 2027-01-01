@@ -24,6 +24,31 @@ _assert_eq "classifier JSON: preserves executable fragment" "env -u GIT_DIR ruff
 json=$("$CLASSIFY_COMMAND" --json -- 'printf "a\tb"')
 _assert_eq "classifier JSON: escapes quoted fragment text" 'printf "a\tb"' "$(jq -r '.commands[0].fragment' <<<"$json")"
 
+control_names=(backspace form-feed carriage-return tab other-control escape)
+control_values=($'\b' $'\f' $'\r' $'\t' $'\x01' $'\x1b')
+for ((i = 0; i < ${#control_names[@]}; i++)); do
+  command_text="printf \"left${control_values[i]}right\""
+  json=$("$CLASSIFY_COMMAND" --json -- "$command_text")
+  _assert_eq "classifier JSON: round-trips ${control_names[i]} in a fragment" "$command_text" "$(jq -r '.commands[0].fragment' <<<"$json")"
+  _assert_eq "classifier JSON: preserves basename with ${control_names[i]}" "printf" "$(jq -r '.commands[0].basename' <<<"$json")"
+done
+
+command_word=$'/tmp/fixture\fcommand\rname'
+json=$("$CLASSIFY_COMMAND" --json -- "$command_word arg")
+_assert_eq "classifier JSON: round-trips controls in command word" "$command_word" "$(jq -r '.commands[0].command' <<<"$json")"
+_assert_eq "classifier JSON: round-trips controls in basename" "${command_word##*/}" "$(jq -r '.commands[0].basename' <<<"$json")"
+
+# The public JSONL input uses newline as a record separator, and the fragment
+# scanner may normalize embedded newlines. Exercise the serializer directly
+# for the newline branch, independent of those command parsing boundaries.
+text=$'left\nright\n'
+json=$(
+  # shellcheck source=../../lib/agentguard/hook-command-classifier.sh
+  . "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh"
+  _agentguard_json_string "$text"
+)
+_assert_eq "classifier JSON serializer: round-trips embedded and trailing newlines" "true" "$(jq -r --arg expected "$text" '. == $expected' <<<"$json")"
+
 basenames=$(_classify_basenames "if ! prettier --check .; then echo fail; fi")
 _assert_contains "classifier JSON: recognizes command behind if/negation" "prettier" "$basenames"
 _assert_contains "classifier JSON: keeps later executable fragments" "echo" "$basenames"
@@ -51,5 +76,19 @@ jsonl=$(printf '%s\n' 'env -u FOO ruff check .' 'xargs -r -n 1 prettier --check'
 _assert_eq "classifier JSONL: emits one record per input line" "2" "$(jq -s 'length' <<<"$jsonl")"
 _assert_eq "classifier JSONL: preserves input text" "env -u FOO ruff check ." "$(jq -r -s '.[0].input' <<<"$jsonl")"
 _assert_eq "classifier JSONL: classifies second input" "prettier" "$(jq -r -s '.[1].commands[0].basename' <<<"$jsonl")"
+
+tab_command=$'git\tpush origin feature'
+literal_command='printf "a\tb\\c\"d"'
+mixed_command=$'printf "a\\\tb\bc\fd\re"'
+jsonl=$(printf '%s\n' "$tab_command" "$literal_command" "$mixed_command" 'git status' | "$CLASSIFY_COMMAND" --json-lines)
+_assert_eq "classifier JSONL: emits all records with a tab in the batch" "4" "$(jq -s 'length' <<<"$jsonl")"
+_assert_eq "classifier JSONL: round-trips actual tab input" "$tab_command" "$(jq -r -s '.[0].input' <<<"$jsonl")"
+_assert_eq "classifier JSONL: round-trips tab fragment" "$tab_command" "$(jq -r -s '.[0].commands[0].fragment' <<<"$jsonl")"
+_assert_eq "classifier JSONL: preserves git command discovery" "git" "$(jq -r -s '.[0].commands[0].basename' <<<"$jsonl")"
+_assert_eq "classifier JSONL: preserves literal escapes in input" "$literal_command" "$(jq -r -s '.[1].input' <<<"$jsonl")"
+_assert_eq "classifier JSONL: preserves literal escapes in fragment" "$literal_command" "$(jq -r -s '.[1].commands[0].fragment' <<<"$jsonl")"
+_assert_eq "classifier JSONL: round-trips mixed controls and adjacent backslash in input" "$mixed_command" "$(jq -r -s '.[2].input' <<<"$jsonl")"
+_assert_eq "classifier JSONL: round-trips mixed controls and adjacent backslash in fragment" "$mixed_command" "$(jq -r -s '.[2].commands[0].fragment' <<<"$jsonl")"
+_assert_eq "classifier JSONL: keeps subsequent input" "git status" "$(jq -r -s '.[3].input' <<<"$jsonl")"
 
 _test_summary
