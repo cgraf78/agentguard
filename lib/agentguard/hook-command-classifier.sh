@@ -2258,11 +2258,12 @@ _agentguard_json_string() {
     case "$ch" in
       '"') out+="\\\"" ;;
       \\) out+="\\\\" ;;
-      $'\b') out+='\\b' ;;
-      $'\f') out+='\\f' ;;
-      $'\n') out+='\\n' ;;
-      $'\r') out+='\\r' ;;
-      $'\t') out+='\\t' ;;
+      # Single quotes preserve the one backslash required by each JSON escape.
+      $'\b') out+='\b' ;;
+      $'\f') out+='\f' ;;
+      $'\n') out+='\n' ;;
+      $'\r') out+='\r' ;;
+      $'\t') out+='\t' ;;
       *)
         printf -v ord '%d' "'$ch"
         if [ "$ord" -lt 32 ]; then
