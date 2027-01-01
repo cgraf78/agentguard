@@ -41,13 +41,13 @@ _assert_eq "classifier JSON: round-trips controls in basename" "${command_word##
 # The public JSONL input uses newline as a record separator, and the fragment
 # scanner may normalize embedded newlines. Exercise the serializer directly
 # for the newline branch, independent of those command parsing boundaries.
-text=$'left\nright\n'
+newline_fixture=$'left\nright\n'
 json=$(
   # shellcheck source=../../lib/agentguard/hook-command-classifier.sh
   . "$AGENTGUARD_ROOT/lib/agentguard/hook-command-classifier.sh"
-  _agentguard_json_string "$text"
+  _agentguard_json_string "$newline_fixture"
 )
-_assert_eq "classifier JSON serializer: round-trips embedded and trailing newlines" "true" "$(jq -r --arg expected "$text" '. == $expected' <<<"$json")"
+_assert_eq "classifier JSON serializer: round-trips embedded and trailing newlines" "true" "$(jq -r --arg expected "$newline_fixture" '. == $expected' <<<"$json")"
 
 basenames=$(_classify_basenames "if ! prettier --check .; then echo fail; fi")
 _assert_contains "classifier JSON: recognizes command behind if/negation" "prettier" "$basenames"
