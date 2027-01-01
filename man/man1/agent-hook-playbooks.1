@@ -49,13 +49,28 @@ effect in running sessions. It holds
 .I NAME=value
 lines, where a leading
 .B ~/
-means the home directory and nothing else is expanded:
+means the home directory. Choose exactly one of the first two settings:
 .RS
 .TP
 .B AGENTGUARD_PLAYBOOK_DIR
 The folder with the playbooks: its
 .B *.md
-files and those of its direct subfolders. Required.
+files and those of its direct subfolders.
+.TP
+.B AGENTGUARD_PLAYBOOK_MANIFEST
+An absolute path to a private, user-owned, regular
+.B agent-rules-sync-manifest-v1
+file (mode 0600). A leading literal
+.B $XDG_STATE_HOME/
+expands to the absolute state directory, falling back to
+.BR ~/.local/state/ .
+Only its selected playbook records are considered, including selected overlay
+links and deeper routes. Each source must match its installed route beneath
+the manifest's playbook root. A missing or invalid manifest disables restoration
+for that compaction. There is no directory fallback. The publisher owns file
+selection and overlay trust; the hook reads current text at the last published
+routes. It does not protect against changes to these paths by the same user
+after publication.
 .TP
 .B AGENTGUARD_PLAYBOOK_SKIP
 Ids of playbooks that are never given back, separated by spaces.
@@ -74,7 +89,7 @@ The audit record of this hook has one of these counters:
 .B playbooks.none
 (the agent had opened nothing that exists), or
 .B playbooks.failed
-(an error, or settings that name no folder). With the first two,
+(an error, invalid settings, or an invalid inventory). With the first two,
 .B playbooks.context.main
 or
 .BI playbooks.context.agent- AGENT_ID
