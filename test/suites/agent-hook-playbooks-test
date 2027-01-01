@@ -322,6 +322,114 @@ _assert_contains "setting under XDG_CONFIG_HOME" 'agent-rule-id: lamps' \
   "$(export XDG_CONFIG_HOME="$TEST_TMPDIR/xdg" && compacts)"
 _assert_eq "a relative XDG_CONFIG_HOME does not count" '{}' "$(cd "$TEST_TMPDIR" && XDG_CONFIG_HOME=xdg start compact)"
 
+# --- Published inventory ---
+
+mkdir -p "$HOME/.local/state/provider" "$HOME/books/garden/shed" "$HOME/overlay"
+manifest="$HOME/.local/state/provider/manifest.tsv"
+manifest_setting="AGENTGUARD_PLAYBOOK_MANIFEST=\$XDG_STATE_HOME/provider/manifest.tsv"
+printf '%s\n' "$manifest_setting" >"$conf"
+book garden/shed/tools.md 600 tools
+book unselected.md 800 unselected
+book duplicate.md 800 garden-roses
+printf '%s\n' '# Overlay' '' '<!-- agent-rule-id: overlay -->' '- Selected overlay text.' >"$HOME/overlay/overlay.md"
+ln -s "$HOME/overlay/overlay.md" "$HOME/books/garden/overlay.md"
+
+publish_manifest() {
+  local route
+  {
+    printf 'version\tagent-rules-sync-manifest-v1\nrule-root\t%s/rules\nplaybook-root\t%s/books\n' "$HOME" "$HOME"
+    printf 'rule\t%s/rules/base.md\ntarget-file\t%s/AGENTS.md\n' "$HOME" "$HOME"
+    for route in "$@"; do printf 'playbook\t%s\t%s/books/%s\n' "$route" "$HOME" "$route"; done
+    printf '# agent-seen\tclaude\t/bin/claude\n'
+  } >"$manifest"
+  chmod 600 "$manifest"
+}
+
+publish_manifest garden/roses.md garden/shed/tools.md garden/overlay.md garden/trees.md
+cp "$manifest" "$TEST_TMPDIR/published-manifest"
+next
+opens unselected.md >/dev/null
+opens duplicate.md >/dev/null
+opens garden/shed/tools.md >/dev/null
+opens garden/overlay.md >/dev/null
+opens garden/trees.md >/dev/null
+got=$(compacts)
+_assert_contains "manifest: selected deeper route restored" 'agent-rule-id: tools' "$got"
+_assert_contains "manifest: selected overlay link restored" 'Selected overlay text.' "$got"
+_assert_contains "manifest: selects the authoritative file for a noted id" 'garden/roses.md ===' "$got"
+_assert_contains "manifest: large selected file named by path" '- ~/books/garden/trees.md' "$got"
+_assert_not_contains "manifest: unselected observed file excluded" 'unselected' "$got"
+_assert_not_contains "manifest: unselected duplicate excluded" 'duplicate.md' "$got"
+
+publish_manifest garden/overlay.md garden/trees.md
+got=$(compacts)
+_assert_not_contains "manifest: a route removed by the publisher is not restored" 'garden-roses' "$got"
+_assert_contains "manifest: remaining selected route restored" 'Selected overlay text.' "$got"
+mv "$HOME/books/garden/overlay.md" "$HOME/books/garden/overlay.md.saved"
+got=$(compacts)
+_assert_not_contains "manifest: missing selected source omitted" 'overlay.md' "$got"
+_assert_contains "manifest: other selected source remains" 'garden/trees.md' "$got"
+mv "$HOME/books/garden/overlay.md.saved" "$HOME/books/garden/overlay.md"
+publish_manifest garden/roses.md duplicate.md
+_assert_eq "manifest: conflicting selected ids fail closed" '{}' "$(start compact)"
+cp "$TEST_TMPDIR/published-manifest" "$manifest"
+chmod 600 "$manifest"
+
+for bad in \
+  $'version\tagent-rules-sync-manifest-v2' \
+  $'playbook\tbad.md' \
+  $'playbook\tbad.md\t/elsewhere.md' \
+  "playbook"$'\t../elsewhere.md\t'"$HOME/elsewhere.md" \
+  "playbook"$'\t/garden/roses.md\t'"$HOME/books/garden/roses.md" \
+  "playbook"$'\tgarden/bad`name.md\t'"$HOME/books/garden/"'bad`name.md' \
+  "playbook"$'\tgarden/bad\aname.md\t'"$HOME/books/garden/"$'bad\aname.md' \
+  "playbook"$'\tgarden/roses.md\t'"$HOME/books/garden/roses.md" \
+  "playbook"$'\tgarden/extra.md\t'"$HOME/books/garden/extra.md"$'\textra' \
+  $'target\tclaude\textra'; do
+  cp "$TEST_TMPDIR/published-manifest" "$manifest"
+  printf '%s\n' "$bad" >>"$manifest"
+  _assert_eq "manifest: invalid record fails closed: ${bad%%$'\t'*}" '{}' "$(start compact)"
+done
+cp "$TEST_TMPDIR/published-manifest" "$manifest"
+printf '%s' 'partial record' >>"$manifest"
+_assert_eq "manifest: incomplete last line fails closed" '{}' "$(start compact)"
+cp "$TEST_TMPDIR/published-manifest" "$manifest"
+printf '\0' >>"$manifest"
+_assert_eq "manifest: NUL byte fails closed" '{}' "$(start compact)"
+cp "$TEST_TMPDIR/published-manifest" "$manifest"
+{
+  printf '# '
+  head -c 1048577 /dev/zero | tr '\0' x
+  printf '\n'
+} >>"$manifest"
+_assert_eq "manifest: over one MiB fails closed" '{}' "$(start compact)"
+cp "$TEST_TMPDIR/published-manifest" "$manifest"
+chmod 644 "$manifest"
+_assert_eq "manifest: overly open permissions fail closed" '{}' "$(start compact)"
+chmod 600 "$manifest"
+mv "$manifest" "$manifest.saved"
+ln -s "$manifest.saved" "$manifest"
+_assert_eq "manifest: symlink inventory fails closed" '{}' "$(start compact)"
+rm "$manifest"
+_assert_eq "manifest: missing inventory never falls back to directory" '{}' "$(start compact)"
+mv "$manifest.saved" "$manifest"
+printf '%s\n' 'AGENTGUARD_PLAYBOOK_DIR=~/books' "$manifest_setting" >"$conf"
+_assert_eq "manifest: directory and manifest settings cannot be combined" '{}' "$(start compact)"
+printf '%s\n' "$manifest_setting" "$manifest_setting" >"$conf"
+_assert_eq "manifest: duplicate manifest settings fail closed" '{}' "$(start compact)"
+printf '%s\n' "$manifest_setting" >"$conf"
+mkdir -p "$TEST_TMPDIR/state-root/provider"
+cp "$manifest" "$TEST_TMPDIR/state-root/provider/manifest.tsv"
+chmod 600 "$TEST_TMPDIR/state-root/provider/manifest.tsv"
+_assert_contains "manifest: absolute XDG_STATE_HOME selects the inventory" 'Selected overlay text.' \
+  "$(XDG_STATE_HOME="$TEST_TMPDIR/state-root" compacts)"
+_assert_contains "manifest: relative XDG_STATE_HOME falls back to home" 'Selected overlay text.' \
+  "$(XDG_STATE_HOME=relative compacts)"
+printf 'AGENTGUARD_PLAYBOOK_MANIFEST=~/.local/state/provider/manifest.tsv\n' >"$conf"
+_assert_contains "manifest: tilde path selects the inventory" 'Selected overlay text.' "$(compacts)"
+rm "$HOME/books/garden/overlay.md" "$HOME/books/garden/shed/tools.md" "$HOME/books/unselected.md" "$HOME/books/duplicate.md"
+rmdir "$HOME/books/garden/shed"
+
 # --- Every second compaction ---
 
 printf 'AGENTGUARD_PLAYBOOK_DIR=~/books\nAGENTGUARD_PLAYBOOK_EVERY=2\n' >"$conf"

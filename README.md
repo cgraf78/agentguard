@@ -1029,7 +1029,8 @@ To add a new managed agent runtime:
 - `agent-hook-playbooks` gives a Claude Code agent back the playbooks that a
   compaction removed from its context: the current text of the instruction files
   that its commands had printed before. It does nothing until
-  `~/.config/agentguard/playbooks.conf` names their folder; see
+  `~/.config/agentguard/playbooks.conf` names their folder or a published
+  agent-rules-sync playbook manifest; see
   `agent-hook-playbooks(1)`.
 
 - `agent-hook-permission-request` (PermissionRequest) does nothing, not even

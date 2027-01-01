@@ -5,7 +5,7 @@
 # agent opens when it needs them. It carries a line `<!-- agent-rule-id: ID -->`
 # near its top. agent-hook-post-bash notes the ids in a command's output, and
 # after a compaction agent-hook-playbooks adds the current text of those files.
-# This file knows no playbook: the user names the folder in
+# This file knows no playbook: the user names the folder or published manifest in
 # ~/.config/agentguard/playbooks.conf, and without that file nothing happens.
 #
 # hook-helpers.sh loads this through _hook_load_playbooks only when there is
@@ -20,20 +20,36 @@ _HOOK_PLAYBOOKS_ROOM=9500
 # Files looked at for one answer, the last opened first.
 _HOOK_PLAYBOOKS_MOST=12
 
-# Read the user's settings: `NAME=value` lines, where a leading `~/` is the home
-# directory and nothing else is expanded. Fails when they name no folder.
+# Read the user's settings: `NAME=value` lines, with literal path prefixes
+# expanded below. Choose either directory discovery or a published inventory.
 _hook_playbooks_settings() {
-  local content='' line value
-  _HOOK_PLAYBOOKS_DIR='' _HOOK_PLAYBOOKS_SKIP=' ' _HOOK_PLAYBOOKS_EVERY=1
+  local content='' line value dir_set=0 manifest_set=0 state_home
+  _HOOK_PLAYBOOKS_DIR='' _HOOK_PLAYBOOKS_MANIFEST='' _HOOK_PLAYBOOKS_SKIP=' ' _HOOK_PLAYBOOKS_EVERY=1
   IFS= read -r -d '' -n 16384 content <"$_HOOK_PLAYBOOKS_CONF" || :
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     value="${line#*=}"
     case "$line" in
       AGENTGUARD_PLAYBOOK_DIR=*)
+        dir_set=1
         # shellcheck disable=SC2088 # The literal tilde of the file is expanded here.
         case "$value" in '~/'*) value="${HOME:-}/${value#??}" ;; esac
         _HOOK_PLAYBOOKS_DIR="${value%/}"
+        ;;
+      AGENTGUARD_PLAYBOOK_MANIFEST=*)
+        [ "$manifest_set" -eq 0 ] || return 1
+        manifest_set=1
+        # Only these two literal prefixes expand; never evaluate settings.
+        case "${XDG_STATE_HOME:-}" in
+          /*) state_home="${XDG_STATE_HOME%/}" ;;
+          *) state_home="${HOME:-}/.local/state" ;;
+        esac
+        # shellcheck disable=SC2088,SC2016 # Literal prefixes in the settings.
+        case "$value" in
+          '~/'*) value="${HOME:-}/${value#??}" ;;
+          '$XDG_STATE_HOME/'*) value="$state_home/${value#*/}" ;;
+        esac
+        _HOOK_PLAYBOOKS_MANIFEST="$value"
         ;;
       AGENTGUARD_PLAYBOOK_SKIP=*) _HOOK_PLAYBOOKS_SKIP=" $value " ;;
       AGENTGUARD_PLAYBOOK_EVERY=*)
@@ -41,7 +57,85 @@ _hook_playbooks_settings() {
         ;;
     esac
   done <<<"$content"
+  if [ "$manifest_set" -eq 1 ]; then
+    [ "$dir_set" -eq 0 ] && _hook_playbooks_absolute "$_HOOK_PLAYBOOKS_MANIFEST"
+    return
+  fi
   case "$_HOOK_PLAYBOOKS_DIR" in /*) [ -d "$_HOOK_PLAYBOOKS_DIR" ] ;; *) return 1 ;; esac
+}
+
+# Paths in an inventory must be normalized and free of record delimiters.
+_hook_playbooks_absolute() {
+  local LC_ALL=C
+  case "$1" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$1/" in
+    *[[:cntrl:]]* | *//* | */../* | */./*) return 1 ;;
+  esac
+}
+
+# Read the last published agent-rules-sync inventory once, so an update cannot
+# mix generations. Only paths named by the manifest are considered; directory
+# discovery must not add unselected files even if they carry a known ID. The
+# publisher owns overlay trust. It can authorize a symlink at a selected route.
+_hook_playbooks_manifest_files() {
+  local LC_ALL=C manifest="$_HOOK_PLAYBOOKS_MANIFEST" mode content='' line key value route file
+  local version=0 rule_root='' playbook_root='' seen=$'\n' i
+  local -a routes=() sources=()
+  [ -f "$manifest" ] && [ -r "$manifest" ] && [ -O "$manifest" ] && [ ! -L "$manifest" ] || return 1
+  mode=$(stat -c %a -- "$manifest" 2>/dev/null || stat -f %Lp -- "$manifest" 2>/dev/null) || return 1
+  case "$mode" in 600 | 0600) ;; *) return 1 ;; esac
+  # Success means a NUL delimiter or the one MiB ceiling was reached. Neither
+  # is a complete text manifest. The publisher ends every record with a LF.
+  if IFS= read -r -d '' -n 1048577 content <"$manifest"; then return 1; fi
+  [[ "$content" == *$'\n' ]] || return 1
+  while IFS= read -r line; do
+    case "$line" in '' | '# '*) continue ;; esac
+    [[ "$line" == *$'\t'* && "$line" != *$'\r'* ]] || return 1
+    key=${line%%$'\t'*}
+    value=${line#*$'\t'}
+    if [ "$version" -eq 0 ]; then
+      [[ "$key" == version && "$value" == agent-rules-sync-manifest-v1 ]] || return 1
+      version=1
+      continue
+    fi
+    if [ "$key" != playbook ]; then
+      [[ -n "$value" && "$value" != *$'\t'* ]] || return 1
+    fi
+    case "$key" in
+      rule-root)
+        [ -z "$rule_root" ] && _hook_playbooks_absolute "$value" || return 1
+        rule_root="$value"
+        ;;
+      playbook-root)
+        [ -z "$playbook_root" ] && _hook_playbooks_absolute "$value" || return 1
+        playbook_root="$value"
+        ;;
+      rule | target-file) _hook_playbooks_absolute "$value" || return 1 ;;
+      target) [[ "$value" != *[!A-Za-z0-9._-]* ]] || return 1 ;;
+      playbook)
+        [[ "$value" == *$'\t'* ]] || return 1
+        route=${value%%$'\t'*}
+        file=${value#*$'\t'}
+        [[ "$route" == *.md && "$route" != *'`'* ]] &&
+          _hook_playbooks_absolute "/$route" && _hook_playbooks_absolute "$file" || return 1
+        case "$seen" in *$'\n'"$route"$'\n'*) return 1 ;; esac
+        seen+="$route"$'\n'
+        routes[${#routes[@]}]="$route"
+        sources[${#sources[@]}]="$file"
+        ;;
+      *) return 1 ;;
+    esac
+  done <<<"$content"
+  [ "$version" -eq 1 ] && [ -n "$rule_root" ] && [ -n "$playbook_root" ] || return 1
+  # The opened path is the routed path presented to the agent. An inventory
+  # whose sources differ from its installed routes cannot provide that path.
+  for ((i = 0; i < ${#routes[@]}; i++)); do
+    [ "${sources[i]}" = "$playbook_root/${routes[i]}" ] || return 1
+  done
+  candidates=("${sources[@]+"${sources[@]}"}")
 }
 
 # Set _HOOK_PLAYBOOKS_LIST to the file with the ids that this agent has seen, in
@@ -114,7 +208,7 @@ _hook_playbooks_note() {
 # playbooks that exist and are not skipped, the last opened first, each file once.
 _hook_playbooks_find() {
   local file head line id i known=''
-  local -a noted=() ids=() files=()
+  local -a noted=() ids=() files=() candidates=()
   while IFS= read -r id; do
     noted[${#noted[@]}]="$id"
   done <"$_HOOK_PLAYBOOKS_LIST"
@@ -126,7 +220,12 @@ _hook_playbooks_find() {
     files[${#files[@]}]=''
   done
   [ "${#ids[@]}" -gt 0 ] || return 1
-  for file in "$_HOOK_PLAYBOOKS_DIR"/*.md "$_HOOK_PLAYBOOKS_DIR"/*/*.md; do
+  if [ -n "$_HOOK_PLAYBOOKS_MANIFEST" ]; then
+    _hook_playbooks_manifest_files || return 2
+  else
+    candidates=("$_HOOK_PLAYBOOKS_DIR"/*.md "$_HOOK_PLAYBOOKS_DIR"/*/*.md)
+  fi
+  for file in ${candidates[@]+"${candidates[@]}"}; do
     [ -f "$file" ] && [ -r "$file" ] || continue
     # By lines: `read -n` would fetch every byte apart.
     head=''
@@ -142,8 +241,17 @@ _hook_playbooks_find() {
       case "$_HOOK_PLAYBOOKS_SKIP" in *" $id "*) continue 2 ;; esac
     done <<<"${_HOOK_PLAYBOOKS_IDS%$'\n'}"
     for ((i = 0; i < ${#ids[@]}; i++)); do
-      [ -z "${files[i]}" ] || continue
-      case $'\n'"$_HOOK_PLAYBOOKS_IDS" in *$'\n'"${ids[i]}"$'\n'*) files[i]="$file" ;; esac
+      case $'\n'"$_HOOK_PLAYBOOKS_IDS" in
+        *$'\n'"${ids[i]}"$'\n'*)
+          if [ -n "${files[i]}" ]; then
+            # A duplicate in a published inventory is ambiguous. Directory
+            # mode retains the first matching file, as before.
+            [ -z "$_HOOK_PLAYBOOKS_MANIFEST" ] || return 2
+          else
+            files[i]="$file"
+          fi
+          ;;
+      esac
     done
   done
   known=$'\n'
@@ -183,12 +291,20 @@ _hook_playbooks_turn() {
 # playbook exists. The number of a playbook is its place in the order, and the
 # selection is the same in both cases, so that the two can be compared.
 _hook_playbooks_give() {
-  local text name i size paths=0 texts='' more='' counts=''
+  local text name i size status paths=0 texts='' more='' counts=''
   local intro='A compaction removed these playbooks, which you had opened, from your context. Each text below is complete and current, so do not open it again.'
   local others='You had opened these playbooks as well. Their text is not repeated here, so open each one again, whole, before the next action that it covers:'
   local -a found_ids=() found_files=() names=()
   _hook_playbooks_settings && _hook_playbooks_list || return 1
-  if [ ! -s "$_HOOK_PLAYBOOKS_LIST" ] || ! _hook_playbooks_find; then
+  if [ ! -s "$_HOOK_PLAYBOOKS_LIST" ]; then
+    printf 'playbooks.none 1\n'
+    return 0
+  fi
+  if _hook_playbooks_find; then
+    :
+  else
+    status=$?
+    [ "$status" -ne 2 ] || return 1
     printf 'playbooks.none 1\n'
     return 0
   fi
